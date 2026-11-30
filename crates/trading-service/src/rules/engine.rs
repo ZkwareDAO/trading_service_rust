@@ -709,14 +709,20 @@ mod tests {
         }
     }
 
-    /// 仅提供合约静态规格的桩 provider（模拟 CTP：乘数可选、整数手、乘数必需）。
+    /// 仅提供合约静态规格的桩 provider（模拟各所 provider 的 contract_spec 钩子）。
+    ///
+    /// `exchange` 决定匹配的交易所名（CTP / Deribit）；`requires` 模拟 CTP
+    /// 的 fail-closed（Deribit 保持 false，缺规格回退乘数 1）。
     struct SpecProvider {
+        exchange: &'static str,
         multiplier: Option<Decimal>,
+        lot_step: Option<Decimal>,
+        requires: bool,
     }
 
     impl VenueProvider for SpecProvider {
         fn matches(&self, exchange: &str) -> bool {
-            exchange == "ctp"
+            exchange == self.exchange
         }
 
         fn contract_spec(
@@ -727,12 +733,12 @@ mod tests {
             self.multiplier
                 .map(|multiplier| trading_exchange::api::ContractSpec {
                     multiplier,
-                    lot_step: Some(Decimal::ONE),
+                    lot_step: self.lot_step,
                 })
         }
 
         fn requires_contract_multiplier(&self) -> bool {
-            true
+            self.requires
         }
 
         fn build_api(
@@ -1112,7 +1118,10 @@ mod tests {
     async fn new_rule_with_order_cash_accounts_contract_multiplier() {
         let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
             SpecProvider {
+                exchange: "ctp",
                 multiplier: Some(Decimal::from(10)),
+                lot_step: Some(Decimal::ONE),
+                requires: true,
             },
         )]));
         let h = Harness::with_registry(false, registry);
@@ -1129,7 +1138,12 @@ mod tests {
     #[tokio::test]
     async fn new_rule_cash_order_skips_when_multiplier_missing() {
         let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
-            SpecProvider { multiplier: None },
+            SpecProvider {
+                exchange: "ctp",
+                multiplier: None,
+                lot_step: Some(Decimal::ONE),
+                requires: true,
+            },
         )]));
         let h = Harness::with_registry(false, registry);
         let rule = ctp_cash_rule(&h);
@@ -1142,6 +1156,102 @@ mod tests {
             h.rules.get(rule.id).unwrap().status,
             WatchRuleStatus::Active
         );
+    }
+
+    const ETH_OPTION: &str = "ETH-27DEC26-3000-C";
+
+    /// 构造 Deribit 期权现金口径 new 规则：市价买、cash 由调用方指定、价格>=0 即命中。
+    fn deribit_option_cash_rule(h: &Harness, cash: &str) -> WatchRule {
+        h.rules
+            .insert({
+                let mut r = WatchRule::new_open(
+                    7,
+                    0,
+                    "deribit",
+                    ETH_OPTION,
+                    InstrumentType::Option,
+                    Side::Buy,
+                    OrderType::Market,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    1,
+                );
+                r.order_cash = dec(cash);
+                r.condition_kind = WatchConditionKind::Price;
+                r.condition_instrument = Some(ETH_OPTION.to_string());
+                r.operator = ">=".to_string();
+                r.value = Decimal::ZERO;
+                r
+            })
+            .unwrap()
+    }
+
+    /// 为 ETH 期权写入 mark 行情（市价买参考价；盘口缺失时回退估值价）。
+    fn seed_eth_option_mark(h: &Harness, price: &str) {
+        h.quotes.apply(
+            &Instrument::new(Venue::Deribit, MarketKind::Option, ETH_OPTION),
+            trading_core::quote::QuoteUpdate {
+                mark: Some(dec(price)),
+                ts_recv_ms: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// 以 Deribit 规格桩装配引擎：`multiplier=None` 模拟规则行未就绪。
+    /// Deribit 不要求乘数（requires=false），缺规格按 1 回退、不跳过。
+    /// 步长取 0.5（非真实 0.1）以区分“按 provider 步长取整”与“硬编码 0.1”。
+    fn harness_with_deribit_spec(multiplier: Option<Decimal>) -> Harness {
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            SpecProvider {
+                exchange: "deribit",
+                multiplier,
+                lot_step: Some(dec("0.5")),
+                requires: false,
+            },
+        )]));
+        Harness::with_registry(false, registry)
+    }
+
+    /// deribit 期权现金口径计入 provider 乘数：1 ÷ (0.05×10) = 2 张。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_accounts_contract_multiplier() {
+        let h = harness_with_deribit_spec(Some(dec("10")));
+        let rule = deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.05");
+        assert_eq!(h.engine.run_scan().await.fired, 1);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        assert_eq!(order.order_quantity, dec("2"));
+        assert_eq!(order.rule_id, rule.id);
+    }
+
+    /// 引擎路径按 qty_step 向下取整：1 ÷ (0.12×10) = 0.8333… → 向下取整到 0.5 步长 = 0.5 张。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_rounds_to_qty_step() {
+        let h = harness_with_deribit_spec(Some(dec("10")));
+        deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.12");
+        assert_eq!(h.engine.run_scan().await.fired, 1);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        // 无步长截断会得到 0.83333333；硬编码 0.1 会得到 0.8；按 provider 步长 0.5 取整为 0.5。
+        assert_eq!(order.order_quantity, dec("0.5"));
+    }
+
+    /// provider 未给规格且不要求乘数：按乘数 1 回退照常触发（不新增跳过）。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_falls_back_to_one_when_spec_missing() {
+        let h = harness_with_deribit_spec(None);
+        deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.05");
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.fired, 1);
+        assert_eq!(report.skipped, 0);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        // 乘数缺省 1：1 ÷ 0.05 = 20 张。
+        assert_eq!(order.order_quantity, dec("20"));
     }
 
     #[tokio::test]
