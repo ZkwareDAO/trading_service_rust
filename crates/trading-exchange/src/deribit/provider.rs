@@ -121,15 +121,16 @@ impl VenueProvider for DeribitProvider {
         instrument.trim().to_string()
     }
 
-    /// 期权合约乘数取自共享规则表（`contract_size`：BTC=1 / ETH=10），
-    /// `lot_step` 取规则行 `qty_step`（非正值归一为 None，维持 `lot_step: Some(s>0)` 契约）。
+    /// 期权合约乘数取自共享规则表（真实网实测 `contract_size` 恒为 1：期权以标的
+    /// 币计，1 BTC/1 ETH；`lot_size` 只是计费批，**不是**乘数），`lot_step` 取规则行
+    /// `qty_step`（非正值归一为 None，维持 `lot_step: Some(s>0)` 契约）。
     ///
-    /// 仅覆盖期权：本 provider 当前只接 Deribit 期权；若将来扩到期货需同步调整此处。
-    /// 规则行缺失或乘数非正返回 None：Deribit **不**覆盖
-    /// [`VenueProvider::requires_contract_multiplier`]（保持 false），现金口径
-    /// 按乘数 1 回退——与服务路径同窗口，规则预热后秒级收敛，不新增拒单/跳过。
-    /// 回退时打 WARN：contract_size≠1 的标的（如 ETH=10）会短暂放大手数，
-    /// 该告警保证窗口可观测、不静默。
+    /// 仅覆盖期权：本 provider 当前只接 Deribit 期权；若将来扩到期货需同步调整。
+    /// 规则行缺失或乘数非正返回 None；配合下方
+    /// [`VenueProvider::requires_contract_multiplier`]=true，现金口径 fail-closed
+    /// （缺规格即拒单/跳过，绝不下发未对齐步长的数量，如 `7.27272727` 被交易所
+    /// `-32602` 拒）。规格由市价开仓 `instant::prepare_market_open` 与订阅
+    /// `market::warm_missing_specs` 懒加载写表，预热后自动恢复。
     fn contract_spec(&self, _exchange: &str, instrument: &str) -> Option<crate::api::ContractSpec> {
         let key = trading_models::OrderRuleKey::new(
             NAME,
@@ -142,7 +143,7 @@ impl VenueProvider for DeribitProvider {
                 tracing::warn!(
                     exchange = NAME,
                     instrument = instrument.trim(),
-                    "合约规则行缺失或乘数非正，现金口径将按乘数 1 回退；contract_size≠1 的标的（如 ETH 期权=10）可能放大手数"
+                    "合约规则行缺失或乘数非正，现金口径 fail-closed（本轮拒单/跳过，待规格预热）"
                 );
                 return None;
             }
@@ -151,6 +152,11 @@ impl VenueProvider for DeribitProvider {
             multiplier: row.multiplier,
             lot_step: (row.qty_step > Decimal::ZERO).then_some(row.qty_step),
         })
+    }
+
+    /// 现金口径必须拿到乘数/步长：缺规格时宁可拒单，也不按乘数 1 换算而放大手数。
+    fn requires_contract_multiplier(&self) -> bool {
+        true
     }
 
     fn build_api(
@@ -374,33 +380,35 @@ mod tests {
         )
     }
 
-    /// BTC 期权 contract_size=1：乘数原样透出，步长取规则行 qty_step。
+    /// BTC 期权 contract_size=1：乘数原样透出，步长取规则行 qty_step；要求乘数。
     #[test]
     fn contract_spec_btc_option_multiplier_one() {
         let p = provider_with(vec![option_row(BTC_OPTION, dec("1"), dec("0.1"))]);
         let spec = p.contract_spec(NAME, BTC_OPTION).expect("有规则行应有规格");
         assert_eq!(spec.multiplier, dec("1"));
         assert_eq!(spec.lot_step, Some(dec("0.1")));
-        // 不覆盖 requires：Deribit 缺行仍按乘数 1 回退，不新增拒单。
-        assert!(!p.requires_contract_multiplier());
+        // fail-closed：Deribit 缺规格不再按乘数 1 回退。
+        assert!(p.requires_contract_multiplier());
     }
 
-    /// ETH 期权 contract_size=10：乘数=10、步长取自规则行（用 0.5 而非真实 0.1，
-    /// 以区分“读行”与“实现硬编码 0.1”）；入参两侧空格被 trim。
+    /// ETH 期权合同字段实测 contract_size=1（lot_size=10/`min_trade_amount`=1 是
+    /// 计费批与交易步长，不是乘数）：乘数=1、步长取自规则行（用 0.5 区分“读行”与
+    /// “硬编码”）；入参两侧空格被 trim。
     #[test]
     fn contract_spec_eth_option_reads_contract_size_and_step() {
-        let p = provider_with(vec![option_row(ETH_OPTION, dec("10"), dec("0.5"))]);
+        let p = provider_with(vec![option_row(ETH_OPTION, dec("1"), dec("0.5"))]);
         let padded = format!("  {ETH_OPTION}  ");
         let spec = p.contract_spec(NAME, &padded).expect("有规则行应有规格");
-        assert_eq!(spec.multiplier, dec("10"));
+        assert_eq!(spec.multiplier, dec("1"));
         assert_eq!(spec.lot_step, Some(dec("0.5")));
     }
 
-    /// 规则行缺失（未同步/被 invalidate）：返回 None，由调用方回退乘数 1。
+    /// 规则行缺失（未同步/被 invalidate）：返回 None → 下游 fail-closed。
     #[test]
     fn contract_spec_none_when_rule_missing() {
         let p = provider_with(vec![]);
         assert!(p.contract_spec(NAME, ETH_OPTION).is_none());
+        assert!(p.requires_contract_multiplier());
     }
 
     /// 乘数非正：视为无效规格返回 None（防按 0 换算或放大）。

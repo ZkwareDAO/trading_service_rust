@@ -1199,59 +1199,60 @@ mod tests {
     }
 
     /// 以 Deribit 规格桩装配引擎：`multiplier=None` 模拟规则行未就绪。
-    /// Deribit 不要求乘数（requires=false），缺规格按 1 回退、不跳过。
-    /// 步长取 0.5（非真实 0.1）以区分“按 provider 步长取整”与“硬编码 0.1”。
+    /// Deribit 已改为**要求乘数**（requires=true）：缺规格 fail-closed，
+    /// 本轮跳过不建单（宁可等规格预热，不下发未对齐数量）。
+    /// 步长取 0.5（非真实）以区分“按 provider 步长取整”与“硬编码”。
     fn harness_with_deribit_spec(multiplier: Option<Decimal>) -> Harness {
         let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
             SpecProvider {
                 exchange: "deribit",
                 multiplier,
                 lot_step: Some(dec("0.5")),
-                requires: false,
+                requires: true,
             },
         )]));
         Harness::with_registry(false, registry)
     }
 
-    /// deribit 期权现金口径计入 provider 乘数：1 ÷ (0.05×10) = 2 张。
+    /// deribit 期权现金口径计入 provider 规格（contract_size 实测=1）：
+    /// 1 ÷ (0.05×1) = 20 张，再按 0.5 步长对齐（20 已是整步）。
     #[tokio::test]
     async fn new_rule_deribit_option_cash_accounts_contract_multiplier() {
-        let h = harness_with_deribit_spec(Some(dec("10")));
+        let h = harness_with_deribit_spec(Some(dec("1")));
         let rule = deribit_option_cash_rule(&h, "1");
         seed_eth_option_mark(&h, "0.05");
         assert_eq!(h.engine.run_scan().await.fired, 1);
         let cid = h.sent()[0].0.clone();
         let order = h.orders.get_by_cid(&cid).unwrap();
-        assert_eq!(order.order_quantity, dec("2"));
+        assert_eq!(order.order_quantity, dec("20"));
         assert_eq!(order.rule_id, rule.id);
     }
 
-    /// 引擎路径按 qty_step 向下取整：1 ÷ (0.12×10) = 0.8333… → 向下取整到 0.5 步长 = 0.5 张。
+    /// 引擎路径按 qty_step 向下取整：1 ÷ (0.12×1) = 8.333… → 0.5 步长 → 8.0 张。
     #[tokio::test]
     async fn new_rule_deribit_option_cash_rounds_to_qty_step() {
-        let h = harness_with_deribit_spec(Some(dec("10")));
+        let h = harness_with_deribit_spec(Some(dec("1")));
         deribit_option_cash_rule(&h, "1");
         seed_eth_option_mark(&h, "0.12");
         assert_eq!(h.engine.run_scan().await.fired, 1);
         let cid = h.sent()[0].0.clone();
         let order = h.orders.get_by_cid(&cid).unwrap();
-        // 无步长截断会得到 0.83333333；硬编码 0.1 会得到 0.8；按 provider 步长 0.5 取整为 0.5。
-        assert_eq!(order.order_quantity, dec("0.5"));
+        // 无步长截断会得到 8.33333333；硬编码 0.1 会得到 8.3；按步长 0.5 取整为 8.0。
+        assert_eq!(order.order_quantity, dec("8"));
     }
 
-    /// provider 未给规格且不要求乘数：按乘数 1 回退照常触发（不新增跳过）。
+    /// provider 未给规格且 deribit 要求乘数：fail-closed —— 本轮跳过不建单
+    /// （规格预热后下轮自动重试），绝不按乘数 1 放大手数。
     #[tokio::test]
-    async fn new_rule_deribit_option_cash_falls_back_to_one_when_spec_missing() {
+    async fn new_rule_deribit_option_cash_skips_when_spec_missing() {
         let h = harness_with_deribit_spec(None);
         deribit_option_cash_rule(&h, "1");
         seed_eth_option_mark(&h, "0.05");
         let report = h.engine.run_scan().await;
-        assert_eq!(report.fired, 1);
-        assert_eq!(report.skipped, 0);
-        let cid = h.sent()[0].0.clone();
-        let order = h.orders.get_by_cid(&cid).unwrap();
-        // 乘数缺省 1：1 ÷ 0.05 = 20 张。
-        assert_eq!(order.order_quantity, dec("20"));
+        assert_eq!(report.fired, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(h.sent().is_empty(), "缺规格不得建单");
+        assert!(h.orders.list_active().is_empty());
     }
 
     #[tokio::test]

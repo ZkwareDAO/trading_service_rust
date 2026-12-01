@@ -191,7 +191,11 @@ pub(crate) async fn submit_order_core(
         raw_quantity
     } else if order_cash > Decimal::ZERO {
         let limit_price = (!matches!(order_type, OrderType::Market)).then_some(price);
-        let Some(ref_price) = crate::cashqty::reference_price(
+        // 参考价口径：限价单=委托价；市价单=本地盘口/估值价。市价单本地无价时
+        // （期权等标的未进行情订阅集），向**所属适配器**问一次参考价（各所
+        // `get_reference_price` 自带口径：deribit=主网 ticker mark）。取价是
+        // venue 的职责，服务层只消费结果、不新增网络通道。
+        let local_ref = crate::cashqty::reference_price(
             &state.store.quotes(),
             &venue,
             instrument_type,
@@ -199,7 +203,35 @@ pub(crate) async fn submit_order_core(
             side,
             order_type,
             limit_price,
-        ) else {
+        );
+        let ref_price = match local_ref {
+            Some(p) => Some(p),
+            None if matches!(order_type, OrderType::Market) => {
+                let connect_type = connect_hint(instrument_type);
+                match state
+                    .exchanges
+                    .connect(&venue, Some(connect_type), &account)
+                {
+                    Ok(adapter) => match adapter.get_reference_price(&instrument).await {
+                        Ok(rp) => Some(rp.price),
+                        Err(e) => {
+                            return Err(RejectReason::new(format!(
+                                "order_cash 换算失败：无法取参考价（{e}）"
+                            ))
+                            .into());
+                        }
+                    },
+                    Err(e) => {
+                        return Err(RejectReason::new(format!(
+                            "order_cash 换算失败：无法连接交易所（{e}）"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            None => None,
+        };
+        let Some(ref_price) = ref_price.filter(|p| *p > Decimal::ZERO) else {
             return Err(RejectReason::new(
                 "order_cash 换算失败：缺少可用参考价（行情未就绪或未接入该交易所）",
             )
@@ -1340,6 +1372,217 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(order.order_quantity, d("1"));
+    }
+
+    // ---- 现金换算缺价：deribit 期权市价单经适配器参考价补价 ----
+
+    /// 参考价恒返回 mark 的假适配器（模拟 deribit `public/ticker` 取数）；
+    /// `place_order` 回 accepted，便于端到端断言数量换算。
+    struct FixedRefApi(Decimal);
+    #[async_trait::async_trait]
+    impl ExchangeApi for FixedRefApi {
+        fn exchange(&self) -> &str {
+            "fake-opt"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            Ok(OrderAck {
+                accepted: true,
+                client_order_id: "x".into(),
+                exchange_order_id: None,
+                status: OrderStatus::New,
+                message: None,
+                placed_type: None,
+                placed_price: None,
+                placed_quantity: None,
+            })
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, instrument: &str) -> anyhow::Result<ReferencePrice> {
+            Ok(ReferencePrice {
+                instrument: instrument.to_string(),
+                basis: trading_exchange::api::PriceBasis::Mark,
+                price: self.0,
+            })
+        }
+    }
+
+    /// 假期权所 provider：`contract_spec` 给乘数 1、步长 0.1（真实 eth 期权口径），
+    /// `requires_contract_multiplier=true`（与 deribit 一致）。
+    struct FakeOptProvider(Decimal);
+    impl VenueProvider for FakeOptProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-opt"
+        }
+        fn contract_spec(&self, _: &str, _: &str) -> Option<trading_exchange::api::ContractSpec> {
+            Some(trading_exchange::api::ContractSpec {
+                multiplier: Decimal::ONE,
+                lot_step: Some(Decimal::new(1, 1)),
+            })
+        }
+        fn requires_contract_multiplier(&self) -> bool {
+            true
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FixedRefApi(self.0)))
+        }
+    }
+
+    fn cash_input(venue: &str, itype: InstrumentType, cash: &str) -> PlaceOrderInput {
+        PlaceOrderInput {
+            exchange: venue.into(),
+            account: "default".into(),
+            instrument: "ETH-27DEC26-3000-C".into(),
+            instrument_type: itype,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Gtc,
+            price: Decimal::ZERO,
+            quantity: Decimal::ZERO,
+            order_cash: Decimal::from_str(cash).unwrap(),
+            reduce_only: false,
+            set_leverage_explicit: false,
+            leverage: 1,
+            strategy_name: None,
+            signal_id: None,
+            client_order_id: new_client_id(),
+        }
+    }
+
+    /// 本地 QuoteTable 无价（市场行情未订阅该标的）时，期权市价现金单经适配器
+    /// `get_reference_price` 补价完成换算：cash=1、mark=0.05、乘数 1、步长 0.1
+    /// → 1÷0.05=20 张（再按 0.1 对齐仍 20）。
+    #[tokio::test]
+    async fn market_cash_option_uses_adapter_reference_price_when_local_missing() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,default,fake-opt,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let state = crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FakeOptProvider(Decimal::from_str("0.05").unwrap()),
+            )])),
+            ..app.state
+        };
+        let order = submit_order_core(
+            state.clone(),
+            cash_input("fake-opt", InstrumentType::Option, "1"),
+            Callback::Ignore,
+        )
+        .await
+        .expect("应经适配器补价后换算成功");
+        assert_eq!(order.order_quantity, Decimal::from_str("20").unwrap());
+        let _ = state;
+    }
+
+    /// 适配器取价失败（如主网不可达）时按原语义拒单，错误带「无法取参考价」。
+    #[tokio::test]
+    async fn market_cash_option_rejects_when_adapter_reference_price_fails() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,default,fake-fail,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let state = crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FailingRefProvider,
+            )])),
+            ..app.state
+        };
+        let err = submit_order_core(
+            state,
+            cash_input_for(
+                "fake-fail",
+                InstrumentType::Option,
+                "1",
+                "ETH-27DEC26-3000-C",
+            ),
+            Callback::Ignore,
+        )
+        .await
+        .expect_err("取价失败应拒");
+        match err {
+            crate::service::OrderCoreError::Reject(r) => {
+                assert!(r.message.contains("无法取参考价"), "实际: {}", r.message)
+            }
+            crate::service::OrderCoreError::DuplicateSignal(_) => panic!("不应走重复信号"),
+        };
+    }
+
+    /// 取价必失败的桩：provider → api.get_reference_price 直接 bail。
+    struct FailingRefApi;
+    #[async_trait::async_trait]
+    impl ExchangeApi for FailingRefApi {
+        fn exchange(&self) -> &str {
+            "fake-fail"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("ticker unreachable")
+        }
+    }
+
+    struct FailingRefProvider;
+    impl VenueProvider for FailingRefProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-fail"
+        }
+        fn contract_spec(&self, _: &str, _: &str) -> Option<trading_exchange::api::ContractSpec> {
+            Some(trading_exchange::api::ContractSpec {
+                multiplier: Decimal::ONE,
+                lot_step: Some(Decimal::new(1, 1)),
+            })
+        }
+        fn requires_contract_multiplier(&self) -> bool {
+            true
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FailingRefApi))
+        }
+    }
+
+    fn cash_input_for(
+        venue: &str,
+        itype: InstrumentType,
+        cash: &str,
+        instrument: &str,
+    ) -> PlaceOrderInput {
+        let mut input = cash_input(venue, itype, cash);
+        input.instrument = instrument.to_string();
+        input
     }
 
     // ---- get_order：南向 WS 查单（活动/tombstone/历史/缺参/越权）----
