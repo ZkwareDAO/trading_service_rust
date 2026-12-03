@@ -36,6 +36,8 @@ mod venue_config;
 /// 模块本身保持私有，仅在此白名单重导出；新增导出须同时说明测试用途，
 /// 防止生产 API 面被动扩大。`#[doc(hidden)]`：不属于生产 API，仅测试可见。
 #[doc(hidden)]
+pub mod shutdown;
+
 pub mod testkit {
     pub use crate::account_hub::AccountHub;
     pub use crate::api::router;
@@ -191,6 +193,7 @@ use config::Args;
 use state::{builtin_registry_factory, AppState, AssemblyDeps, VenueEndpoints};
 
 use crate::account_hub::AccountHub;
+use crate::shutdown::{sigterm_stream, StopReason};
 
 /// 启动期只读校验所有 binance 账户的实际持仓模式：
 ///
@@ -475,25 +478,52 @@ pub async fn run() -> anyhow::Result<()> {
 
     let south_server = axum::serve(south_listener, south_app);
 
-    tokio::select! {
-        r = south_server => if let Err(e)=r { error!(%e,"south server error"); },
-        _ = tokio::signal::ctrl_c() => info!("ctrl-c received, shutting down"),
-    }
+    // SIGINT 与 SIGTERM 共用同一个停机点：`systemctl restart/stop` 此前直接
+    // 按默认动作杀进程，会跳过下面的收尾序列。SIGTERM 流用 `pending` 占位，
+    // 由 `wait_for_stop` 同时监听两条。
+    let stop_reason = tokio::select! {
+        r = south_server => {
+            if let Err(e)=r { error!(%e,"south server error"); }
+            StopReason::CtrlC
+        }
+        reason = shutdown::wait_for_stop(
+            tokio::signal::ctrl_c(),
+            sigterm_stream(),
+        ) => reason,
+    };
+    info!(?stop_reason, "stop signal received, shutting down");
 
     // 停机顺序必须保证「市场侧收口 → K线最后一刷落盘 → store 落盘」：
     // 1) 先停账户流并 join CTP 行情线程：其退出前 flush_all 把最后未闭 1m 桶推进内存；
     // 2) 再置停机标志让 kline-flush 线程做最后一次 flush_once；
     // 3) join 该线程，确认窗口内 bar/tick 已写入 CSV 后才继续 store 收尾。
-    account_events.stop_all();
-    account_stop.store(true, Ordering::Relaxed);
-    let _ = state.kline.join_flush();
-    if let Some(handle) = persist {
-        handle.shutdown().await;
-    } else {
-        // 未开定时持久化时也尽力补一次同步落盘。
-        if let Err(e) = store.flush() {
-            error!(error = %e, "final flush failed");
-        }
+    // 分两段：`bounded` 段（停连接/CTP 收口/K线最后一刷）受预算限制，柜台
+    // 无响应时不至于卡到 systemd 的 TimeoutStopSec 被 SIGKILL；`persist` 段
+    // （store 落盘）不受预算限制、必定执行——它是订单/仓位/规则不丢的最后防线。
+    let outcome = shutdown::run_shutdown(
+        shutdown::SHUTDOWN_BUDGET,
+        async {
+            account_events.stop_all();
+            account_stop.store(true, Ordering::Relaxed);
+            let _ = state.kline.join_flush();
+        },
+        async {
+            if let Some(handle) = persist {
+                handle.shutdown().await;
+            } else {
+                // 未开定时持久化时也尽力补一次同步落盘。
+                if let Err(e) = store.flush() {
+                    error!(error = %e, "final flush failed");
+                }
+            }
+        },
+    )
+    .await;
+    if outcome == shutdown::ShutdownOutcome::TimedOut {
+        error!(
+            budget_s = shutdown::SHUTDOWN_BUDGET.as_secs(),
+            "graceful shutdown timed out, exiting without full flush"
+        );
     }
     info!("trading-service stopped");
     Ok(())
