@@ -127,6 +127,7 @@ pub fn position_frame(
     p.TodayPosition = row.today_position;
     p.YdPosition = row.yd_position;
     p.PositionCost = row.position_cost;
+    p.OpenCost = row.open_cost;
     p.UseMargin = row.use_margin;
     p.PositionProfit = row.position_profit;
     put_fixed(&mut p.TradingDay, trading_day);
@@ -235,6 +236,7 @@ mod tests {
             today_position: 2,
             yd_position: 0,
             position_cost: 64_000.0,
+            open_cost: 64_000.0,
             use_margin: 6_400.0,
             position_profit: 0.0,
             volume_multiple: 10,

@@ -191,8 +191,8 @@ mod tests {
 
     #[test]
     fn maps_position_cost_and_open_cost_separately() {
-        // 期权昨仓：PositionCost 是昨结算价口径（120），OpenCost 是最初开仓成本（130）。
-        // 两者都必须原样拷贝，成本口径由映射层按产品类型选择。
+        // 昨仓：PositionCost 是昨结算价口径（120），OpenCost 是最初开仓成本（130）。
+        // 两者都必须原样拷贝；映射层对期货/期权都以 OpenCost 为成本价基准。
         let mut p = CThostFtdcInvestorPositionField::default();
         encode_fixed(&mut p.InstrumentID, "cu2612C146000");
         p.PosiDirection = '2' as c_char;
@@ -206,7 +206,7 @@ mod tests {
 
         assert_eq!(s.instrument, "cu2612C146000");
         assert_eq!(s.position_cost, 120.0);
-        assert_eq!(s.open_cost, 130.0, "期权成本基准取最初开仓成本");
+        assert_eq!(s.open_cost, 130.0, "成本基准取最初开仓成本");
     }
 
     #[test]

@@ -176,10 +176,11 @@ pub struct MergedPosition {
 /// 与 Binance 单向持仓同构；对账 key 靠符号区分）。调用方须按
 /// `(instrument, direction)` 分桶后逐组调用。
 ///
-/// **量纲**：CTP 的 `PositionCost` 是总持仓成本 = 单价 × 乘数 × 手数（可加）。
+/// **量纲**：`PositionCost`/`OpenCost` 都是总持仓成本 = 单价 × 乘数 × 手数（可加）。
 /// 今仓行+昨仓行是同一仓位的不相交分片，故：
 /// * 总手数 `N = Σ position`（剔除 position=0 空壳行）；
-/// * 总成本 `C = Σ PositionCost`；
+/// * 总成本 `C = Σ cost_basis(row)`，即逐行 `OpenCost` 优先、缺失回退
+///   `PositionCost`（见 [`cost_basis`]）——`OpenCost` 不随结算重算，成本价跨日稳定；
 /// * 合并开仓单价 `entry = C / (N × multiplier)`——**先求和再除**
 ///   （手数加权；绝不可先算各行单价再平均）；
 /// * 占用保证金：`UseMargin > 0` 的行取柜台值；`UseMargin <= 0` 的有效分片按
@@ -203,8 +204,9 @@ pub fn merge_position_snapshots(
     merge_position_group(
         group,
         volume_multiple,
-        // 期货：逐日盯市成本 Σ PositionCost。
-        |valid| valid.iter().map(|p| p.position_cost).sum(),
+        // 期货：成本基准与期权同口径，逐行 OpenCost 优先、缺失回退 PositionCost。
+        // 不用逐日盯市 PositionCost：昨仓按昨结算价重算会让成本价跨日跳变。
+        |valid| valid.iter().map(|p| cost_basis(p)).sum(),
         // 期货：柜台正数分片 + 缺失分片按成本×方向比率补齐（防重复记账）。
         |valid| {
             Some(effective_total_margin(
@@ -216,11 +218,10 @@ pub fn merge_position_snapshots(
     )
 }
 
-/// 期权持仓聚合：与期货共用同一条聚合实现，仅成本/保证金口径不同。
+/// 期权持仓聚合：与期货共用同一条聚合实现，仅保证金口径不同。
 ///
-/// * 成本：逐行取 `OpenCost`（有限且 > 0），缺失/非法行回退 `PositionCost`；
-///   仍“先求和再除”：`entry = Σ成本 / (总手数 × 乘数)`。期权不参与逐日盯市，
-///   用 `PositionCost` 会把昨仓成本覆盖成昨结算价，导致 ROI 失真。
+/// * 成本：与期货同口径（逐行 `OpenCost` 优先、缺失回退 `PositionCost`，见
+///   [`cost_basis`]），仍“先求和再除”：`entry = Σ成本 / (总手数 × 乘数)`。
 /// * 保证金：只取各行正 `UseMargin` 之和，**不做**“成本 × 方向保证金率”估算；
 ///   结果 <= 0 时输出 `None`，由仓位引擎按 OpenCost（买方权利金成本）兜底。
 ///
@@ -232,14 +233,22 @@ pub fn merge_option_position_snapshots(
     merge_position_group(
         group,
         volume_multiple,
-        |valid| valid.iter().map(|p| option_cost_basis(p)).sum(),
+        |valid| valid.iter().map(|p| cost_basis(p)).sum(),
         option_total_margin,
     )
 }
 
-/// 期权单行成本基准：最初开仓成本有效则用之，否则回退逐日盯市成本。
-fn option_cost_basis(p: &PositionSnapshot) -> f64 {
-    if p.open_cost.is_finite() && p.open_cost > 0.0 {
+/// `OpenCost` 有效性口径（有限且严格为正）：成本价选择与 venue 告警共用。
+pub(crate) fn open_cost_is_valid(p: &PositionSnapshot) -> bool {
+    p.open_cost.is_finite() && p.open_cost > 0.0
+}
+
+/// 成本基准（期货/期权共用）：最初开仓成本有效则用之，否则回退逐日盯市成本。
+///
+/// `OpenCost` 不随结算重算，故用它折算的成本价跨日稳定；柜台偶有缺测
+/// （0/负/NaN）时逐行回退 `PositionCost`，保证仍能产出量纲正确的单价。
+fn cost_basis(p: &PositionSnapshot) -> f64 {
+    if open_cost_is_valid(p) {
         p.open_cost
     } else {
         p.position_cost
@@ -1072,7 +1081,100 @@ mod tests {
         );
     }
 
-    // ---- 期权成本口径：用 OpenCost（最初开仓成本）而非逐日盯市的 PositionCost ----
+    // ---- 成本口径：期货/期权均用 OpenCost（最初开仓成本）而非逐日盯市的 PositionCost ----
+
+    /// 期货持仓分片：`position_cost`（柜台逐日盯市成本，昨结算口径）与
+    /// `open_cost`（最初开仓成本）分别给出。
+    fn open_cost_shard(
+        direction: char,
+        position: i32,
+        today: i32,
+        yd: i32,
+        position_cost: f64,
+        open_cost: f64,
+        use_margin: f64,
+    ) -> PositionSnapshot {
+        PositionSnapshot {
+            instrument: "rb2510".into(),
+            direction,
+            position,
+            yd_position: yd,
+            today_position: today,
+            position_cost,
+            open_cost,
+            use_margin,
+            position_profit: 0.0,
+        }
+    }
+
+    #[test]
+    fn futures_entry_price_uses_open_cost_not_position_cost() {
+        // 跨结算日：昨结 12、开仓 13 → entry 必须保持开仓价 13，不随结算跳变。
+        // rb 乘数 10，昨仓 2 手：PositionCost=12×10×2=240、OpenCost=13×10×2=260。
+        let group = vec![open_cost_shard('2', 2, 0, 2, 240.0, 260.0, 0.0)];
+
+        let merged = merge_position_snapshots(&group, 10, 0.0, 0.0).expect("应聚合成功");
+
+        assert_eq!(merged.info.entry_price, Decimal::try_from(13.0).unwrap());
+    }
+
+    #[test]
+    fn futures_today_yesterday_weighted_by_open_cost() {
+        // 今 1 手 @14（70）+ 昨 2 手 @13（130）→ 200/(3×5)=13.333…。
+        let group = vec![
+            open_cost_shard('2', 1, 1, 0, 60.0, 70.0, 0.0),
+            open_cost_shard('2', 2, 0, 2, 120.0, 130.0, 0.0),
+        ];
+
+        let merged = merge_position_snapshots(&group, 5, 0.0, 0.0).unwrap();
+
+        let expected = Decimal::from(200) / Decimal::from(15);
+        assert!(
+            (merged.info.entry_price - expected).abs() < Decimal::new(1, 6),
+            "entry={} 应≈{expected}",
+            merged.info.entry_price
+        );
+        assert_eq!((merged.today, merged.yesterday), (1, 2));
+    }
+
+    #[test]
+    fn futures_invalid_open_cost_falls_back_to_position_cost_per_row() {
+        // OpenCost 为 0/负/NaN 视为缺失：该行回退 PositionCost，其余行仍用 OpenCost。
+        let group = vec![
+            open_cost_shard('2', 1, 1, 0, 60.0, 70.0, 0.0), // 今 1 手 @14
+            open_cost_shard('2', 2, 0, 2, 120.0, f64::NAN, 0.0), // 昨 2 手，回退 12×5×2=120
+        ];
+
+        let merged = merge_position_snapshots(&group, 5, 0.0, 0.0).unwrap();
+
+        // (70 + 120) / (3×5) = 12.666…
+        let expected = Decimal::from(190) / Decimal::from(15);
+        assert!(
+            (merged.info.entry_price - expected).abs() < Decimal::new(1, 6),
+            "entry={} 应≈{expected}",
+            merged.info.entry_price
+        );
+    }
+
+    #[test]
+    fn futures_margin_fallback_still_uses_position_cost() {
+        // 边界锁定：保证金兜底仍按逐日盯市 PositionCost×方向比率，
+        // 只有 entry 改用 OpenCost——两者口径解耦。
+        let group = vec![open_cost_shard('2', 2, 0, 2, 120.0, 130.0, 0.0)];
+
+        let merged = merge_position_snapshots(&group, 5, 0.07, 0.0).unwrap();
+
+        // entry=13（开仓口径）；margin=120×0.07=8.4（保证金基数口径）。
+        assert_eq!(merged.info.entry_price, Decimal::try_from(13.0).unwrap());
+        let got = merged.info.margin.unwrap();
+        let expected = Decimal::try_from(8.4).unwrap();
+        assert!(
+            (got - expected).abs() < Decimal::new(1, 6),
+            "保证金兜底应取 PositionCost×比率，got={got}"
+        );
+    }
+
+    // ---- 期权成本口径同样用 OpenCost（与期货共用同一基准函数） ----
 
     /// 期权持仓分片：`position_cost`（柜台逐日盯市成本）与 `open_cost`
     /// （最初开仓成本）分别给出。
@@ -1143,14 +1245,14 @@ mod tests {
     }
 
     #[test]
-    fn futures_ignore_open_cost_and_keep_position_cost() {
-        // 期货口径不变：即便柜台给了不同 OpenCost，仍用 PositionCost 折算。
+    fn futures_uses_open_cost_when_present() {
+        // 期货与期权同口径：OpenCost 有效即用 OpenCost（13），不再用逐日盯市 PositionCost（12）。
         let group = vec![PositionSnapshot {
             open_cost: 130.0,
             ..rb_shard('2', 2, 0, 2, 120.0, 0.0)
         }];
         let merged = merge_position_snapshots(&group, 5, 0.0, 0.0).unwrap();
-        assert_eq!(merged.info.entry_price, Decimal::try_from(12.0).unwrap());
+        assert_eq!(merged.info.entry_price, Decimal::try_from(13.0).unwrap());
     }
 
     #[test]
