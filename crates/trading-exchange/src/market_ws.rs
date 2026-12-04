@@ -1,7 +1,9 @@
 //! 三家 WS 交易所（deribit / hyperliquid / binance）共用的一套 WS 行情**引擎**。
 //!
 //! 本模块收口连接生命周期（重连退避 / 10s Ping / 5s 看门狗 20s 判死 / 500ms 对账 /
-//! 重连整体重放）与消费者注册表，产出可组合的 [`WsHubEngine`]。引擎**自身不实现**
+//! 重连整体重放）与消费者注册表，产出可组合的 [`WsHubEngine`]。另提供**按所可选启用**的
+//! 数据面看门狗（[`WsMarketFeed::data_idle_timeout`]）：连接与 Ping/Pong 正常、但连续
+//! 超过阈值未解出任何 tick/bar（交易所假活）时强制断开重连；默认关闭，当前仅 Binance 启用。引擎**自身不实现**
 //! [`crate::market::MarketDataStream`]：各交易所的具名流（`binance/stream.rs` 等）
 //! 持有引擎、委托订阅原语并实现该 trait；所内协议差异经 [`WsMarketFeed`] 的**协议纯函数**
 //! 注入（频道映射、订阅编码、帧解码、规格预热）。
@@ -75,6 +77,14 @@ impl FeedMessage {
 pub trait WsMarketFeed: Send + Sync {
     /// WS 地址。
     fn url(&self) -> &str;
+
+    /// 数据面静默阈值（可选、按所启用）：
+    /// Some(时长) 表示连接存活（Ping/Pong 正常）但连续该时长**未解出任何 tick/bar** 时，
+    /// 判为假活并强制断开重连（防止交易所不收数据却不断 TCP 时永久静默）。
+    /// None=不启用（默认，保持既有 deribit/hyperliquid 行为不变）。
+    fn data_idle_timeout(&self) -> Option<Duration> {
+        None
+    }
 
     /// 建连成功后、首轮对账前的一次性初始化（如 HL 常驻 allMids）。默认无操作。
     async fn on_connect(&self, _ws: &mut WsStream) -> anyhow::Result<()> {
@@ -284,6 +294,8 @@ async fn run_connection<F: WsMarketFeed>(
     let mut ping_tick = tokio::time::interval(PING_INTERVAL);
     let mut watchdog_tick = tokio::time::interval(WATCHDOG_INTERVAL);
     let mut last_frame = Instant::now();
+    // 最近一次解出 tick/bar 的时间：只有业务数据才刷新（Ping/Pong、订阅回执不算）。
+    let mut last_data = Instant::now();
 
     loop {
         tokio::select! {
@@ -291,6 +303,23 @@ async fn run_connection<F: WsMarketFeed>(
             _ = reconcile_tick.tick() => {
                 let price_syms = hub.desired_price_symbols();
                 let bar_syms = hub.desired_bar_symbols();
+                // 数据面看门狗（仅按所启用）：期望集非空却长期没有 tick/bar
+                // → 连接假活（Ping/Pong 正常但交易所不下发数据），强制断开重连。
+                if let Some(timeout) = feed.data_idle_timeout() {
+                    if !price_syms.is_empty() || !bar_syms.is_empty() {
+                        let now = Instant::now();
+                        if idle_dead(last_data, now, timeout) {
+                            tracing::warn!(
+                                stream = label,
+                                age_ms = now.duration_since(last_data).as_millis() as u64,
+                                price_symbols = price_syms.len(),
+                                bar_symbols = bar_syms.len(),
+                                "行情数据静默（连接存活但无 tick/bar），强制重连"
+                            );
+                            anyhow::bail!("market data idle, reconnecting");
+                        }
+                    }
+                }
                 feed.on_desired_async(&price_syms, &bar_syms).await;
                 let plan = feed.reconcile(&price_syms, &bar_syms, &subscribed);
                 if !plan.subscribe.is_empty() {
@@ -345,6 +374,10 @@ async fn run_connection<F: WsMarketFeed>(
                     _ => continue,
                 };
                 let msg = feed.decode(&text);
+                // 只有解出业务数据（tick/bar）才刷新数据面活性；Ping/Pong 已在上方刷新传输层。
+                if !msg.is_empty() {
+                    last_data = Instant::now();
+                }
                 for tick in &msg.ticks {
                     feed.write_quote(tick, quotes, observer);
                 }
@@ -391,12 +424,17 @@ mod tests {
     /// 极简 feed：指向本地端口，建连后不做任何所内初始化/频道/解码。
     struct FakeFeed {
         url: String,
+        /// 数据面静默阈值；None=不启用（与 deribit/hyperliquid 默认一致）。
+        data_idle: Option<Duration>,
     }
 
     #[async_trait]
     impl WsMarketFeed for FakeFeed {
         fn url(&self) -> &str {
             &self.url
+        }
+        fn data_idle_timeout(&self) -> Option<Duration> {
+            self.data_idle
         }
         fn reconcile(
             &self,
@@ -420,8 +458,24 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        fn decode(&self, _text: &str) -> FeedMessage {
-            FeedMessage::default()
+        fn decode(&self, text: &str) -> FeedMessage {
+            // 约定：文本 "tick" 解出一个价格 tick，其余帧解码为空。
+            if text == "tick" {
+                FeedMessage {
+                    ticks: vec![PriceTick {
+                        symbol: "BTCUSDT".to_string(),
+                        basis: crate::market::PriceBasis::Last,
+                        price: rust_decimal::Decimal::ONE,
+                        best_bid: None,
+                        best_ask: None,
+                        volume: None,
+                        event_ms: 0,
+                    }],
+                    bars: vec![],
+                }
+            } else {
+                FeedMessage::default()
+            }
         }
         fn write_quote(
             &self,
@@ -459,7 +513,10 @@ mod tests {
         // 用 clone 窥视而**不消费** pending：reset 必须直接清空这个残留的 30s。
         assert_eq!(backoff.clone().next_wait(), Some(Duration::from_secs(30)));
 
-        let feed = FakeFeed { url };
+        let feed = FakeFeed {
+            url,
+            data_idle: None,
+        };
         let hub = HubRegistry::new();
         let quotes = QuoteTable::new();
         let res = tokio::time::timeout(
@@ -474,6 +531,188 @@ mod tests {
         backoff.note_retry();
         assert_eq!(backoff.next_wait(), Some(Duration::from_secs(10)));
 
+        server.abort();
+    }
+
+    // ----- 数据面看门狗（仅实现了 data_idle_timeout 的 feed 启用） -----
+
+    /// 本地 WS 服务器：握手后按 `period` 发 Ping，`hold` 后正常关闭。
+    /// 模拟「传输层存活（Ping/Pong 正常）、数据面静默」的假活连接。
+    async fn spawn_ping_only_server(
+        hold: Duration,
+        period: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}");
+        let task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    let start = Instant::now();
+                    let mut tick = tokio::time::interval(period);
+                    while start.elapsed() < hold {
+                        tick.tick().await;
+                        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                    // 排空关闭握手，避免对端收到 RST 而非正常关闭。
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+        (url, task)
+    }
+
+    /// 本地 WS 服务器：按 `period` 发 `"tick"` 文本帧（可解出 tick），`hold` 后关闭。
+    async fn spawn_tick_server(
+        hold: Duration,
+        period: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}");
+        let task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    let start = Instant::now();
+                    let mut tick = tokio::time::interval(period);
+                    while start.elapsed() < hold {
+                        tick.tick().await;
+                        if ws.send(Message::Text("tick".into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+        (url, task)
+    }
+
+    /// 连接存活但一直没有 tick/bar：启用数据看门狗后必须强制断开重连；
+    /// 且无数据期间不得 reset 退避（最小改动版保持握手 reset 语义）。
+    #[tokio::test]
+    async fn silent_connection_forces_data_idle_reconnect() {
+        use crate::market::FixedSymbols;
+        use std::sync::Arc;
+
+        let (url, server) =
+            spawn_ping_only_server(Duration::from_secs(2), Duration::from_millis(20)).await;
+        let hub = HubRegistry::new();
+        let _guard = hub.register_prices(Arc::new(FixedSymbols::new(vec!["BTCUSDT".into()])));
+        let feed = FakeFeed {
+            url,
+            data_idle: Some(Duration::from_millis(250)),
+        };
+        let mut backoff = ReconnectBackoff::new();
+        backoff.note_retry();
+        backoff.note_retry(); // 已到 30s 档，用来验证「无数据不 reset」
+
+        let quotes = QuoteTable::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_connection("test", &feed, &hub, &quotes, None, &mut backoff),
+        )
+        .await
+        .expect("run_connection 超时");
+
+        let err = res.expect_err("数据静默应触发断开重连");
+        assert!(err.to_string().contains("market data idle"), "{err}");
+        // 最小改动版：reset 语义未改，握手成功已归零；无数据期间不再变化。
+        assert_eq!(
+            backoff.clone().next_wait(),
+            None,
+            "握手 reset 保持原语义（本次不改退避）"
+        );
+        server.abort();
+    }
+
+    /// 持续有解出的 tick：数据看门狗不得误判（运行远超静默阈值仍走正常关闭）。
+    #[tokio::test]
+    async fn data_frames_keep_data_watchdog_quiet() {
+        use crate::market::FixedSymbols;
+        use std::sync::Arc;
+
+        let (url, server) =
+            spawn_tick_server(Duration::from_millis(1100), Duration::from_millis(20)).await;
+        let hub = HubRegistry::new();
+        let _guard = hub.register_prices(Arc::new(FixedSymbols::new(vec!["BTCUSDT".into()])));
+        let feed = FakeFeed {
+            url,
+            data_idle: Some(Duration::from_millis(250)),
+        };
+        let mut backoff = ReconnectBackoff::new();
+        let quotes = QuoteTable::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_connection("test", &feed, &hub, &quotes, None, &mut backoff),
+        )
+        .await
+        .expect("run_connection 超时");
+
+        assert!(res.is_ok(), "有数据帧时不应触发数据看门狗: {res:?}");
+        server.abort();
+    }
+
+    /// 期望集为空（没人订阅）时，即使启用钩子也不能因无数据判死。
+    #[tokio::test]
+    async fn no_expected_symbols_never_triggers_data_idle() {
+        let (url, server) =
+            spawn_ping_only_server(Duration::from_millis(600), Duration::from_millis(20)).await;
+        let hub = HubRegistry::new(); // 空期望集
+        let feed = FakeFeed {
+            url,
+            data_idle: Some(Duration::from_millis(100)),
+        };
+        let mut backoff = ReconnectBackoff::new();
+        let quotes = QuoteTable::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_connection("test", &feed, &hub, &quotes, None, &mut backoff),
+        )
+        .await
+        .expect("run_connection 超时");
+
+        assert!(res.is_ok(), "无订阅时不应触发数据看门狗: {res:?}");
+        server.abort();
+    }
+
+    /// 未实现钩子（默认 None，如 deribit/hyperliquid）时行为完全不变：
+    /// 连接不断开、也不因无数据被判死。
+    #[tokio::test]
+    async fn data_idle_disabled_when_feed_opt_out() {
+        use crate::market::FixedSymbols;
+        use std::sync::Arc;
+
+        let (url, server) =
+            spawn_ping_only_server(Duration::from_millis(700), Duration::from_millis(20)).await;
+        let hub = HubRegistry::new();
+        let _guard = hub.register_prices(Arc::new(FixedSymbols::new(vec!["BTCUSDT".into()])));
+        let feed = FakeFeed {
+            url,
+            data_idle: None,
+        };
+        let mut backoff = ReconnectBackoff::new();
+        let quotes = QuoteTable::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_connection("test", &feed, &hub, &quotes, None, &mut backoff),
+        )
+        .await
+        .expect("run_connection 超时");
+
+        assert!(res.is_ok(), "默认不启用数据看门狗: {res:?}");
         server.abort();
     }
 
