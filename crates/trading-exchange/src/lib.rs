@@ -15,7 +15,8 @@
 //!   panic 后自愈）（纯内核、零 channel、`Arc<Mutex>` 短临界区）。
 //! - [`market_ws`]：可组合引擎 [`market_ws::WsHubEngine`]——WS 三家共用的唯一连接生命周期
 //!   （退避/10s Ping/5s 看门狗 20s 判死/500ms 对账/重连整体重放；按所可选的
-//!   数据面静默看门狗——连接存活但无 tick/bar 即重连，当前仅 Binance 启用）+ [`market_ws::WsMarketFeed`]
+//!   数据面静默看门狗——连接存活但业务数据静默即重连（有 K线订阅时只认定稿 bar，
+//!   价格 tick 不续命；当前仅 Binance 启用 180s））+ [`market_ws::WsMarketFeed`]
 //!   协议端口（各所只留协议纯函数）。引擎**自身不实现** `MarketDataStream`，由各所具名流
 //!   委托，新增所内额外处理不必改引擎或上层。
 //! - CTP 是单连接阻塞特例：业务兴趣 ∪ K线期望共用一条 `ctp-md` 线程，tick 按作用域
