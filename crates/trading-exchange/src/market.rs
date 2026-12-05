@@ -182,8 +182,9 @@ impl DesiredSource for InterestSource {
 ///
 /// **契约（硬约束）**：同步、纯内存、廉价（比较/差分/写内存表/入既有队列），
 /// 禁止 IO、await、长锁，目标 <1µs。调用方以 `catch_unwind` + 单次耗时计时隔离：
-/// 南向网络路由消费者 panic/超时会被摘除；本地无条件下游按注册策略处理
-/// （持久化 sink 不测耗时、panic 后自愈），均不影响连接与其它消费者。
+/// 南向网络路由消费者 panic/超时会被摘除；本地 K线桥与无条件下游按注册策略处理
+/// （K线桥慢/panic 仅边沿告警不摘除；持久化 sink 不测耗时、panic 后自愈），
+/// 均不影响连接与其它消费者。
 pub trait BarSink: Send + Sync {
     /// 一根 K线定稿时被同步调用。
     fn on_bar(&self, bar: &Kline);
@@ -232,6 +233,9 @@ pub trait MarketDataStream: Send + Sync {
     fn subscribe_prices(&self, src: Arc<dyn DesiredSource>) -> anyhow::Result<SubscriptionGuard>;
 
     /// 订阅 K线：登记期望来源 + 定稿回调，返回凭证，drop 退订。
+    ///
+    /// 各实现应把 sink 作为**本地 K线桥**注册（慢/panic 仅边沿告警、不摘除来源），
+    /// 避免行情抖动连带删除期望符号 → 订阅并集变空 → K线永久停更。
     fn subscribe_klines(
         &self,
         src: Arc<dyn DesiredSource>,
