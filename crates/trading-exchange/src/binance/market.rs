@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::SinkExt;
@@ -100,12 +99,6 @@ impl WsMarketFeed for BinanceMarketFeed {
         } else {
             SPOT_URL
         }
-    }
-
-    /// Binance 行情数据面看门狗：180s 内没有解出任何 tick/bar（连接与 Ping/Pong
-    /// 正常）即判假活，强制断开重连。仅本所启用；deribit/hyperliquid 维持默认 None。
-    fn data_idle_timeout(&self) -> Option<Duration> {
-        Some(Duration::from_secs(180))
     }
 
     fn reconcile(
@@ -314,19 +307,6 @@ mod tests {
 
     fn syms(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// 数据面看门狗只对 Binance 启用（spot/futures 两个实例均为 180s）。
-    #[test]
-    fn data_idle_watchdog_enabled_for_both_binance_feeds() {
-        assert_eq!(
-            BinanceMarketFeed::spot().data_idle_timeout(),
-            Some(Duration::from_secs(180))
-        );
-        assert_eq!(
-            BinanceMarketFeed::futures().data_idle_timeout(),
-            Some(Duration::from_secs(180))
-        );
     }
 
     #[test]
