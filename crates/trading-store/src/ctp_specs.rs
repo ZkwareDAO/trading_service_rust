@@ -19,7 +19,8 @@ pub struct InstrumentSpecRow {
     pub exchange_id: String,
     pub product_id: String,
     pub instrument_name: String,
-    /// 产品类型（'1'=期货）。
+    /// 产品类型：`InstrumentSpecRow` 内部保留 CTP ASCII（'1'=49 期货 / '2'=50 期权），
+    /// 落盘时统一序列化为人类可读 `"1"/"2"`（与 `InstrumentDir::load_from_csv` 对齐）。
     pub product_class: u8,
     pub volume_multiple: i32,
     pub price_tick: f64,
@@ -160,13 +161,16 @@ fn instrument_line(r: &InstrumentSpecRow) -> String {
     // 不变量：CTP 合约代码/交易所/品种/中文名与 YYYYMMDD 日期均保证不含逗号或换行
     // （柜台字符集约束），故可直接按固定 16 列序拼接而无需 csv 转义；若字段来源
     // 放开到可能含逗号的输入，须改用 csv::Writer 以防列错位。
+    //
+    // 注：期权行的保证金率可能为 f64::MAX（柜台未提供）。该字段仅被 CTP 期货持仓
+    // 聚合消费；期权走权利金成本、不读比率，故原样落盘、不做特殊处理。
     format!(
         "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         r.instrument_id,
         r.exchange_id,
         r.product_id,
         r.instrument_name,
-        r.product_class,
+        product_class_field(r.product_class),
         r.volume_multiple,
         r.price_tick,
         r.min_limit_volume,
@@ -179,6 +183,20 @@ fn instrument_line(r: &InstrumentSpecRow) -> String {
         r.open_date,
         r.expire_date
     )
+}
+
+/// `product_class` 落盘口径：CTP ASCII '1'/'2'（49/50）→ 人类可读 `"1"/"2"`。
+///
+/// 柜台返回 `THOST_FTDC_PC_Future/Options` 的字符值，`InstrumentSpecRow` 原样保存
+/// ASCII；而 `InstrumentDir::load_from_csv` 按 `"1"/"2"` 解析。这里统一为后者，
+/// 保证 `refresh-specs` 落盘文件在重启后能被冷启动加载。其余产品类型原样数字
+/// 输出（loader 不收，行为与修复前一致）。
+fn product_class_field(class: u8) -> String {
+    match class {
+        b'1' | 1 => "1".to_string(),
+        b'2' | 2 => "2".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn commission_line(r: &CommissionSpecRow) -> String {
@@ -273,5 +291,32 @@ mod tests {
             .unwrap();
         let p = store.latest_instrument_path().unwrap();
         assert!(p.ends_with("latest/instruments.csv"));
+    }
+
+    #[test]
+    fn product_class_written_as_friendly_digits() {
+        // 柜台 ASCII 49/50 落盘为 "1"/"2"；旧式的 1/2 亦归一，保证 loader 可读回。
+        let dir = tempfile::tempdir().unwrap();
+        let store = CtpSpecsStore::new(dir.path().to_path_buf());
+        store
+            .save_instruments(
+                "2026-12-08",
+                &[
+                    inst("rb2705", "rb", b'1', true),
+                    inst("rb2705C3600", "rb_o", b'2', true),
+                    inst("cu2701", "cu", 1, true),
+                    inst("cu2701C70000", "cu_o", 2, true),
+                ],
+            )
+            .unwrap();
+
+        let text =
+            std::fs::read_to_string(dir.path().join("ctp-specs/latest/instruments.csv")).unwrap();
+        let classes: Vec<&str> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(4).unwrap())
+            .collect();
+        assert_eq!(classes, vec!["1", "2", "1", "2"]);
     }
 }

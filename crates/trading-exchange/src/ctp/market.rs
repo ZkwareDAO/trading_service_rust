@@ -60,7 +60,10 @@ const FUTURE_TICK_WARN_INTERVAL_MS: i64 = 60_000;
 /// 兴趣集为空时的保活重查间隔：线程不退出，睡一个分片周期后重读兴趣集。
 /// 固定间隔、**不走** [`ReconnectBackoff`]——兴趣集是冷启动竞态下的临时空窗
 /// （持仓对账尚未载入），不能被断线退避阶梯拖住；睡眠受停机标志分片打断。
-const MD_IDLE_POLL: Duration = Duration::from_secs(5);
+///
+/// 取 3s：CTP 首单预热预算 5s（`QUOTE_WARM_TIMEOUT`），需覆盖「空集唤醒 +
+/// 建连/登录/订阅/首 tick」；与 5s 持平会让安静服务的首单偶发超时。
+const MD_IDLE_POLL: Duration = Duration::from_secs(3);
 
 /// CTP 行情写入目标键（venue/kind 恒为 Ctp/Futures）。
 fn instrument_key(symbol: &str) -> Instrument {
@@ -746,6 +749,10 @@ fn reconcile_subscriptions(
 ) {
     let desired_business: std::collections::HashSet<String> =
         ctp_subscription_symbols(interests).into_iter().collect();
+    let newly_business: Vec<&String> = desired_business.difference(&state.business).collect();
+    if !newly_business.is_empty() {
+        tracing::debug!(?newly_business, "CTP 业务路由集新增符号");
+    }
     let (desired_kline, has_demand) = match kline {
         Some(k) => (
             k.stream

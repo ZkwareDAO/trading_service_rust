@@ -35,6 +35,8 @@ pub mod market_ws;
 pub mod port;
 pub mod position_profile;
 pub mod provider;
+/// 行情预热登记表（CTP 首单缺盘口时临时并入业务兴趣）。
+pub mod quote_demand;
 pub mod reconcile;
 pub mod registry;
 pub mod runtime;

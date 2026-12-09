@@ -161,8 +161,14 @@ impl AppState {
             account_lookup,
             store.leverage_repo(),
         ));
+        // 首单行情预热登记：CTP 适配器与兴趣供给共享同一 Arc（登记→订阅→写盘口）。
+        let quote_demand = Arc::new(trading_exchange::quote_demand::QuoteDemand::default());
         let market_interest: Arc<dyn trading_exchange::port::MarketInterest> =
-            Arc::new(MarketInterests::new(positions.clone(), watch_rules.clone()));
+            Arc::new(MarketInterests::new(
+                positions.clone(),
+                watch_rules.clone(),
+                Arc::clone(&quote_demand),
+            ));
 
         // K线服务提前构造：CTP 需要把其「无条件全量持久化 sink」经 ProviderDeps 注入
         // 交易所适配层（非主力/零订阅也落 CSV）；句柄全部取自 store 单例，fan-out
@@ -208,6 +214,7 @@ impl AppState {
             venue: venue.deribit,
             hyperliquid: venue.hyperliquid,
             market_interest: Some(Arc::clone(&market_interest)),
+            quote_demand,
             // CTP 运行参数：venue.toml [ctp] 段（venue_config 已回退 vendored 缺省）。
             #[cfg(feature = "ctp")]
             ctp: venue.ctp.clone(),

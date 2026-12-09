@@ -330,6 +330,7 @@ impl VenueProvider for CtpProvider {
             Arc::clone(&session.mailbox),
             Arc::clone(&self.instrument_dir),
             Arc::clone(&self.deps.quotes),
+            Arc::clone(&self.deps.quote_demand),
             self.config.shfe_market_drift_ticks,
             self.config.market_limit_exchanges.clone(),
         )))
@@ -476,6 +477,7 @@ mod tests {
             },
             hyperliquid: crate::hyperliquid::provider::HyperliquidConfig::default_config(),
             market_interest: None,
+            quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
             ctp: test_config(),
             ctp_ticks: Arc::new(trading_core::kline::TickTable::new()),
             ctp_last_stats: Arc::new(trading_core::kline::LastTickStatTable::new()),

@@ -4,10 +4,11 @@
 //! tokio 调度器；本结构是 tokio 侧的薄门面。
 
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 
 use crate::api::{
     BalanceInfo, ExchangeApi, OrderAck, OrderLookup, OrderRef, PlaceErrorKind, PlaceOrderRequest,
-    PositionInfo, ReferencePrice,
+    PositionInfo, PriceBasis, ReferencePrice,
 };
 use crate::ctp::mailbox::{
     CancelJob, PendingInsert, QueryBalanceJob, QueryOrderJob, QueryPositionsJob, SessionMailbox,
@@ -15,6 +16,8 @@ use crate::ctp::mailbox::{
 };
 use crate::ctp::order_ref::OrderRefRegistry;
 use crate::ctp::prep;
+use crate::quote_demand::QuoteDemand;
+use trading_models::OrderType;
 
 /// 组装下单应答（三处构造共用的字段骨架：placed_* 随请求透传）。
 fn make_ack(
@@ -47,6 +50,10 @@ const CANCEL_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const POSITIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// 查资金账户等待回执超时（与查仓同一在途闸门，给同样的 10s 余量）。
 const BALANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 市价单首次下单时等待行情订阅生效的上限（预留后续提为 `[ctp] quote_wait_ms`）。
+const QUOTE_WARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 预热轮询粒度：MD 线程 1s 对账 + 订阅首 tick，100ms 足够细且无谓空转少。
+const QUOTE_WARM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// 等待会话线程查询回执：断线（Sender drop）与超时都映射为带业务名的错误。
 ///
@@ -76,10 +83,14 @@ pub struct CtpApi {
     instrument_dir: std::sync::Arc<crate::ctp::instrument_dir::InstrumentDir>,
     /// 共享行情表（SHFE 市价转限价读 best bid/ask）。
     quotes: std::sync::Arc<trading_core::quote::QuoteTable>,
+    /// 下单预热登记（与宿主兴趣供给共享；缺盘口时临时并入业务兴趣）。
+    quote_demand: std::sync::Arc<QuoteDemand>,
     /// SHFE 市价开仓穿价漂移档数（CTP 独立配置）。
     shfe_drift_ticks: i64,
     /// 哪些交易所的市价单转对手价限价（默认 SHFE；CFFEX 需加入）。
     market_limit_exchanges: Vec<String>,
+    /// 缺盘口时等待订阅生效的上限（生产常量；测试可注入短值）。
+    quote_warm_timeout: std::time::Duration,
 }
 
 impl CtpApi {
@@ -90,6 +101,7 @@ impl CtpApi {
         mailbox: std::sync::Arc<SessionMailbox>,
         instrument_dir: std::sync::Arc<crate::ctp::instrument_dir::InstrumentDir>,
         quotes: std::sync::Arc<trading_core::quote::QuoteTable>,
+        quote_demand: std::sync::Arc<QuoteDemand>,
         shfe_drift_ticks: i64,
         market_limit_exchanges: Vec<String>,
     ) -> Self {
@@ -99,8 +111,37 @@ impl CtpApi {
             mailbox,
             instrument_dir,
             quotes,
+            quote_demand,
             shfe_drift_ticks,
             market_limit_exchanges,
+            quote_warm_timeout: QUOTE_WARM_TIMEOUT,
+        }
+    }
+
+    /// 等待某合约盘口就绪：已在 → 立即返回；缺 → 登记 demand 并轮询至 `timeout`。
+    ///
+    /// MD 线程按业务兴趣 1s 对账，发现登记后订阅并在首个 tick 写 QuoteTable；
+    /// 超时返回 `None`，由调用方按原 `DataNotReady` 语义拒单/报错。
+    async fn wait_quote_book(
+        &self,
+        instrument: &str,
+        timeout: std::time::Duration,
+    ) -> Option<prep::MarketRef> {
+        if let Some(book) = prep::read_ctp_book(&self.quotes, instrument) {
+            return Some(book);
+        }
+        // 先登记再轮询：登记即续期，保证 MD 下一对账周期能看到该标的。
+        self.quote_demand.register(instrument);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(book) = prep::read_ctp_book(&self.quotes, instrument) {
+                return Some(book);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            tokio::time::sleep(QUOTE_WARM_POLL_INTERVAL.min(deadline - now)).await;
         }
     }
 }
@@ -119,6 +160,17 @@ impl ExchangeApi for CtpApi {
         // 手动下单与规则引擎走同一套 SHFE 市价→穿价限价转换（单一事实源）：
         // 非市价/非 SHFE 原样；SHFE 合约或盘口未就绪（DataNotReady）时不挂起重试
         // （同步请求无保活语义），直接回 rejected ACK，由调用方稍后重试。
+        //
+        // 首单预热：合约目录已就绪但**本地完全无盘口行**时，登记临时行情兴趣并
+        // 有界等待订阅生效（5s 上限）。盘口已在（含单边涨跌停）走原逻辑，零等待。
+        let warm_attempted = req.order_type == OrderType::Market
+            && self.instrument_dir.get(&req.instrument).is_some()
+            && prep::read_ctp_book(&self.quotes, &req.instrument).is_none();
+        if warm_attempted {
+            let _ = self
+                .wait_quote_book(&req.instrument, self.quote_warm_timeout)
+                .await;
+        }
         let req = match prep::prepare_ctp_market(
             &self.instrument_dir,
             &self.quotes,
@@ -128,12 +180,12 @@ impl ExchangeApi for CtpApi {
         ) {
             Ok(prepared) => prepared,
             Err(crate::api::PlaceDefer::DataNotReady) => {
-                return Ok(make_ack(
-                    req,
-                    false,
-                    None,
-                    Some("CTP 合约/对手盘行情尚未就绪，市价单暂不可下单，请稍后重试".into()),
-                ));
+                let message = if warm_attempted {
+                    "CTP 行情尚未就绪（盘口等待超时），市价单暂不可下单，请稍后重试"
+                } else {
+                    "CTP 合约/对手盘行情尚未就绪，市价单暂不可下单，请稍后重试"
+                };
+                return Ok(make_ack(req, false, None, Some(message.into())));
             }
             // 当前 check_close_spread 恒放行（价差闸门为预留位），此臂暂不可达；
             // 保留是为将来启用闸门时手动路径有与规则引擎一致的兜底，勿当死代码删除。
@@ -317,9 +369,29 @@ impl ExchangeApi for CtpApi {
         }
     }
 
-    /// 参考价来自公共行情流（market.rs 写 QuoteTable），不直连柜台。
-    async fn get_reference_price(&self, _instrument: &str) -> anyhow::Result<ReferencePrice> {
-        anyhow::bail!("CTP 参考价经公共行情流获取（market.rs）")
+    /// 参考价来自公共行情流（market.rs 写 QuoteTable），不直连柜台：
+    /// 本地缺盘口时复用市价预热（登记 + 有界等待），取到后返回买卖中点。
+    /// 接口无委托方向参数，单边盘口（涨跌停）退回可用侧。
+    async fn get_reference_price(&self, instrument: &str) -> anyhow::Result<ReferencePrice> {
+        // 未知/未预热合约不登记：否则会让 MD 尝试订阅无效符号并白等一个超时。
+        if self.instrument_dir.get(instrument).is_none() {
+            anyhow::bail!("CTP 合约未预热（或未知合约），无法取参考价");
+        }
+        let book = self
+            .wait_quote_book(instrument, self.quote_warm_timeout)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("CTP 行情尚未就绪（盘口等待超时），无法取参考价"))?;
+        let price = match (book.bid, book.ask) {
+            (Some(bid), Some(ask)) => (bid + ask) / Decimal::from(2),
+            (Some(price), None) | (None, Some(price)) => price,
+            // 防御：read_ctp_book 已保证至少一侧有效，此臂实际不可达。
+            (None, None) => anyhow::bail!("CTP 盘口无有效买卖价，无法取参考价"),
+        };
+        Ok(ReferencePrice {
+            instrument: instrument.to_string(),
+            basis: PriceBasis::Mid,
+            price,
+        })
     }
 }
 
@@ -352,15 +424,19 @@ mod tests {
         instrument_dir: std::sync::Arc<crate::ctp::instrument_dir::InstrumentDir>,
         quotes: std::sync::Arc<trading_core::quote::QuoteTable>,
     ) -> CtpApi {
-        CtpApi::new(
+        let mut api = CtpApi::new(
             "acct".into(),
             order_refs,
             mailbox,
             instrument_dir,
             quotes,
+            std::sync::Arc::new(QuoteDemand::default()),
             1,
             vec!["SHFE".into()],
-        )
+        );
+        // 测试注入 20ms 预热上限：无盘口用例不真等 5s，语义不变。
+        api.quote_warm_timeout = std::time::Duration::from_millis(20);
+        api
     }
 
     /// 构造带 SHFE 合约（tick）与双边盘口的手动下单 API。
@@ -417,6 +493,24 @@ mod tests {
             time_in_force: Some(TimeInForce::Ioc),
             client_order_id: format!("0x{}", "b".repeat(32)),
         }
+    }
+
+    /// 把 rb2510 合约静态信息写入测试目录（tick=1，期货）。
+    fn remember_rb2510(dir: &crate::ctp::instrument_dir::InstrumentDir, exchange: &str) {
+        use crate::ctp::core::event::InstrumentInfo;
+        dir.remember(InstrumentInfo {
+            instrument: "rb2510".into(),
+            exchange_id: exchange.into(),
+            product_id: "rb".into(),
+            product_class: PRODUCT_FUTURES,
+            is_trading: true,
+            volume_multiple: 10,
+            price_tick: 1.0,
+            max_limit_volume: 0,
+            max_market_volume: 0,
+            long_margin_ratio: 0.0,
+            short_margin_ratio: 0.0,
+        });
     }
 
     #[tokio::test]
@@ -989,5 +1083,189 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(api2.get_positions().await.is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    // ---- 首单行情预热 ----
+
+    #[tokio::test]
+    async fn wait_quote_book_registers_demand_then_times_out() {
+        // Arrange：空盘口 + 共享登记表。
+        let demand = std::sync::Arc::new(QuoteDemand::default());
+        let api = CtpApi::new(
+            "acct".into(),
+            std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new()),
+            std::sync::Arc::new(SessionMailbox::new()),
+            std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new()),
+            std::sync::Arc::new(trading_core::quote::QuoteTable::new()),
+            std::sync::Arc::clone(&demand),
+            1,
+            vec!["SHFE".into()],
+        );
+
+        // Act：短超时等待（无 MD 线程，必然超时）。
+        let got = api
+            .wait_quote_book("rb2705", std::time::Duration::from_millis(30))
+            .await;
+
+        // Assert：超时返回 None，且标的已登记（MD 下轮对账即可订阅）。
+        assert!(got.is_none());
+        assert_eq!(demand.instruments(), vec!["rb2705".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn wait_quote_book_returns_immediately_when_book_present() {
+        let (api, _, _) = shfe_api_with_book(3204.0, 3205.0);
+        let start = std::time::Instant::now();
+        let book = api
+            .wait_quote_book("rb2510", std::time::Duration::from_secs(5))
+            .await
+            .expect("已有盘口应立即可读");
+        assert_eq!(book.bid, Some(Decimal::from(3204)));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn get_reference_price_uses_book_mid() {
+        // 双边盘口 → 买卖中点（basis=Mid），与 cashqty 的参考价口径一致。
+        let (api, _, _) = shfe_api_with_book(3204.0, 3205.0);
+        let rp = api.get_reference_price("rb2510").await.unwrap();
+        assert_eq!(rp.basis, PriceBasis::Mid);
+        assert_eq!(rp.price, Decimal::new(32045, 1));
+    }
+
+    #[tokio::test]
+    async fn get_reference_price_errors_when_book_never_arrives() {
+        // 合约已预热但盘口始终不来：等待超时后报“行情尚未就绪”。
+        let dir = std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new());
+        remember_rb2510(&dir, "SHFE");
+        let api = test_api(
+            std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new()),
+            std::sync::Arc::new(SessionMailbox::new()),
+            dir,
+            std::sync::Arc::new(trading_core::quote::QuoteTable::new()),
+        );
+        let err = api.get_reference_price("rb2510").await.unwrap_err();
+        assert!(err.to_string().contains("尚未就绪"));
+    }
+
+    #[tokio::test]
+    async fn get_reference_price_rejects_unknown_contract_without_wait() {
+        // 目录未预热：快速失败，不登记、不空等一个预热超时。
+        let api = test_api(
+            std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new()),
+            std::sync::Arc::new(SessionMailbox::new()),
+            std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new()),
+            std::sync::Arc::new(trading_core::quote::QuoteTable::new()),
+        );
+        let start = std::time::Instant::now();
+        let err = api.get_reference_price("rb9999").await.unwrap_err();
+        assert!(err.to_string().contains("合约未预热"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn get_reference_price_uses_available_side_when_single_sided() {
+        // 单边盘口（涨跌停）：取可用侧，而非要求双边。
+        let (bid_only, _, _) = shfe_api_with_book(3204.0, 0.0);
+        assert_eq!(
+            bid_only.get_reference_price("rb2510").await.unwrap().price,
+            Decimal::from(3204)
+        );
+        let (ask_only, _, _) = shfe_api_with_book(0.0, 3205.0);
+        assert_eq!(
+            ask_only.get_reference_price("rb2510").await.unwrap().price,
+            Decimal::from(3205)
+        );
+    }
+
+    #[tokio::test]
+    async fn place_order_warms_then_succeeds_when_book_arrives() {
+        // 首单无盘口 → 等待期间（模拟 MD 首 tick）盘口落地 → 正常转限价受理。
+        let registry = std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new());
+        let mailbox = std::sync::Arc::new(SessionMailbox::new());
+        let dir = std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new());
+        remember_rb2510(&dir, "SHFE");
+        let quotes = std::sync::Arc::new(trading_core::quote::QuoteTable::new());
+        let mut api = test_api(
+            registry,
+            mailbox.clone(),
+            dir,
+            std::sync::Arc::clone(&quotes),
+        );
+        api.quote_warm_timeout = std::time::Duration::from_millis(500);
+
+        let quotes_pub = std::sync::Arc::clone(&quotes);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut u = trading_core::quote::QuoteUpdate::new(1);
+            u.book = Some(trading_models::TopOfBook::new(
+                Some(Decimal::from(3204)),
+                Some(Decimal::from(3205)),
+            ));
+            quotes_pub.apply(
+                &trading_models::Instrument::new(
+                    trading_models::Venue::Ctp,
+                    trading_models::MarketKind::Futures,
+                    "rb2510",
+                ),
+                u,
+            );
+        });
+
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let cap2 = captured.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                if let Some(SessionRequest::Insert(p)) = mailbox.take_next() {
+                    *cap2.lock().await = Some(p.req.price);
+                    let _ = p.reply.send(Ok(0));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let ack = api
+            .place_order(&market_req(Side::Buy, false))
+            .await
+            .unwrap();
+        responder.await.unwrap();
+        assert!(ack.accepted, "盘口在等待窗口内落地后应受理");
+        assert_eq!(*captured.lock().await, Some(3206.0));
+    }
+
+    #[tokio::test]
+    async fn place_order_reject_message_distinguishes_warm_timeout_and_missing_contract() {
+        // 合约已预热但无盘口 → 超时文案。
+        let dir = std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new());
+        remember_rb2510(&dir, "DCE");
+        let warmed = test_api(
+            std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new()),
+            std::sync::Arc::new(SessionMailbox::new()),
+            dir,
+            std::sync::Arc::new(trading_core::quote::QuoteTable::new()),
+        );
+        let msg = warmed
+            .place_order(&market_req(Side::Buy, false))
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+        assert!(msg.contains("盘口等待超时"), "{msg}");
+
+        // 合约目录为空 → 原有“合约/对手盘”文案（不走预热）。
+        let missing = test_api(
+            std::sync::Arc::new(crate::ctp::order_ref::OrderRefRegistry::new()),
+            std::sync::Arc::new(SessionMailbox::new()),
+            std::sync::Arc::new(crate::ctp::instrument_dir::InstrumentDir::new()),
+            std::sync::Arc::new(trading_core::quote::QuoteTable::new()),
+        );
+        let msg = missing
+            .place_order(&market_req(Side::Buy, false))
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+        assert!(msg.contains("合约/对手盘"), "{msg}");
     }
 }
