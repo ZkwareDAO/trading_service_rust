@@ -79,6 +79,59 @@ pub fn validate_entries(entries: Vec<(&str, &str)>) -> Result<(), String> {
     Ok(())
 }
 
+/// 批内引用图：返回每条条目被**其它**条目 `rule:<ref>` 引用的前驱条目下标列表。
+///
+/// 前驱非空即「后继条目」（链的被动侧）；空为「普通条目」（自引用不计跨条引用，
+/// 按普通条目处理）。调用方据此拓扑决策：后继需等全部前驱决策完毕才可决策；
+/// 互相引用成环时没有任何入口，调用方将剩余条目降级为普通条目。
+pub fn predecessor_index_map(entries: Vec<(&str, &str)>) -> Vec<Vec<usize>> {
+    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, (name, _)) in entries.iter().enumerate() {
+        by_name.insert(name.trim(), i);
+    }
+    let mut preds = vec![Vec::new(); entries.len()];
+    for (i, (_, action)) in entries.iter().enumerate() {
+        if let Some(RawAction::Ref(r)) = RawAction::parse(action) {
+            if let Some(&t) = by_name.get(r.as_str()) {
+                if t != i {
+                    preds[t].push(i);
+                }
+            }
+        }
+    }
+    preds
+}
+
+/// 解析已落库 action 串指向的数字 id；仅 `rule:<数字>` 返回 Some。
+///
+/// 用于从库存前驱行的当前指针反推其后继（入库瞬间的占位 `rule:<ref>`/self 返回 None）。
+pub fn action_target_id(action: &str) -> Option<u64> {
+    match RawAction::parse(action)? {
+        RawAction::Id(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// 后继条目可否复用既有行（纯判定部分）：入参为各前驱的
+/// `(本轮是否复用了存量规则, 其库存 action 指向的规则 id)`。
+///
+/// 全部前驱都复用存量且指向**同一** id 时返回该 id；任一前驱本轮新建、
+/// 指向不一致或无指针 → None，调用方新建行并在第二遍把前驱改指新行。
+pub fn shared_existing_target(preds: Vec<(bool, Option<u64>)>) -> Option<u64> {
+    let mut shared: Option<u64> = None;
+    for (reused, target) in preds {
+        if !reused {
+            return None;
+        }
+        match (shared, target) {
+            (None, Some(t)) => shared = Some(t),
+            (Some(a), Some(b)) if a == b => {}
+            _ => return None,
+        }
+    }
+    shared
+}
+
 /// 客户端 ref → 落库后真实规则 id 的映射（第二遍回填用）。
 #[derive(Debug, Default)]
 pub struct RefIdMap {
@@ -183,5 +236,43 @@ mod tests {
         assert_eq!(map.backfill_action("rule:42"), "rule:42");
         // 未知 ref 无法回填。
         assert!(map.backfill_action_opt("rule:nope").is_none());
+    }
+
+    #[test]
+    fn predecessor_map_classifies_successors() {
+        // roi 条目引用 dd ref：dd 是后继，roi 是普通条目；前向引用同样识别。
+        let entries = vec![("roi", "rule:dd"), ("dd", "self")];
+        let preds = predecessor_index_map(entries);
+        assert_eq!(preds[0], Vec::<usize>::new());
+        assert_eq!(preds[1], vec![0]);
+
+        // 自引用不构成跨条引用；多对一时后继有多个前驱。
+        let entries = vec![("a", "rule:a"), ("b", "rule:c"), ("c", "rule:c")];
+        let preds = predecessor_index_map(entries);
+        assert_eq!(preds[0], Vec::<usize>::new());
+        assert_eq!(preds[1], Vec::<usize>::new());
+        assert_eq!(preds[2], vec![1]);
+    }
+
+    #[test]
+    fn shared_existing_target_requires_uniform_pointers() {
+        // 单一前驱复用存量且指向 7 → 可复用 7。
+        assert_eq!(shared_existing_target(vec![(true, Some(7))]), Some(7));
+        // 多对一共用：两前驱都指向同一行 → 维持批内共用结构。
+        assert_eq!(
+            shared_existing_target(vec![(true, Some(7)), (true, Some(7))]),
+            Some(7)
+        );
+        // 任一前驱本轮新建/无指针/指向不同 → 不复用。
+        assert_eq!(shared_existing_target(vec![(false, Some(7))]), None);
+        assert_eq!(shared_existing_target(vec![(true, None)]), None);
+        assert_eq!(
+            shared_existing_target(vec![(true, Some(7)), (true, Some(8))]),
+            None
+        );
+        // action_target_id：只有数字形态返回 Some。
+        assert_eq!(action_target_id("rule:42"), Some(42));
+        assert_eq!(action_target_id("self"), None);
+        assert_eq!(action_target_id("rule:dd"), None);
     }
 }
