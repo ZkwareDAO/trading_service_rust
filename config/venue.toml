@@ -27,6 +27,15 @@ slippage = "0.05"
 # kline_symbols = ["BTCUSDT", "ETHUSDT"]
 kline_symbols = []
 
+[xili]
+# 本地模拟所端点名（与 --exchange 名一致；默认 xili）。
+# 服务启动即向该端点订阅下方合约；xili-exchange 用 --kline-dir 读同名 Bar CSV 回放，
+# --tick-dir 读 CTP 15 列 tick 并聚合 1m bar 一并推送。
+exchange = "xili"
+# 启动即订阅的 1m K线合约（BTCUSDT 来自 Bar CSV；cu2512 来自 CTP tick 聚合）。
+# 留空则由策略客户端运行时 subscribe_kline 动态订阅。
+kline_symbols = []
+
 # —— K线历史缺失自动回补（仅 binance/deribit/hyperliquid；CTP 无历史接口不生效）——
 [kline.backfill]
 # 自动回补轮询周期；"0" = 关闭后台自动回补（管理面手动补区间 POST /admin/klines/backfill 仍可用）。

@@ -57,7 +57,11 @@ impl ExchangeRegistry {
         );
         let binance: Arc<dyn VenueProvider> =
             Arc::new(crate::binance::provider::BinanceProvider::new(deps.clone()));
-        let xili: Arc<dyn VenueProvider> = Arc::new(XiliProvider::new(endpoints, http));
+        let xili: Arc<dyn VenueProvider> = Arc::new(XiliProvider::new(
+            endpoints,
+            http,
+            deps.persist_bar_sink.clone(),
+        ));
         // xili 排在前：同名端点名时本地模拟所优先（便于教学/联调覆盖）。
         let providers: Vec<Arc<dyn VenueProvider>> = vec![xili, deribit, hyperliquid, binance];
         // 仅 ctp feature 下会向列表 push，故 mut 按 cfg 重绑定（无 ctp 构建避免 unused_mut）。

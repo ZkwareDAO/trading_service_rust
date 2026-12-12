@@ -16,6 +16,30 @@ use tokio::sync::{Mutex, MutexGuard};
 
 /// 与生产一致的 account.csv 表头（7 列）。
 const ACCOUNT_HEADER: &str = "id,name,exchange,credentials,deleted,created_at,updated_at\n";
+
+/// 合成 Bar CSV：两根 BTCUSDT 1m K线（仓库自带格式）。
+const MARKET_BAR_CSV: &str =
+    "exchange,symbol,trading_day,open,high,low,close,volume,quote_volume,start_time,end_time\n\
+binance,BTCUSDT,20261130,80000,80100,79900,80050,12,960600.5,1798675200000,1798675260000\n\
+binance,BTCUSDT,20261130,80050,80200,80000,80150,8,641200,1798675260000,1798675320000\n";
+
+/// 合成 CTP tick CSV：两笔同分钟 + 一笔跨分钟（15 列历史逐笔格式）。
+const MARKET_TICK_CSV: &str = "exchange,symbol,open,high,low,price,cum_volume,cum_amount,last_volume,last_amount,trade_type,cum_position,quotes,created_at,type\n\
+SHFE,cu2512,79500,80000,79400,79800,100,7980000,5,399000,0,1000,\"[{'bid_p': 79790.0, 'bid_v': 3, 'ask_p': 79810.0, 'ask_v': 2}]\",2026-11-30 09:00:10.000000+08:00,14\n\
+SHFE,cu2512,79500,80000,79400,79900,103,8007970,3,239700,0,1000,\"[]\",2026-11-30 09:00:20.000000+08:00,14\n\
+SHFE,cu2512,79500,80000,79400,79950,106,8023940,3,239700,0,1000,\"[]\",2026-11-30 09:01:05.000000+08:00,14\n";
+
+/// 第二个 CTP 合约的 tick：用于验证品种前缀订阅会把同品种全部合约都推上来。
+const MARKET_CU2501_TICK_CSV: &str = "exchange,symbol,open,high,low,price,cum_volume,cum_amount,last_volume,last_amount,trade_type,cum_position,quotes,created_at,type\n\
+SHFE,cu2501,79300,79700,79200,79600,50,3980000,2,159200,0,800,\"[]\",2026-11-30 09:00:20.000000+08:00,14\n";
+
+/// 服务配置：启动即订阅这两个合约（BTCUSDT 来自 Bar CSV，cu2512 来自 tick 聚合）。
+const MARKET_VENUE_TOML: &str =
+    "[xili]\nexchange = \"xili\"\nkline_symbols = [\"BTCUSDT\", \"cu2512\"]\n";
+
+/// 服务配置：以品种前缀 `cu` 订阅，mock 需展开成 cu2501/cu2512 才能推上来。
+const MARKET_PREFIX_VENUE_TOML: &str =
+    "[xili]\nexchange = \"xili\"\nkline_symbols = [\"BTCUSDT\", \"cu\"]\n";
 /// 进程就绪等待上限。
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -87,23 +111,71 @@ async fn serial_guard() -> MutexGuard<'static, ()> {
 impl TestStack {
     /// 启动模拟所与真实服务，并等到 `/health` 就绪。
     pub async fn start() -> Self {
+        Self::start_inner(false, false, false).await
+    }
+
+    /// 同上，但给 xili-exchange 配上 Bar CSV / CTP tick 历史文件，并让服务启动即订阅。
+    pub async fn start_with_market() -> Self {
+        Self::start_inner(true, false, false).await
+    }
+
+    /// 模拟所只拒第一笔下单，用于验证失败路径。
+    pub async fn start_with_reject_once() -> Self {
+        Self::start_inner(false, true, false).await
+    }
+
+    /// 行情按品种前缀订阅（`cu`）：mock 需展开成同品种全部合约再回放。
+    pub async fn start_with_prefix_market() -> Self {
+        Self::start_inner(true, false, true).await
+    }
+
+    async fn start_inner(with_market: bool, reject_once: bool, prefix_symbol: bool) -> Self {
         let serial = serial_guard().await;
         let temp = TempDir::new().expect("创建临时目录");
         let xili_port = free_port();
 
+        let mut xili_args = vec![
+            "--addr".to_string(),
+            format!("127.0.0.1:{xili_port}"),
+            "--instance".to_string(),
+            "xili".to_string(),
+            "--price".to_string(),
+            "80000".to_string(),
+            "--order-fill-times".to_string(),
+            "1".to_string(),
+            "--order-fill-interval".to_string(),
+            "50ms".to_string(),
+        ];
+        if reject_once {
+            xili_args.extend([
+                "--reject-rate".to_string(),
+                "1".to_string(),
+                "--reject-once".to_string(),
+            ]);
+        }
+        if with_market {
+            let market_dir = temp.path().join("market");
+            std::fs::create_dir_all(&market_dir).expect("创建 Bar CSV 目录");
+            std::fs::write(market_dir.join("BTCUSDT.csv"), MARKET_BAR_CSV).expect("写入 Bar CSV");
+            let tick_dir = temp.path().join("ticks");
+            std::fs::create_dir_all(&tick_dir).expect("创建 tick CSV 目录");
+            std::fs::write(tick_dir.join("cu2512.csv"), MARKET_TICK_CSV).expect("写入 tick CSV");
+            if prefix_symbol {
+                std::fs::write(tick_dir.join("cu2501.csv"), MARKET_CU2501_TICK_CSV)
+                    .expect("写入第二个合约 tick CSV");
+            }
+            xili_args.extend([
+                "--kline-dir".to_string(),
+                market_dir.to_string_lossy().into_owned(),
+                "--tick-dir".to_string(),
+                tick_dir.to_string_lossy().into_owned(),
+                "--market-interval-ms".to_string(),
+                "20".to_string(),
+            ]);
+        }
+
         let xili = ChildGuard::spawn(
-            Command::new(env!("CARGO_BIN_EXE_xili-exchange")).args([
-                "--addr",
-                &format!("127.0.0.1:{xili_port}"),
-                "--instance",
-                "xili",
-                "--price",
-                "80000",
-                "--order-fill-times",
-                "1",
-                "--order-fill-interval",
-                "50ms",
-            ]),
+            Command::new(env!("CARGO_BIN_EXE_xili-exchange")).args(&xili_args),
             temp.path().join("xili.log"),
         );
 
@@ -116,6 +188,14 @@ impl TestStack {
         .await;
 
         write_account_file(temp.path());
+        if with_market {
+            let venue_toml = if prefix_symbol {
+                MARKET_PREFIX_VENUE_TOML
+            } else {
+                MARKET_VENUE_TOML
+            };
+            std::fs::write(temp.path().join("venue.toml"), venue_toml).expect("写入 venue.toml");
+        }
         std::fs::create_dir_all(temp.path().join("data")).expect("创建 data 目录");
 
         let mut stack = Self {
@@ -129,6 +209,23 @@ impl TestStack {
         };
         stack.start_service().await;
         stack
+    }
+
+    pub fn service_port(&self) -> u16 {
+        self.service_port
+    }
+
+    /// 服务的 data 目录（K线 CSV 落盘位置）。
+    pub fn data_dir(&self) -> PathBuf {
+        self.temp.path().join("data")
+    }
+
+    /// 服务进程的完整日志（用于断言「tick 已收到」等不可经 REST 观察的事实）。
+    pub fn service_log(&self) -> String {
+        self.service
+            .as_ref()
+            .map(ChildGuard::log_text)
+            .unwrap_or_default()
     }
 
     /// 指向当前服务实例的 REST 客户端。
@@ -255,6 +352,10 @@ impl ChildGuard {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_default()
     }
 
     fn log_tail(&self) -> String {

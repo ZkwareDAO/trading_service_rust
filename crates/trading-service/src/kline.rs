@@ -16,7 +16,7 @@
 //! 增订/退订，本类型不重复调用 subscribe。配置基线（[`BaselineKlines`]）只贡献线
 //! 订阅并集，**不进登记表**，故不产生任何南向推送。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -131,22 +131,25 @@ async fn read_csv_blocking(
 }
 
 /// 一个 K线订阅作用域：交易所 × 标的类别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KlineScope {
-    /// 交易所精确名。
-    pub venue: &'static str,
+    /// 交易所精确名（含 xili/自定义模拟所端点名）。
+    pub venue: String,
     /// 标的类别（与登记表 key 一致）。
     pub itype: InstrumentType,
 }
 
 impl KlineScope {
-    pub const fn new(venue: &'static str, itype: InstrumentType) -> Self {
-        Self { venue, itype }
+    pub fn new(venue: impl Into<String>, itype: InstrumentType) -> Self {
+        Self {
+            venue: venue.into(),
+            itype,
+        }
     }
 
     /// `registry.market_stream(exchange, Some(wire))` 的类别串（与
     /// `normalize_instrument_type` 口径一致）。
-    pub fn wire(self) -> &'static str {
+    pub fn wire(&self) -> &'static str {
         match self.itype {
             InstrumentType::Option => "option",
             _ => "futures",
@@ -154,23 +157,16 @@ impl KlineScope {
     }
 }
 
-/// 支持统一行情流 K线订阅的所及其标的类别（声明式矩阵；xili 不在列）。
-/// binance 本期仅合约（现货 K线未接入），deribit 为期权，hyperliquid/ctp 为合约。
-const KLINE_SCOPES: &[KlineScope] = &[
-    KlineScope::new("binance", InstrumentType::Futures),
-    KlineScope::new("deribit", InstrumentType::Option),
-    KlineScope::new("hyperliquid", InstrumentType::Futures),
-    KlineScope::new("ctp", InstrumentType::Futures),
-];
-
-/// 从活跃交易所名过滤出需要启动 K线订阅的作用域（有序、去重，xili 天然排除）。
+/// 为每个活跃交易所生成作用域（有序、去重）。是否真的支持行情流由 registry 在
+/// `market_stream` 时判定，不支持的所记录后跳过——不再维护硬编码交易所白名单。
 pub fn kline_scopes(active: &[String]) -> Vec<KlineScope> {
-    let active_set: HashSet<&str> = active.iter().map(String::as_str).collect();
-    KLINE_SCOPES
+    let mut out: Vec<KlineScope> = active
         .iter()
-        .copied()
-        .filter(|s| active_set.contains(s.venue))
-        .collect()
+        .map(|venue| KlineScope::new(venue.clone(), venue_itype(venue)))
+        .collect();
+    out.sort_by(|a, b| a.venue.cmp(&b.venue));
+    out.dedup();
+    out
 }
 
 /// 一路配置基线 K线订阅：交易所 × 标的类别 × 启动即订阅的具体合约。
@@ -835,11 +831,12 @@ impl KlineService {
         stream: Arc<dyn MarketDataStream>,
     ) -> anyhow::Result<()> {
         // 期望来源＝配置基线 ∪ 登记表快照（随 500ms 对账动态增退订）。
-        let desired = Arc::new(self.source_for(scope.venue, scope.itype)) as Arc<dyn DesiredSource>;
+        let desired =
+            Arc::new(self.source_for(&scope.venue, scope.itype)) as Arc<dyn DesiredSource>;
         // 四家统一：订阅回调只做南向 fan-out；全量落盘是另一个由装配层无条件注册的
         // sink（引擎/聚合器对每根定稿 bar 都调用，零订阅也落），二者不重复 append。
         tracing::debug!(
-            venue = scope.venue,
+            venue = %scope.venue,
             itype = scope.wire(),
             symbols = ?desired.symbols(),
             "K线作用域 attach（期望集＝配置基线 ∪ 客户端登记表）"
@@ -1108,21 +1105,21 @@ impl KlineService {
     ) {
         for scope in kline_scopes(active) {
             let wire = scope.wire();
-            match exchanges.market_stream(scope.venue, Some(wire)) {
+            match exchanges.market_stream(&scope.venue, Some(wire)) {
                 Ok(stream) => {
                     if let Err(err) = self.attach(&scope, stream) {
                         tracing::warn!(
-                            venue = scope.venue,
+                            venue = %scope.venue,
                             itype = wire,
                             error = %err,
                             "K线订阅建立失败，跳过该作用域"
                         );
                     } else {
-                        tracing::info!(venue = scope.venue, itype = wire, "K线订阅已建立");
+                        tracing::info!(venue = %scope.venue, itype = wire, "K线订阅已建立");
                     }
                 }
                 Err(err) => tracing::warn!(
-                    venue = scope.venue,
+                    venue = %scope.venue,
                     itype = wire,
                     error = %err,
                     "该交易所行情流不可用，跳过 K线订阅"
@@ -1983,20 +1980,22 @@ mod tests {
             "deribit".to_string(),
             "hyperliquid".to_string(),
             "ctp".to_string(),
-            "xili".to_string(), // 本地模拟所：不支持 K线，绝不出现在作用域
+            "xili".to_string(), // 本地模拟所：现由 XiliProvider 提供行情流
         ];
         let scopes = kline_scopes(&active);
-        let got: Vec<(&str, InstrumentType)> = scopes.iter().map(|s| (s.venue, s.itype)).collect();
+        let got: Vec<(&str, InstrumentType)> =
+            scopes.iter().map(|s| (s.venue.as_str(), s.itype)).collect();
         assert_eq!(
             got,
             vec![
                 ("binance", InstrumentType::Futures),
+                ("ctp", InstrumentType::Futures),
                 ("deribit", InstrumentType::Option),
                 ("hyperliquid", InstrumentType::Futures),
-                ("ctp", InstrumentType::Futures),
+                ("xili", InstrumentType::Futures),
             ]
         );
-        assert!(kline_scopes(&["xili".to_string()]).is_empty());
+        assert_eq!(kline_scopes(&["xili".to_string()])[0].wire(), "futures");
         assert_eq!(kline_scopes(&["binance".to_string()])[0].wire(), "futures");
         assert_eq!(kline_scopes(&["deribit".to_string()])[0].wire(), "option");
     }

@@ -109,6 +109,36 @@ cargo run -p trading-service --bin strategy-client -- \
   --option get_positions --exchange demo_venue --account test_binance
 ```
 
+### 模拟行情（文件回放）与拒单注入
+
+`xili-exchange` 除下单/撤单/持仓 REST 与 `/ws` 账户事件外，还提供：
+
+- `/market` 行情 WS：trading-service 主动外连；按订阅集合回放本地历史文件。
+  - `--kline-dir <dir>`：递归读取仓库自带 Bar CSV（文件名即合约）推加密货币 1m bar；
+  - `--tick-dir <dir>`：递归读取 15 列 CTP tick CSV，推原始 tick 并聚合 1m bar；
+  - `--market-interval-ms`（默认 100）每条间隔；0 时按历史时间戳 + `--market-speed`；
+  - `--market-loop`（默认 true）播完循环；`--market-loop-pause-ms`（默认 2500）每轮
+    重推前的等待，需大于服务端分钟聚桶的关桶超时（2s），否则同一根 bar 会被反复
+    并入未关的桶并累积成超大帧。
+- `/klines` REST：同一批 Bar CSV 的历史取数，供 `market_history` 缺口回补。
+- `--reject-rate <0..1>` / `--reject-symbols` / `--reject-once`：下单失败注入，
+  REST 返回 `accepted=false`，trading-service 收敛为 `REJECTED` 终态。
+
+```bash
+# 终端 1：带历史文件回放与 20% 拒单的模拟所
+cargo run -p trading-service --bin xili-exchange -- \
+  --instance xili --addr 127.0.0.1:9200 \
+  --kline-dir ./data/kline/xili/1m \
+  --tick-dir ~/ctp_data/Tick \
+  --market-interval-ms 100 \
+  --reject-rate 0.2
+
+# 终端 2：服务启动即订阅（config/venue.toml）
+[xili]
+exchange = "xili"
+kline_symbols = ["BTCUSDT", "cu2512"]
+```
+
 ## 南向连接鉴权
 
 南向策略连接默认强制 HMAC-SHA256 握手鉴权（协议细节见 [docs/接口文档.md](docs/接口文档.md) 第一部分 §2，

@@ -20,6 +20,9 @@ mod kline;
 mod kline_backfill;
 mod kline_gap;
 mod kline_history;
+/// xili-exchange 模拟行情内核（历史文件读取/CTP tick 聚合/拒单判定），
+/// 供同包 `xili-exchange` 二进制复用；不进入 trading-service 生产装配路径。
+pub mod mock_market;
 mod notify;
 mod order_query;
 mod position_query;

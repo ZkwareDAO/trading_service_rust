@@ -607,7 +607,7 @@ fn kline_symbols(cmd: &SouthCommand) -> Vec<String> {
 
 /// subscribe_kline：校验 exchange/周期/标的后登记（幂等）；交易所侧下轮对账增订。
 async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
-    if let Some(err) = validate_kline(&cmd) {
+    if let Some(err) = validate_kline(&state, &cmd) {
         send_event(
             &state,
             &strategy,
@@ -654,7 +654,7 @@ async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
 
 /// unsubscribe_kline：移除该策略对应订阅（归零自动向交易所退订）。
 async fn unsubscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
-    if let Some(err) = validate_kline(&cmd) {
+    if let Some(err) = validate_kline(&state, &cmd) {
         send_event(
             &state,
             &strategy,
@@ -682,11 +682,14 @@ async fn unsubscribe_kline(state: AppState, strategy: String, cmd: SouthCommand)
 }
 
 /// K线命令公共校验：exchange 必填且受支持、周期仅支持 1m。返回错误文案。
-fn validate_kline(cmd: &SouthCommand) -> Option<String> {
+fn validate_kline(state: &AppState, cmd: &SouthCommand) -> Option<String> {
     let Some(exchange) = cmd.exchange() else {
         return Some("subscribe_kline 缺少 exchange".to_string());
     };
-    if !["binance", "deribit", "hyperliquid", "ctp"].contains(&exchange) {
+    // 注册表内已配置的交易所（含自定义 xili 端点名）优先；ctp 在未编译 feature
+    // 时没有 provider，但南向订阅登记仍应可用，故保留已知 K 线交易所白名单兜底。
+    const KNOWN_KLINE_VENUES: &[&str] = &["binance", "deribit", "hyperliquid", "ctp", "xili"];
+    if !state.exchanges.is_supported(exchange) && !KNOWN_KLINE_VENUES.contains(&exchange) {
         return Some(format!("K线暂不支持交易所 `{exchange}`"));
     }
     match trading_core::protocol::normalize_kline_interval(cmd.interval.as_deref()) {
@@ -1105,7 +1108,7 @@ async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand) {
 /// 不调交易所（三家现场回补是后续 P4）；非法参数/未知所回 error，无数据回空数组。
 async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
     // 复用 K线命令公共校验（exchange 必填且四所白名单、interval 仅 1m）。
-    if let Some(err) = validate_kline(&cmd) {
+    if let Some(err) = validate_kline(&state, &cmd) {
         let ev = ClientEvent::error(err, Some(strategy.clone()));
         return send_event(&state, &strategy, &ev).await;
     }
@@ -2276,7 +2279,7 @@ mod tests {
 
         let v = send_kline(
             &mut ws,
-            r#"{"option":"subscribe_kline","exchange":"xili","symbols":["x"]}"#,
+            r#"{"option":"subscribe_kline","exchange":"nope","symbols":["x"]}"#,
         )
         .await;
         assert_eq!(v["type"], "error");

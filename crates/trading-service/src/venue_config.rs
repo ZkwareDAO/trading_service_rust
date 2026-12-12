@@ -48,6 +48,8 @@ pub struct LoadedVenueConfigs {
     pub hyperliquid: HyperliquidConfig,
     /// Binance：配置基线 K线标的（启动即订阅并全量落盘）。
     pub binance: BinanceVenueConfig,
+    /// Xili 模拟所：配置基线 K线标的（读本地历史文件回放）。
+    pub xili: XiliVenueConfig,
     /// K线相关配置（历史缺失自动回补/手动补区间）。
     pub kline: KlineConfig,
     /// 通知相关配置（`[notify]`；各所告警阈值等）。
@@ -243,6 +245,24 @@ pub struct BinanceVenueConfig {
     pub kline_symbols: Vec<String>,
 }
 
+/// Xili 模拟所配置段：端点交易所名 + 配置基线 K线标的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XiliVenueConfig {
+    /// 账户/行情使用的交易所精确名（默认 `xili`，可对应自定义端点名）。
+    pub exchange: String,
+    /// 启动即订阅的 1m K线合约（如 ["BTCUSDT", "cu2512"]）。
+    pub kline_symbols: Vec<String>,
+}
+
+impl Default for XiliVenueConfig {
+    fn default() -> Self {
+        Self {
+            exchange: "xili".to_string(),
+            kline_symbols: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct DeribitSection {
     #[serde(default = "default_spread")]
@@ -290,6 +310,7 @@ fn default_slippage() -> Decimal {
 /// binance 标的一律大写归一为原生口径（与 provider `normalize_instrument` 一致），
 /// trim/去重/排序由 [`crate::kline::BaselineKlines::new`] 完成；空配置不产生基线。
 pub fn kline_baselines(cfg: &LoadedVenueConfigs) -> Vec<crate::kline::BaselineKlines> {
+    let mut out = Vec::new();
     let symbols: Vec<String> = cfg
         .binance
         .kline_symbols
@@ -297,14 +318,29 @@ pub fn kline_baselines(cfg: &LoadedVenueConfigs) -> Vec<crate::kline::BaselineKl
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
-    if symbols.is_empty() {
-        return Vec::new();
+    if !symbols.is_empty() {
+        out.push(crate::kline::BaselineKlines::new(
+            "binance",
+            trading_models::InstrumentType::Futures,
+            symbols,
+        ));
     }
-    vec![crate::kline::BaselineKlines::new(
-        "binance",
-        trading_models::InstrumentType::Futures,
-        symbols,
-    )]
+    // xili 模拟所：符号保持配置原样（大小写敏感，mock 文件名按原样匹配）。
+    let symbols: Vec<String> = cfg
+        .xili
+        .kline_symbols
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !symbols.is_empty() {
+        out.push(crate::kline::BaselineKlines::new(
+            cfg.xili.exchange.clone(),
+            trading_models::InstrumentType::Futures,
+            symbols,
+        ));
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -316,6 +352,9 @@ struct VenueFile {
     /// Binance 段（配置基线 K线标的；缺失＝无基线）。
     #[serde(default)]
     binance: BinanceSection,
+    /// Xili 模拟所段（端点名 + 配置基线 K线标的）。
+    #[serde(default)]
+    xili: XiliSection,
     /// K线段（历史回补）。
     #[serde(default)]
     kline: KlineSection,
@@ -371,6 +410,17 @@ struct BackfillSection {
 struct BinanceSection {
     /// 启动即订阅的 1m K线合约（建议币安原生大写，如 ["BTCUSDT"]；
     /// 小写也兼容，构造基线时统一大写归一）。
+    #[serde(default)]
+    kline_symbols: Vec<String>,
+}
+
+/// xili 配置段：端点交易所名 + 配置基线 K线标的；全部可选。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+struct XiliSection {
+    /// 交易所精确名（缺省 xili）。
+    #[serde(default)]
+    exchange: Option<String>,
+    /// 启动即订阅的 1m K线合约。
     #[serde(default)]
     kline_symbols: Vec<String>,
 }
@@ -468,6 +518,15 @@ pub fn load(path: &Path) -> anyhow::Result<LoadedVenueConfigs> {
         binance: BinanceVenueConfig {
             kline_symbols: parsed.binance.kline_symbols,
         },
+        xili: XiliVenueConfig {
+            exchange: parsed
+                .xili
+                .exchange
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "xili".to_string()),
+            kline_symbols: parsed.xili.kline_symbols,
+        },
         kline: KlineConfig { backfill, flush },
         notify,
         #[cfg(feature = "ctp")]
@@ -516,6 +575,7 @@ pub fn default_configs() -> LoadedVenueConfigs {
             slippage: default_slippage(),
         },
         binance: BinanceVenueConfig::default(),
+        xili: XiliVenueConfig::default(),
         kline: KlineConfig {
             backfill: KlineBackfillConfig::default(),
             flush: KlineFlushConfig::default(),

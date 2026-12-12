@@ -36,3 +36,11 @@ docs/internal/
 
 # 内部变更请求记录
 cr/
+
+# xtest 运行产物：按场景名生成的沙箱目录（节点日志/事件流/落盘数据）与运行状态文件
+xtest/scenarios/stack/
+xtest/scenarios/*.state.json
+
+# 工具缓存目录：WSL 侧 codegraph 图谱缓存与 workbuddy 会话记忆，非仓库产物
+.codegraph-wsl/
+.workbuddy-ai/

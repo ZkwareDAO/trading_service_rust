@@ -3,29 +3,41 @@
 //! 归属判定按端点配置的交易所名（默认含 `xili`，可经 `--exchange name=url` 覆盖/新增）；
 //! 账户事件侧与真实所一致：监督器为每个活动 (xili, account) 起一条外向 WS。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
 use tokio::task::JoinHandle;
 
 use crate::api::ExchangeApi;
+use crate::market::{HistoricalKlines, MarketDataStream};
 use crate::port::OrderEventSink;
 use crate::provider::{VenueEndpoint, VenueProvider};
+use crate::xili::history::XiliHistorical;
+use crate::xili::market::{market_url, XiliMarketStream};
 use crate::xili::user_stream;
 use crate::xili::{with_default_endpoint, XiliExchange};
 
-/// Xili 交易所套件：持有所属端点（含默认）与共享 HTTP client。
+/// Xili 交易所套件：持有所属端点（含默认）、共享 HTTP client 与每端点一份行情流单例。
 pub struct XiliProvider {
     endpoints: Arc<Vec<VenueEndpoint>>,
     http: Client,
+    persist_bar_sink: Option<Arc<dyn crate::market::BarSink>>,
+    streams: Mutex<HashMap<String, Arc<XiliMarketStream>>>,
 }
 
 impl XiliProvider {
-    pub fn new(endpoints: Vec<VenueEndpoint>, http: Client) -> Self {
+    pub fn new(
+        endpoints: Vec<VenueEndpoint>,
+        http: Client,
+        persist_bar_sink: Option<Arc<dyn crate::market::BarSink>>,
+    ) -> Self {
         // 未显式配置 xili 时补默认端点，使开箱即用；显式配置则以配置为准。
         Self {
             endpoints: Arc::new(with_default_endpoint(endpoints)),
             http,
+            persist_bar_sink,
+            streams: Mutex::new(HashMap::new()),
         }
     }
 
@@ -56,6 +68,49 @@ impl VenueProvider for XiliProvider {
         )))
     }
 
+    /// 行情流：同一端点进程内单例；xili mock 只供合约（futures）行情。
+    fn build_market_stream(
+        &self,
+        exchange: &str,
+        instrument_type: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn MarketDataStream>> {
+        let ep = self
+            .endpoint(exchange)
+            .ok_or_else(|| anyhow::anyhow!("未配置的 xili 交易所 `{exchange}`"))?;
+        let itype = instrument_type.unwrap_or("futures");
+        if !itype.eq_ignore_ascii_case("futures")
+            && !itype.eq_ignore_ascii_case("perpetual")
+            && !itype.eq_ignore_ascii_case("swap")
+        {
+            anyhow::bail!("xili mock 仅支持合约行情，实际 instrument_type={itype}");
+        }
+        let mut streams = self.streams.lock().unwrap();
+        if let Some(stream) = streams.get(exchange) {
+            return Ok(Arc::clone(stream) as Arc<dyn MarketDataStream>);
+        }
+        let stream = XiliMarketStream::new(
+            ep.name.clone(),
+            market_url(ep),
+            self.persist_bar_sink.clone(),
+        );
+        streams.insert(exchange.to_string(), Arc::clone(&stream));
+        Ok(stream as Arc<dyn MarketDataStream>)
+    }
+
+    /// 历史 K线：mock REST `/klines`（读 Bar CSV）。多端点时取默认 `xili`，否则取首个。
+    fn market_history(&self) -> Option<Arc<dyn HistoricalKlines>> {
+        let ep = self
+            .endpoints
+            .iter()
+            .find(|e| e.name == crate::xili::DEFAULT_NAME)
+            .or_else(|| self.endpoints.first())?;
+        Some(Arc::new(XiliHistorical::new(
+            ep.name.clone(),
+            ep.rest_base_url.clone(),
+            self.http.clone(),
+        )))
+    }
+
     /// 与真实所一致：为每个活动账户起一条外向账户事件 WS。
     fn spawn_account_stream(
         &self,
@@ -83,7 +138,7 @@ mod tests {
     }
 
     fn provider_with(endpoints: Vec<VenueEndpoint>) -> XiliProvider {
-        XiliProvider::new(endpoints, Client::new())
+        XiliProvider::new(endpoints, Client::new(), None)
     }
 
     #[test]
@@ -131,5 +186,20 @@ mod tests {
         assert!(handle.is_some());
         // 清理：避免该任务在测试进程里空转重连。
         handle.unwrap().abort();
+    }
+
+    #[test]
+    fn market_stream_is_singleton_and_rejects_spot() {
+        let p = provider_with(vec![]);
+        let a = p
+            .build_market_stream("xili", Some("futures"))
+            .expect("xili futures 行情可用");
+        let b = p
+            .build_market_stream("xili", Some("futures"))
+            .expect("单例复用");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(p.build_market_stream("xili", Some("spot")).is_err());
+        assert!(p.build_market_stream("nope", None).is_err());
+        assert!(p.market_history().is_some());
     }
 }
