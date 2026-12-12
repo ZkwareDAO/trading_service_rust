@@ -172,7 +172,9 @@ pub struct PositionSnapshot {
     pub position_cost: f64,
     /// 当前持仓的最初开仓成本（CTP `OpenCost`：Σ 最初开仓价 × 乘数 × 手数）。
     ///
-    /// 期权不参与逐日盯市，成本基准必须用本字段；期货仍用 `position_cost`。
+    /// **期货与期权的成本价（entry_price）基准均用本字段**：它不随结算重算，
+    /// 跨日/跨结算后成本价保持稳定。`position_cost` 仅用于保证金兜底估算
+    /// （交易所保证金基数=今仓成交价 / 历史仓昨结算价，恰为其口径）。
     /// 0/负/NaN 视为缺失，映射层按行回退 `position_cost`。
     pub open_cost: f64,
     /// 占用保证金。

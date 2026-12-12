@@ -385,10 +385,41 @@ impl ExchangeApi for DeribitUser {
 /// 其余（真正挂单 RPC 的超时/不确定）→ Indeterminate。
 pub(crate) fn classify_deribit_error(err: &anyhow::Error) -> PlaceErrorKind {
     if err.chain().any(|e| e.is::<instant::EnsureError>()) {
-        PlaceErrorKind::Rejected
-    } else {
-        PlaceErrorKind::Indeterminate
+        return PlaceErrorKind::Rejected;
     }
+    // -32602「Invalid params」不一定是"结果不确定"：其中的**业务拒绝**（合约停牌/
+    // 退市、价格不符 tick 步长、数量非法）是明确的确定性失败，重发也不会成功。
+    // 归类 Rejected 让订单直接落 REJECTED，不必卡 UNKNOWN 等轮询收敛。
+    // 其余（超时/连接/内部错误）仍按 Indeterminate（可能已在交易所生效）。
+    if let Some(rpc) = err.chain().find_map(|e| e.downcast_ref::<rpc::RpcError>()) {
+        if rpc.is_invalid_params() && is_business_reject(rpc) {
+            return PlaceErrorKind::Rejected;
+        }
+    }
+    PlaceErrorKind::Indeterminate
+}
+
+/// 参数非法是否属于交易所**明确拒绝**（而非"暂时不可用/不确定"）。
+///
+/// 判据是 `error.data.reason`（Deribit 在 -32602 里给出具体原因）：
+/// - `instrument is not open`：合约停牌/到期，明确拒；
+/// - `must conform to tick size` / `price` / `amount` 相关：参数非法，明确拒。
+fn is_business_reject(rpc: &rpc::RpcError) -> bool {
+    let Some(data) = rpc.data.as_deref() else {
+        return false;
+    };
+    let lower = data.to_ascii_lowercase();
+    [
+        "instrument is not open",
+        "not open",
+        "tick size",
+        "conform to tick",
+        "invalid price",
+        "invalid amount",
+        "invalid quantity",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// 映射订单状态 JSON 为统一 [`OrderState`]。
@@ -618,6 +649,31 @@ mod tests {
     fn non_ensure_error_is_classified_indeterminate() {
         // 真正挂单 RPC 的不确定错误 → Indeterminate。
         let err = anyhow::anyhow!("rpc timeout");
+        assert_eq!(classify_deribit_error(&err), PlaceErrorKind::Indeterminate);
+    }
+
+    /// -32602 + reason="instrument is not open"：交易所明确拒单（合约停牌/退市），
+    /// 不能算作"结果不确定"，否则订单卡 UNKNOWN 需靠轮询收敛。
+    #[test]
+    fn invalid_params_instrument_not_open_is_classified_rejected() {
+        let rpc = rpc::RpcError {
+            code: -32602,
+            message: "Invalid params".into(),
+            data: Some(r#"{"reason":"instrument is not open","param":"instrument_name"}"#.into()),
+        };
+        let err = anyhow::Error::new(rpc);
+        assert_eq!(classify_deribit_error(&err), PlaceErrorKind::Rejected);
+    }
+
+    /// 非拒单类错误（如网络/超时）保持 Indeterminate。
+    #[test]
+    fn non_reject_rpc_error_stays_indeterminate() {
+        let rpc = rpc::RpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: None,
+        };
+        let err = anyhow::Error::new(rpc);
         assert_eq!(classify_deribit_error(&err), PlaceErrorKind::Indeterminate);
     }
 

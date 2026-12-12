@@ -156,6 +156,9 @@ pub struct PositionRow {
     pub today_position: i32,
     pub yd_position: i32,
     pub position_cost: f64,
+    /// 最初开仓成本（= 开仓均价 × 手数 × 乘数）。台账不开逐日盯市结算，
+    /// 故与 position_cost 相等；真实柜台在昨结算后会分叉。
+    pub open_cost: f64,
     pub use_margin: f64,
     pub position_profit: f64,
     pub volume_multiple: i32,
@@ -312,6 +315,8 @@ impl PositionLedger {
             today_position: if date == POS_DATE_TODAY { pos } else { 0 },
             yd_position: if date == POS_DATE_YESTERDAY { yd } else { 0 },
             position_cost: p.avg_open_price * pos as f64 * p.volume_multiple as f64,
+            // 台账无逐日结算，最初开仓成本与持仓成本同值。
+            open_cost: p.avg_open_price * pos as f64 * p.volume_multiple as f64,
             use_margin: {
                 let ratio = if dir == POSI_LONG {
                     p.long_margin_ratio
@@ -366,6 +371,7 @@ impl PositionLedger {
             today_position: 0,
             yd_position: 0,
             position_cost: 0.0,
+            open_cost: 0.0,
             use_margin: 0.0,
             position_profit: 0.0,
             volume_multiple: spec.volume_multiple,
@@ -382,6 +388,7 @@ impl PositionLedger {
             today_position: 0,
             yd_position: 0,
             position_cost: 0.0,
+            open_cost: 0.0,
             use_margin: 0.0,
             position_profit: 0.0,
             volume_multiple: p.volume_multiple,

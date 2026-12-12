@@ -41,7 +41,8 @@ impl MarketDataStream for DeribitMarketStream {
         src: Arc<dyn DesiredSource>,
         sink: Arc<dyn BarSink>,
     ) -> anyhow::Result<SubscriptionGuard> {
-        self.engine.subscribe_klines(src, sink)
+        // K线桥为本地 fanout：慢/panic 仅边沿告警、不摘除来源。
+        self.engine.subscribe_klines_local(src, sink)
     }
 }
 

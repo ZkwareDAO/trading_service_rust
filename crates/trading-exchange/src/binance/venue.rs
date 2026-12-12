@@ -412,6 +412,11 @@ impl ExchangeApi for BinanceUser {
             .new_client_order_id(Some(req.client_order_id.clone()))
             .recv_window(Some(RECV_WINDOW_MS));
 
+        // 诊断用：在不改变下单行为的前提下，留下装配后的实际委托要素快照。
+        let prepared_summary = match &prepared {
+            PreparedOrder::Limit(l) => format!("limit price={} qty={}", l.price, l.quantity),
+            PreparedOrder::Market { quantity } => format!("market qty={}", quantity),
+        };
         match prepared {
             PreparedOrder::Limit(l) => {
                 let price = parse_dec(&l.price)?;
@@ -452,6 +457,21 @@ impl ExchangeApi for BinanceUser {
 
         let resp = self.rest.new_order(builder.build()?).await?;
         let data = resp.data().await?;
+        // 诊断：记录我方请求量与交易所受理量(origQty)/成交量(executedQty)/状态，
+        // 用于定位 reduceOnly 被交易所削量的真实来源（仅日志，不改任何行为）。
+        tracing::info!(
+            instrument = %req.instrument,
+            client_order_id = %req.client_order_id,
+            side = ?req.side,
+            reduce_only = req.reduce_only,
+            req_quantity = %req.quantity,
+            prepared = %prepared_summary,
+            exchange_orig_qty = ?data.orig_qty,
+            exchange_executed_qty = ?data.executed_qty,
+            exchange_status = ?data.status,
+            exchange_order_id = ?data.order_id,
+            "binance 下单受理：请求量 vs 交易所 origQty/executedQty"
+        );
         Ok(OrderAck {
             accepted: true,
             client_order_id: data
@@ -581,6 +601,17 @@ impl ExchangeApi for BinanceUser {
             .and_then(Result::ok)
             .unwrap_or(Decimal::ZERO);
         let average_price = d.avg_price.as_deref().map(parse_dec).and_then(Result::ok);
+        // 诊断：REST 查单（对账兜底路径）读到的交易所受理量/成交量/状态，
+        // 用于确认对账时交易所侧的真实委托量（仅日志，不改行为）。
+        tracing::info!(
+            instrument = %instrument,
+            client_order_id = ?d.client_order_id,
+            exchange_order_id = ?d.order_id,
+            exchange_orig_qty = ?d.orig_qty,
+            exchange_executed_qty = ?d.executed_qty,
+            exchange_status = ?d.status,
+            "binance 查单：交易所 origQty/executedQty/status"
+        );
         OrderLookup::Found(OrderState {
             client_order_id: d.client_order_id,
             exchange_order_id: d.order_id.map(|id| id.to_string()),

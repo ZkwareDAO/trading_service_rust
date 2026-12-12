@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
 use trading_models::MarketKind;
 
@@ -118,6 +119,44 @@ impl VenueProvider for DeribitProvider {
     /// Deribit 合约名大小写混合，保持原样（仅 trim），不可大写。
     fn normalize_instrument(&self, _exchange: &str, instrument: &str) -> String {
         instrument.trim().to_string()
+    }
+
+    /// 期权合约乘数取自共享规则表（真实网实测 `contract_size` 恒为 1：期权以标的
+    /// 币计，1 BTC/1 ETH；`lot_size` 只是计费批，**不是**乘数），`lot_step` 取规则行
+    /// `qty_step`（非正值归一为 None，维持 `lot_step: Some(s>0)` 契约）。
+    ///
+    /// 仅覆盖期权：本 provider 当前只接 Deribit 期权；若将来扩到期货需同步调整。
+    /// 规则行缺失或乘数非正返回 None；配合下方
+    /// [`VenueProvider::requires_contract_multiplier`]=true，现金口径 fail-closed
+    /// （缺规格即拒单/跳过，绝不下发未对齐步长的数量，如 `7.27272727` 被交易所
+    /// `-32602` 拒）。规格由市价开仓 `instant::prepare_market_open` 与订阅
+    /// `market::warm_missing_specs` 懒加载写表，预热后自动恢复。
+    fn contract_spec(&self, _exchange: &str, instrument: &str) -> Option<crate::api::ContractSpec> {
+        let key = trading_models::OrderRuleKey::new(
+            NAME,
+            trading_models::InstrumentType::Option,
+            instrument.trim(),
+        );
+        let row = match self.deps.rules.get(&key) {
+            Some(row) if row.multiplier > Decimal::ZERO => row,
+            _ => {
+                tracing::warn!(
+                    exchange = NAME,
+                    instrument = instrument.trim(),
+                    "合约规则行缺失或乘数非正，现金口径 fail-closed（本轮拒单/跳过，待规格预热）"
+                );
+                return None;
+            }
+        };
+        Some(crate::api::ContractSpec {
+            multiplier: row.multiplier,
+            lot_step: (row.qty_step > Decimal::ZERO).then_some(row.qty_step),
+        })
+    }
+
+    /// 现金口径必须拿到乘数/步长：缺规格时宁可拒单，也不按乘数 1 换算而放大手数。
+    fn requires_contract_multiplier(&self) -> bool {
+        true
     }
 
     fn build_api(
@@ -244,5 +283,150 @@ impl DeribitUserProvider for DeribitProviderUser {
             is_testnet,
             self.venue,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+    use std::time::Duration;
+
+    use rust_decimal::Decimal;
+    use trading_models::{InstrumentType, OrderRule, QtyUnit};
+
+    const BTC_OPTION: &str = "BTC-27DEC26-100000-C";
+    const ETH_OPTION: &str = "ETH-27DEC26-3000-C";
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    /// 空凭证口：contract_spec 不消费，仅满足装配。
+    struct NoCreds;
+    impl crate::port::CredentialResolver for NoCreds {
+        fn resolve(
+            &self,
+            _account: &str,
+            _exchange: &str,
+        ) -> Option<crate::port::ExchangeCredential> {
+            None
+        }
+    }
+
+    /// 空仓位快照口：contract_spec 不消费。
+    struct NoopPositionSink;
+    #[async_trait::async_trait]
+    impl crate::port::PositionSnapshotSink for NoopPositionSink {
+        async fn on_position_snapshot(
+            &self,
+            _exchange: &str,
+            _account: &str,
+            _positions: &[crate::api::PositionInfo],
+        ) {
+        }
+    }
+
+    /// 以指定规则行装配 provider；contract_spec 只读 rules，其余为最小占位。
+    fn provider_with(rows: Vec<OrderRule>) -> DeribitProvider {
+        let rules = Arc::new(trading_core::order_rule::OrderRuleTable::new());
+        for row in rows {
+            rules.put(row);
+        }
+        DeribitProvider::new(ProviderDeps {
+            http: reqwest::Client::new(),
+            rules,
+            quotes: Arc::new(trading_core::quote::QuoteTable::new()),
+            credentials: Arc::new(NoCreds),
+            rest_timeout: Duration::from_secs(5),
+            rule_refresh_interval: Duration::from_secs(3600),
+            position_debounce: Duration::from_millis(500),
+            position_reconcile_interval: Duration::from_secs(60),
+            position_sink: Arc::new(NoopPositionSink),
+            quote_observer: None,
+            endpoints: Arc::new(vec![]),
+            venue: crate::deribit::prep::PrepConfig {
+                drift_ticks: 5,
+                spread_threshold: Decimal::new(5, 3),
+            },
+            #[cfg(feature = "ctp")]
+            ctp: crate::ctp::CtpConfig::for_tests(),
+            #[cfg(feature = "ctp")]
+            ctp_ticks: Arc::new(trading_core::kline::TickTable::new()),
+            #[cfg(feature = "ctp")]
+            ctp_last_stats: Arc::new(trading_core::kline::LastTickStatTable::new()),
+            #[cfg(feature = "ctp")]
+            ctp_dominants: Arc::new(trading_core::kline::DominantTable::new()),
+            persist_bar_sink: None,
+            hyperliquid: crate::hyperliquid::provider::HyperliquidConfig::default_config(),
+            market_interest: None,
+            quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
+            hist_fetch: crate::provider::HistoricalFetchConfig::default_for_backfill(),
+        })
+    }
+
+    /// 构造一行 deribit 期权规则；标的/乘数/步长即 contract_spec 的输入。
+    fn option_row(symbol: &str, multiplier: Decimal, qty_step: Decimal) -> OrderRule {
+        OrderRule::new(
+            NAME,
+            symbol,
+            InstrumentType::Option,
+            QtyUnit::Contract,
+            multiplier,
+            "BTC",
+            "BTC",
+            qty_step,
+            "test",
+            0,
+        )
+    }
+
+    /// BTC 期权 contract_size=1：乘数原样透出，步长取规则行 qty_step；要求乘数。
+    #[test]
+    fn contract_spec_btc_option_multiplier_one() {
+        let p = provider_with(vec![option_row(BTC_OPTION, dec("1"), dec("0.1"))]);
+        let spec = p.contract_spec(NAME, BTC_OPTION).expect("有规则行应有规格");
+        assert_eq!(spec.multiplier, dec("1"));
+        assert_eq!(spec.lot_step, Some(dec("0.1")));
+        // fail-closed：Deribit 缺规格不再按乘数 1 回退。
+        assert!(p.requires_contract_multiplier());
+    }
+
+    /// ETH 期权合同字段实测 contract_size=1（lot_size=10/`min_trade_amount`=1 是
+    /// 计费批与交易步长，不是乘数）：乘数=1、步长取自规则行（用 0.5 区分“读行”与
+    /// “硬编码”）；入参两侧空格被 trim。
+    #[test]
+    fn contract_spec_eth_option_reads_contract_size_and_step() {
+        let p = provider_with(vec![option_row(ETH_OPTION, dec("1"), dec("0.5"))]);
+        let padded = format!("  {ETH_OPTION}  ");
+        let spec = p.contract_spec(NAME, &padded).expect("有规则行应有规格");
+        assert_eq!(spec.multiplier, dec("1"));
+        assert_eq!(spec.lot_step, Some(dec("0.5")));
+    }
+
+    /// 规则行缺失（未同步/被 invalidate）：返回 None → 下游 fail-closed。
+    #[test]
+    fn contract_spec_none_when_rule_missing() {
+        let p = provider_with(vec![]);
+        assert!(p.contract_spec(NAME, ETH_OPTION).is_none());
+        assert!(p.requires_contract_multiplier());
+    }
+
+    /// 乘数非正：视为无效规格返回 None（防按 0 换算或放大）。
+    #[test]
+    fn contract_spec_none_when_multiplier_not_positive() {
+        let p = provider_with(vec![option_row(ETH_OPTION, dec("0"), dec("0.1"))]);
+        assert!(p.contract_spec(NAME, ETH_OPTION).is_none());
+    }
+
+    /// 规则行 qty_step 非正：归一为 None（维持 `lot_step: Some(s>0)` 契约）。
+    #[test]
+    fn contract_spec_lot_step_none_when_qty_step_not_positive() {
+        let p = provider_with(vec![option_row(ETH_OPTION, dec("10"), dec("0"))]);
+        let spec = p
+            .contract_spec(NAME, ETH_OPTION)
+            .expect("乘数有效仍应有规格");
+        assert_eq!(spec.multiplier, dec("10"));
+        assert_eq!(spec.lot_step, None);
     }
 }

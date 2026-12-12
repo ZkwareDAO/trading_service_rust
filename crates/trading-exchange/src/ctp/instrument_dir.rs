@@ -183,8 +183,11 @@ impl InstrumentDir {
 }
 
 /// 解析 instruments.csv 的一行（固定列序，见 [`InstrumentDir::load_from_csv`]）。
-/// 仅当 product_class 为 1（期货）或 2（期权）且 is_trading=1 时返回
+/// 仅当 product_class 为 1/49（期货）或 2/50（期权）且 is_trading=1 时返回
 /// [`InstrumentInfo`]；组合/摘牌/缺列/数值非法返回 None（跳过）。
+///
+/// product_class 同时接受旧落盘口径 `49/50`（CTP ASCII）与新口径 `1/2`，保证
+/// 修复前后写出的种子文件都能加载。
 fn parse_instrument_csv_row(line: &str) -> Option<InstrumentInfo> {
     let f: Vec<&str> = line.split(',').collect();
     // 至少需要到 is_trading（第 14 列，索引 13）。
@@ -195,10 +198,10 @@ fn parse_instrument_csv_row(line: &str) -> Option<InstrumentInfo> {
     if instrument.is_empty() {
         return None;
     }
-    // product_class=1 期货、2 期权；其余（3 组合、5/6/7 等）不收。
+    // product_class=1/49 期货、2/50 期权（49/50 为旧落盘 CTP ASCII）；其余不收。
     let product_class = match f[4].trim() {
-        "1" => PRODUCT_FUTURES,
-        "2" => PRODUCT_OPTIONS,
+        "1" | "49" => PRODUCT_FUTURES,
+        "2" | "50" => PRODUCT_OPTIONS,
         _ => return None,
     };
     // is_trading=1 才在交易。
@@ -389,6 +392,19 @@ broken,row\n";
         assert!(dir.get("rb2610").is_none());
         assert!(dir.get("ag2612C9000").is_none(), "摘牌期权不收");
         assert!(dir.get("ag2612").is_some());
+    }
+
+    #[test]
+    fn load_from_csv_accepts_legacy_ascii_product_class() {
+        // 旧版 refresh-specs 落盘 CTP ASCII 49/50：loader 兼容读回，不再静默 0 条。
+        let csv = "instrument_id,exchange_id,product_id,instrument_name,product_class,volume_multiple,price_tick,min_limit_volume,max_limit_volume,min_market_volume,max_market_volume,long_margin_ratio,short_margin_ratio,is_trading,open_date,expire_date\n\
+rb2705,SHFE,rb,rb2705,49,10,1,1,500,1,60,0.1,0.1,1,20251118,20261116\n\
+rb2705C3600,SHFE,rb_o,rb2705C3600,50,10,1,1,100,1,30,0.1,0.1,1,20251118,20261116\n";
+        let dir = InstrumentDir::new();
+        let n = dir.load_from_csv(csv.as_bytes()).expect("parse ok");
+        assert_eq!(n, 2, "ASCII 49/50 应被识别为期货/期权");
+        assert_eq!(dir.product_class("rb2705"), Some(PRODUCT_FUTURES));
+        assert_eq!(dir.product_class("rb2705C3600"), Some(PRODUCT_OPTIONS));
     }
 
     #[test]

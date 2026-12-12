@@ -1,6 +1,6 @@
 //! 三家 WS 交易所（deribit / hyperliquid / binance）共用的一套 WS 行情**引擎**。
 //!
-//! 本模块收口连接生命周期（重连退避 / 10s Ping / 5s 看门狗 20s 判死 / 500ms 对账 /
+//! 本模块收口连接生命周期（重连退避 / 10s Ping / 5s 传输层看门狗 20s 判死 / 500ms 对账 /
 //! 重连整体重放）与消费者注册表，产出可组合的 [`WsHubEngine`]。引擎**自身不实现**
 //! [`crate::market::MarketDataStream`]：各交易所的具名流（`binance/stream.rs` 等）
 //! 持有引擎、委托订阅原语并实现该 trait；所内协议差异经 [`WsMarketFeed`] 的**协议纯函数**
@@ -10,7 +10,7 @@
 //! - 驱动读帧 → `feed.decode` 得 [`PriceTick`] / [`Kline`]；
 //! - 价格 tick：`feed.write_quote` 同步直写 `QuoteTable` + observer（托管摄取主路径）；
 //! - 定稿 bar：[`HubRegistry::dispatch_bar`] 先通知无条件下游（按 sink 策略隔离/
-//!   自愈），再按注册表路由给 K线消费者（南向严格 catch_unwind+计时摘除）。
+//!   自愈），再按注册表路由给 K线消费者（南向网络严格摘除；本地 K线桥仅边沿告警）。
 //!
 //! 订阅集每 500ms 从 [`HubRegistry`] 锁读「价格并集 ∪ K线并集」，经 `feed.reconcile`
 //! 做频道 diff 后增量订阅/退订；断线重连后本地 `subscribed` 清空 → 整体重放。
@@ -200,13 +200,26 @@ impl WsHubEngine {
         Ok(self.hub.register_prices(src))
     }
 
-    /// 登记 K线消费者（期望来源 + 定稿回调），返回 drop 即退订的凭证。
-    pub fn subscribe_klines(
+    /// 登记南向**网络** K线消费者（严格：慢/panic 摘除），返回 drop 即退订的凭证。
+    ///
+    /// 具名流的 `MarketDataStream::subscribe_klines` 应委托 [`Self::subscribe_klines_local`]
+    /// 而非本方法；后者才是 K线桥语义，避免慢回调连带删除订阅来源。
+    pub fn subscribe_klines_network(
         &self,
         src: Arc<dyn DesiredSource>,
         sink: Arc<dyn BarSink>,
     ) -> anyhow::Result<SubscriptionGuard> {
         Ok(self.hub.register_klines(src, sink))
+    }
+
+    /// 登记本地 K线桥消费者（宽容：慢/panic 仅边沿告警、不摘除来源）。
+    /// 各所具名流的 `MarketDataStream::subscribe_klines` 委托此。
+    pub fn subscribe_klines_local(
+        &self,
+        src: Arc<dyn DesiredSource>,
+        sink: Arc<dyn BarSink>,
+    ) -> anyhow::Result<SubscriptionGuard> {
+        Ok(self.hub.register_klines_local(src, sink))
     }
 
     /// 注册一个与句柄同寿的托管系统行情来源（不返回 guard，进程期内不退订）。
@@ -237,6 +250,11 @@ async fn run_forever<F: WsMarketFeed>(
     let mut backoff = ReconnectBackoff::new();
     loop {
         if let Some(wait) = backoff.next_wait() {
+            tracing::debug!(
+                stream = label,
+                wait_ms = wait.as_millis() as u64,
+                "market ws 退避等待后重连"
+            );
             tokio::time::sleep(wait).await;
         }
         match run_connection(
@@ -277,6 +295,11 @@ async fn run_connection<F: WsMarketFeed>(
     feed.on_connect(&mut ws).await?;
     // 握手 + 初始化帧均成功 → 视为连接建立成功，阶梯归零。
     backoff.reset();
+    tracing::debug!(
+        stream = label,
+        url = feed.url(),
+        "market ws 连接建立，退避归零"
+    );
     // 本连接已订阅频道；连接重建即清空 → 下轮对账整体重放。
     let mut subscribed: HashSet<String> = HashSet::new();
 
@@ -328,6 +351,12 @@ async fn run_connection<F: WsMarketFeed>(
             }
             // 半开/空订阅看门狗。
             _ = watchdog_tick.tick() => {
+                // 活性快照（排查假活/静默时按 5s 一条，生产 info 级不输出）。
+                tracing::debug!(
+                    stream = label,
+                    last_frame_age_ms = last_frame.elapsed().as_millis() as u64,
+                    "market ws 活性快照"
+                );
                 if idle_dead(last_frame, Instant::now(), IDLE_TIMEOUT) {
                     anyhow::bail!("market stream idle timeout, reconnecting");
                 }
@@ -345,6 +374,15 @@ async fn run_connection<F: WsMarketFeed>(
                     _ => continue,
                 };
                 let msg = feed.decode(&text);
+                // 业务帧解码观测（保留 debug 日志，便于排查静默/假活）。
+                if !msg.is_empty() {
+                    tracing::debug!(
+                        stream = label,
+                        ticks = msg.ticks.len(),
+                        bars = msg.bars.len(),
+                        "market ws 业务帧解码"
+                    );
+                }
                 for tick in &msg.ticks {
                     feed.write_quote(tick, quotes, observer);
                 }
@@ -420,8 +458,41 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        fn decode(&self, _text: &str) -> FeedMessage {
-            FeedMessage::default()
+        fn decode(&self, text: &str) -> FeedMessage {
+            // 约定：文本 "tick" 解出一个价格 tick，"bar" 解出一根定稿 bar，其余为空。
+            match text {
+                "tick" => FeedMessage {
+                    ticks: vec![PriceTick {
+                        symbol: "BTCUSDT".to_string(),
+                        basis: crate::market::PriceBasis::Last,
+                        price: rust_decimal::Decimal::ONE,
+                        best_bid: None,
+                        best_ask: None,
+                        volume: None,
+                        event_ms: 0,
+                    }],
+                    bars: vec![],
+                },
+                "bar" => FeedMessage {
+                    ticks: vec![],
+                    bars: vec![crate::market::Kline {
+                        venue: "binance".to_string(),
+                        symbol: "BTCUSDT".to_string(),
+                        interval: crate::market::KlineInterval::M1,
+                        trading_day: 20261205,
+                        start_ms: 0,
+                        end_ms: 60_000,
+                        open: rust_decimal::Decimal::ONE,
+                        high: rust_decimal::Decimal::ONE,
+                        low: rust_decimal::Decimal::ONE,
+                        close: rust_decimal::Decimal::ONE,
+                        volume: 0,
+                        quote_volume: rust_decimal::Decimal::ZERO,
+                        extras: std::collections::BTreeMap::new(),
+                    }],
+                },
+                _ => FeedMessage::default(),
+            }
         }
         fn write_quote(
             &self,
@@ -523,7 +594,7 @@ mod tests {
         );
         assert_eq!(*sink.seen.lock().unwrap(), vec!["BTCUSDT".to_string()]);
         // 引擎仍接受正常消费者注册（无条件注册不影响既有路径）。
-        let _g = engine.subscribe_klines(
+        let _g = engine.subscribe_klines_network(
             Arc::new(FixedSymbols::new(vec!["ETHUSDT".into()])),
             Arc::new(RecSink {
                 seen: Mutex::new(Vec::new()),

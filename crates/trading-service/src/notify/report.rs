@@ -6,7 +6,7 @@
 //!    按账户渲染一条 markdown；
 //! 2. **告警 1**：档案登记阈值的交易所，活跃仓位 `roi <= 阈值`（默认 -0.20）；
 //! 3. **告警 2**：档案登记阈值的交易所，按「账户 × 标的」查是否存在 active 的
-//!    risk 类型规则，未覆盖者播报。
+//!    risk 类型规则（规则按 position_id 绑定仓位），未覆盖者播报。
 //!
 //! 与 [`super::NotifyHub`] 同风格：fire-and-forget，任何失败只 `warn!`，
 //! 绝不影响交易路径；URL 未配置则整轮静默（零外联）。
@@ -39,6 +39,48 @@ pub fn default_roi_alert_threshold() -> Decimal {
 /// 告警分组：`(account_id, exchange)` → 活跃仓位引用（BTreeMap 稳定排序）。
 type AlertGroups<'a> = BTreeMap<(u64, String), Vec<&'a trading_models::Position>>;
 
+/// 告警 2 的「已覆盖」索引：活跃 risk 规则按**仓位 id** 绑定（risk 规则的
+/// `instrument` 恒为空，见 `service.rs` 建规则口径），故优先以
+/// `(account_id, position_id)` 匹配持仓；仅 `position_id == 0` 且带标的的
+/// 历史/其他形态才回退按 `(account_id, instrument)` 匹配。
+#[derive(Default)]
+struct RuleCoverage {
+    /// 按仓位绑定的规则：`(account_id, position_id)`。
+    positions: HashSet<(u64, u64)>,
+    /// 按标的兜底的规则：`(account_id, instrument)`。
+    instruments: HashSet<(u64, String)>,
+}
+
+impl RuleCoverage {
+    /// 从活跃规则构建覆盖索引（非 risk 类型不参与）。
+    fn from_risk_rules(rules: &[trading_models::WatchRule]) -> Self {
+        let mut coverage = Self::default();
+        for rule in rules {
+            if rule.rule_type != trading_models::WatchRuleType::Risk {
+                continue;
+            }
+            if rule.position_id != 0 {
+                coverage
+                    .positions
+                    .insert((rule.account_id, rule.position_id));
+            } else if !rule.instrument.is_empty() {
+                coverage
+                    .instruments
+                    .insert((rule.account_id, rule.instrument.clone()));
+            }
+        }
+        coverage
+    }
+
+    /// 该活跃仓位是否已被某条 risk 规则覆盖。
+    fn covers(&self, p: &trading_models::Position) -> bool {
+        self.positions.contains(&(p.account_id, p.id))
+            || self
+                .instruments
+                .contains(&(p.account_id, p.instrument.clone()))
+    }
+}
+
 /// 告警 1 过滤 + 分组（纯函数）：仅档案带阈值的交易所参与，`roi <= threshold`
 /// 进入；按 `(account_id, exchange)` 分组，BTreeMap 保证稳定顺序。
 ///
@@ -65,11 +107,11 @@ fn roi_alert_groups<'a>(
 }
 
 /// 告警 2 过滤 + 分组（纯函数）：仅档案参与告警的交易所（有阈值）；
-/// 已由 active risk 规则覆盖的 `(account_id, instrument)` 跳过；
+/// 已被 active risk 规则覆盖的持仓（按 position_id 优先、instrument 兜底）跳过；
 /// 同账户同交易所同标的只保留一条。
 fn no_rule_alert_groups<'a>(
     active: &'a [trading_models::Position],
-    covered: &HashSet<(u64, String)>,
+    coverage: &RuleCoverage,
     profiles: &NotifyProfiles,
 ) -> AlertGroups<'a> {
     let mut groups = AlertGroups::new();
@@ -78,7 +120,7 @@ fn no_rule_alert_groups<'a>(
         if profiles.get(&p.exchange).alert_threshold.is_none() {
             continue;
         }
-        if covered.contains(&(p.account_id, p.instrument.clone())) {
+        if coverage.covers(p) {
             continue;
         }
         let items = groups
@@ -261,25 +303,19 @@ impl PositionReporter {
 
     // ---- 告警 2：档案登记的交易所未设置 active risk 规则的仓位 ----
 
-    /// 按「账户 × 标的」维度：活跃仓位若不存在任何 active 的 risk 类型规则，
+    /// 按「账户 × 仓位」维度：活跃仓位若不存在任何 active 的 risk 类型规则，
     /// 则播报（同标的多仓位只报一次）；交易所范围由档案决定。
     fn alert_positions_without_rule(&self) {
         let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
             return;
         };
-        // active risk 规则索引：(account_id, instrument)。
-        let covered: HashSet<(u64, String)> = self
-            .rules
-            .list_active()
-            .into_iter()
-            .filter(|r| r.rule_type == trading_models::WatchRuleType::Risk)
-            .map(|r| (r.account_id, r.instrument))
-            .collect();
+        // active risk 规则覆盖索引：risk 规则按 position_id 绑定仓位（instrument 为空）。
+        let coverage = RuleCoverage::from_risk_rules(&self.rules.list_active());
 
         // 过滤与「同标的去重」均只依据合约名，不改变筛选/聚合口径。
         let active = self.positions.list_active();
         for ((account_id, exchange), positions) in
-            no_rule_alert_groups(&active, &covered, &self.hub.profiles)
+            no_rule_alert_groups(&active, &coverage, &self.hub.profiles)
         {
             let account = self.account_name(account_id);
             let items: Vec<NoRuleItem> = positions
@@ -611,24 +647,121 @@ mod tests {
         assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
     }
 
+    /// 构造一条最小规则：只填覆盖判断所需字段（类型/账户/仓位 id/标的）。
+    fn watch_rule(
+        rule_type: trading_models::WatchRuleType,
+        account_id: u64,
+        position_id: u64,
+        instrument: &str,
+    ) -> trading_models::WatchRule {
+        trading_models::WatchRule {
+            id: 0,
+            position_id,
+            rule_type,
+            condition_kind: trading_models::WatchConditionKind::Roi,
+            condition_instrument: None,
+            operator: ">=".to_string(),
+            value: dec("0.1"),
+            action: "self".to_string(),
+            status: trading_models::WatchRuleStatus::Active,
+            exchange: String::new(),
+            account_id,
+            instrument: instrument.to_string(),
+            instrument_type: trading_models::InstrumentType::Futures,
+            side: Side::Buy,
+            price: Decimal::ZERO,
+            quantity: Decimal::ZERO,
+            order_type: trading_models::OrderType::Market,
+            quantity_pct: Decimal::ONE,
+            leverage: 1,
+            order_cash: Decimal::ZERO,
+            deleted: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
     #[test]
     fn no_rule_alert_groups_filters_by_alert_profile_and_dedups_instrument() {
         // deribit 已被规则覆盖 → 跳过；binance 未登记 → 跳过；
         // ctp 同账户同标的两条仓位 → 只报一次。
-        let mut covered = HashSet::new();
-        covered.insert((1u64, "BTC-P".to_string()));
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            0,
+            "BTC-P",
+        )]);
         let active = vec![
             position("deribit", "BTC-P", 1),
             position("binance", "BTCUSDT", 1),
             position("ctp", "rb2612", 1),
             position("ctp", "rb2612", 1),
         ];
-        let groups = no_rule_alert_groups(&active, &covered, &profiles("-0.20", "-0.20"));
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
 
         assert_eq!(groups.len(), 1, "实际: {groups:?}");
         let ctp = &groups[&(1u64, "ctp".to_string())];
         assert_eq!(ctp.len(), 1);
         assert_eq!(ctp[0].instrument, "rb2612");
+    }
+
+    #[test]
+    fn no_rule_alert_groups_position_bound_risk_rule_covers_by_position_id() {
+        // 生产形态：risk 规则 instrument 为空、按 position_id 绑定 → 覆盖同 id 仓位。
+        let mut p = position("ctp", "TA701", 1);
+        p.id = 601;
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            601,
+            "",
+        )]);
+        let active = [p];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert!(groups.is_empty(), "绑定 id 相同应沉默，实际: {groups:?}");
+    }
+
+    #[test]
+    fn no_rule_alert_groups_bound_rule_does_not_cover_other_position() {
+        // 规则绑定 id=601，持仓 id=602 → 仍播报。
+        let mut p = position("ctp", "TA701", 1);
+        p.id = 602;
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            601,
+            "",
+        )]);
+        let active = [p];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
+    }
+
+    #[test]
+    fn no_rule_alert_groups_open_rule_does_not_cover_position() {
+        // new 开仓条件单（带 instrument）不是盯盘规则 → 仓照常播报。
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::New,
+            1,
+            0,
+            "TA703",
+        )]);
+        let active = [position("ctp", "TA701", 1)];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
+    }
+
+    #[test]
+    fn rule_coverage_empty_instrument_and_zero_position_covers_nothing() {
+        // position_id=0 且 instrument 为空 → 不产生覆盖（防误吞全部仓位）。
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            0,
+            "",
+        )]);
+        let p = position("ctp", "TA701", 1);
+        assert!(!coverage.covers(&p));
     }
 
     #[test]

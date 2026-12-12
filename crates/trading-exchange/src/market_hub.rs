@@ -42,10 +42,33 @@ impl<T: Ord + Clone + Hash> SubsPlan<T> {
     }
 }
 
-/// 一个 K线消费者：期望来源 + 定稿回调。
+/// 路由消费者的派发策略。
+#[derive(Debug, Clone, Copy)]
+enum RoutePolicy {
+    /// 南向网络消费者：慢/panic 当场摘除（背压保护，慢客户端不能拖死行情线程）。
+    Network,
+    /// 本地 K线桥（纯内存 fanout）：慢/panic 仅边沿告警、**不摘除**。
+    /// 摘除会连带移除其期望来源，使订阅并集变空并永久停更（2026-12-05 事故根因）。
+    LocalBridge,
+}
+
+/// 本地 K线桥最近一次派发的降级态（用于边沿告警去抖）。
+///
+/// 区分 Slow 与 Panicked：慢→panic 的跳变仍须打 ERROR，不能被“已在降级”吞掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BridgeState {
+    Ok,
+    Slow,
+    Panicked,
+}
+
+/// 一个 K线消费者：期望来源 + 定稿回调 + 派发策略。
 struct BarClient {
     source: Arc<dyn DesiredSource>,
     sink: Arc<dyn BarSink>,
+    policy: RoutePolicy,
+    /// 本地 K线桥：最近一次派发的降级态，用于边沿告警去抖。
+    bridge_state: BridgeState,
 }
 
 /// hub 注册表内核（仅被 `Arc<Mutex<_>>` 持有，所有方法都是短临界区纯内存操作）。
@@ -82,10 +105,30 @@ impl HubCore {
         id
     }
 
-    fn add_bar_client(&mut self, src: Arc<dyn DesiredSource>, sink: Arc<dyn BarSink>) -> u64 {
+    fn add_bar_client(
+        &mut self,
+        src: Arc<dyn DesiredSource>,
+        sink: Arc<dyn BarSink>,
+        policy: RoutePolicy,
+    ) -> u64 {
         let id = self.alloc_id();
-        self.bar_clients.insert(id, BarClient { source: src, sink });
+        self.bar_clients.insert(
+            id,
+            BarClient {
+                source: src,
+                sink,
+                policy,
+                bridge_state: BridgeState::Ok,
+            },
+        );
         id
+    }
+
+    /// 回写某 K线桥消费者的降级态（仅本地策略使用）。
+    fn set_bar_client_bridge_state(&mut self, id: u64, state: BridgeState) {
+        if let Some(client) = self.bar_clients.get_mut(&id) {
+            client.bridge_state = state;
+        }
     }
 
     fn remove(&mut self, id: u64) {
@@ -122,13 +165,16 @@ impl HubCore {
         Self::union_of(self.bar_clients.values().map(|c| &c.source))
     }
 
-    /// 当前期望集中包含 `symbol` 的 K线消费者（id + sink）。
+    /// 当前期望集中包含 `symbol` 的 K线消费者（id + sink + 策略 + 当前降级态）。
     /// 在锁内克隆 Arc、释锁后再回调，避免持锁调用外部代码。
-    fn bar_sinks_for(&self, symbol: &str) -> Vec<(u64, Arc<dyn BarSink>)> {
+    fn bar_sinks_for(
+        &self,
+        symbol: &str,
+    ) -> Vec<(u64, Arc<dyn BarSink>, RoutePolicy, BridgeState)> {
         self.bar_clients
             .iter()
             .filter(|(_, c)| c.source.symbols().iter().any(|s| s == symbol))
-            .map(|(id, c)| (*id, Arc::clone(&c.sink)))
+            .map(|(id, c)| (*id, Arc::clone(&c.sink), c.policy, c.bridge_state))
             .collect()
     }
 }
@@ -154,8 +200,9 @@ pub enum NotifyOutcome {
 /// 纯内存、不起线程；调用方据非 [`NotifyOutcome::Ok`] 摘除该 sink。
 ///
 /// 计时在调用前后各取一次 [`Instant::now`]，达到/超过预算即判慢（即便它正常返回）。
-/// `AssertUnwindSafe` 安全：回调只允许纯内存操作，且 panic 后该 sink 即被摘除、
-/// 不会再被使用，不存在「观察到被污染状态后继续使用」的路径。
+/// `AssertUnwindSafe` 安全：回调只允许纯内存操作。网络策略下 panic 后该 sink 即被摘除、
+/// 不会再被使用；本地 K线桥（[`dispatch_local_bridge`]）有意保留并在后续 bar 上继续调用，
+/// 其安全性依赖同一前提——回调纯内存、各 bar 事件相互独立、不建立跨调用不变量。
 pub fn safe_notify(sink: &dyn BarSink, bar: &Kline, budget: Duration) -> NotifyOutcome {
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(|| sink.on_bar(bar)));
@@ -257,6 +304,62 @@ fn slow_edge(was_slow: bool, outcome: &SinkOutcome) -> (bool, bool, bool) {
         SinkOutcome::Slow { .. } => (true, !was_slow, false),
         SinkOutcome::Ok => (false, false, was_slow),
         SinkOutcome::Panicked => (false, false, false),
+    }
+}
+
+/// 本地 K线桥（纯内存 fanout）派发：按 [`LOCAL_SINK_BUDGET`] 隔离，慢/panic 仅边沿
+/// 告警、**绝不摘除**（摘除会连带丢失订阅来源）。返回本次派发后的降级态，供调用方
+/// 回写以便下次跳变时告警/恢复。Hub 与 CTP 路由共用，保证语义一致。
+pub(crate) fn dispatch_local_bridge(
+    sink: &dyn BarSink,
+    bar: &Kline,
+    id: u64,
+    prev: BridgeState,
+) -> BridgeState {
+    let outcome = notify_with_policy(
+        sink,
+        bar,
+        SinkPolicy::LocalBounded {
+            budget: LOCAL_SINK_BUDGET,
+        },
+    );
+    match outcome {
+        SinkOutcome::Ok => {
+            if prev != BridgeState::Ok {
+                tracing::info!(
+                    venue = %bar.venue,
+                    symbol = %bar.symbol,
+                    id,
+                    "K线桥 sink 派发恢复正常"
+                );
+            }
+            BridgeState::Ok
+        }
+        SinkOutcome::Slow { elapsed, budget } => {
+            if prev != BridgeState::Slow {
+                tracing::warn!(
+                    venue = %bar.venue,
+                    symbol = %bar.symbol,
+                    id,
+                    ?elapsed,
+                    ?budget,
+                    "K线桥 sink 派发超时（仅告警不摘除）"
+                );
+            }
+            BridgeState::Slow
+        }
+        SinkOutcome::Panicked => {
+            // 与 Slow 分态：慢→panic 的跳变仍须打 ERROR（不能被“已在降级”吞掉）。
+            if prev != BridgeState::Panicked {
+                tracing::error!(
+                    venue = %bar.venue,
+                    symbol = %bar.symbol,
+                    id,
+                    "K线桥 sink panic（已吞住、不摘除）"
+                );
+            }
+            BridgeState::Panicked
+        }
     }
 }
 
@@ -460,17 +563,37 @@ impl HubRegistry {
         self.removal_guard(id)
     }
 
-    /// 登记一个 K线消费者；guard drop 即移除（其独占符号下轮对账退订）。
+    /// 登记一个**南向网络** K线消费者：慢/panic 会被摘除（背压保护）。
+    /// guard drop 即移除（其独占符号下轮对账退订）。
     pub fn register_klines(
         &self,
         src: Arc<dyn DesiredSource>,
         sink: Arc<dyn BarSink>,
     ) -> SubscriptionGuard {
+        self.register_bar_client(src, sink, RoutePolicy::Network)
+    }
+
+    /// 登记一个**本地 K线桥**消费者（纯内存 fanout，如 `KlineService`）：慢/panic 仅
+    /// 边沿告警、不摘除，避免行情抖动把订阅来源永久删掉；guard drop 仍正常退订。
+    pub fn register_klines_local(
+        &self,
+        src: Arc<dyn DesiredSource>,
+        sink: Arc<dyn BarSink>,
+    ) -> SubscriptionGuard {
+        self.register_bar_client(src, sink, RoutePolicy::LocalBridge)
+    }
+
+    fn register_bar_client(
+        &self,
+        src: Arc<dyn DesiredSource>,
+        sink: Arc<dyn BarSink>,
+        policy: RoutePolicy,
+    ) -> SubscriptionGuard {
         let id = self
             .core
             .lock()
             .expect("hub core lock")
-            .add_bar_client(src, sink);
+            .add_bar_client(src, sink, policy);
         self.removal_guard(id)
     }
 
@@ -521,12 +644,15 @@ impl HubRegistry {
 
     /// 定稿 bar 派发：先通知无条件下游（内部按持久化/本地策略隔离），再按 symbol 路由。
     ///
-    /// 路由消费者 panic/超 `budget` 当场摘除（南向背压保护）；无条件下游的慢/panic
-    /// 策略由 [`UnconditionalSinkSet`] 私有处理。返回被摘除的 sink 数（供计数/日志）。
+    /// 路由按注册策略处理：**南向网络**消费者 panic/超 `network_budget` 当场摘除
+    /// （背压保护）；**本地 K线桥**按 [`LOCAL_SINK_BUDGET`] 隔离，慢/panic 仅边沿告警、
+    /// 不摘除。无条件下游的慢/panic 策略由 [`UnconditionalSinkSet`] 私有处理。返回被
+    /// 摘除的 sink 数（供计数/日志）。
     ///
-    /// 全程「锁内只取 Arc 列表、释锁后回调、再上锁摘除」，绝不在持注册表锁时调用
-    /// 外部 sink；无条件集合自带独立锁，回调期间不占用注册表锁。
-    pub fn dispatch_bar(&self, bar: &Kline, budget: Duration) -> usize {
+    /// `network_budget` 仅约束网络消费者；K线桥预算固定为 [`LOCAL_SINK_BUDGET`]。
+    /// 全程「锁内只取 Arc 列表、释锁后回调、再上锁摘除/回写状态」，绝不在持注册表锁时
+    /// 调用外部 sink；无条件集合自带独立锁，回调期间不占用注册表锁。
+    pub fn dispatch_bar(&self, bar: &Kline, network_budget: Duration) -> usize {
         // 短临界区：取无条件集合句柄与本轮命中的路由 sink 句柄，释锁后再回调。
         let (unconditional, targets) = {
             let core = self.core.lock().expect("hub core lock");
@@ -561,22 +687,55 @@ impl HubRegistry {
             set.notify_all(bar)
         };
 
-        // 路由 sink 逐个隔离，记录坏/慢消费者 id。
+        // 路由 sink 逐个隔离：网络消费者记录坏/慢 id 待摘除；本地 K线桥仅回写降级态。
         let mut evicted_ids = Vec::new();
-        for (id, sink) in targets {
-            match safe_notify(sink.as_ref(), bar, budget) {
-                NotifyOutcome::Ok => {}
-                NotifyOutcome::Panicked | NotifyOutcome::Slow => {
-                    evicted += 1;
-                    evicted_ids.push(id);
+        let mut state_updates = Vec::new();
+        for (id, sink, policy, prev) in targets {
+            match policy {
+                RoutePolicy::Network => match safe_notify(sink.as_ref(), bar, network_budget) {
+                    NotifyOutcome::Ok => {}
+                    NotifyOutcome::Slow => {
+                        evicted += 1;
+                        evicted_ids.push(id);
+                        tracing::warn!(
+                            venue = %bar.venue,
+                            symbol = %bar.symbol,
+                            id,
+                            outcome = "slow",
+                            "南向路由 sink 超预算，已摘除"
+                        );
+                    }
+                    NotifyOutcome::Panicked => {
+                        evicted += 1;
+                        evicted_ids.push(id);
+                        tracing::warn!(
+                            venue = %bar.venue,
+                            symbol = %bar.symbol,
+                            id,
+                            outcome = "panic",
+                            "南向路由 sink panic，已摘除"
+                        );
+                    }
+                },
+                RoutePolicy::LocalBridge => {
+                    let next = dispatch_local_bridge(sink.as_ref(), bar, id, prev);
+                    // 稳态不产生回写：仅状态跳变才需二次上锁（避免每根 bar 无谓扫描）。
+                    if next != prev {
+                        state_updates.push((id, next));
+                    }
                 }
             }
         }
-        // 再上锁：摘除坏/慢路由消费者（被摘消费者独占的符号在下轮对账自然退订）。
-        if !evicted_ids.is_empty() {
+        // 再上锁：摘除坏/慢网络消费者并回写 K线桥降级态
+        // （被摘消费者独占的符号在下轮对账自然退订）。
+        // best-effort：回调期间未持核心锁，毒化概率极低，失败时仅跳过回写。
+        if !evicted_ids.is_empty() || !state_updates.is_empty() {
             if let Ok(mut core) = self.core.lock() {
                 for id in &evicted_ids {
                     core.remove(*id);
+                }
+                for (id, next) in state_updates {
+                    core.set_bar_client_bridge_state(id, next);
                 }
             }
         }
@@ -1067,6 +1226,48 @@ mod tests {
         // 已摘除：下一次不再回调。
         assert_eq!(reg.dispatch_bar(&bar("x"), Duration::from_millis(1)), 0);
         assert_eq!(slow.seen().len(), 1);
+    }
+
+    // ---- K线桥（本地 fanout）不摘除 ----
+
+    #[test]
+    fn local_bridge_slow_sink_is_kept_and_source_retained() {
+        // K线桥是纯内存 fanout：偶发超预算绝不能摘除来源，否则订阅并集变空、
+        // K线永久停更（2026-12-05 事故根因）。
+        let reg = HubRegistry::new();
+        let slow = SleepSink::new(Duration::from_millis(60));
+        let _g = reg.register_klines_local(
+            Arc::new(FixedSymbols::new(vec!["x".into()])),
+            slow.clone() as Arc<dyn BarSink>,
+        );
+
+        assert_eq!(reg.dispatch_bar(&bar("x"), Duration::from_millis(1)), 0);
+        assert_eq!(slow.seen(), vec!["x".to_string()]);
+        assert_eq!(
+            reg.desired_bar_symbols().into_iter().collect::<Vec<_>>(),
+            vec!["x"]
+        );
+
+        // 持续慢也不摘除：来源仍在，后续 bar 继续投递。
+        assert_eq!(reg.dispatch_bar(&bar("x"), Duration::from_millis(1)), 0);
+        assert_eq!(slow.seen().len(), 2);
+        assert_eq!(reg.desired_bar_symbols().len(), 1);
+    }
+
+    #[test]
+    fn local_bridge_panicking_sink_is_kept_and_source_retained() {
+        // panic 被 catch_unwind 吞住、来源保留（episode 去抖由实现保证不刷屏）。
+        let reg = HubRegistry::new();
+        let _g = reg.register_klines_local(
+            Arc::new(FixedSymbols::new(vec!["x".into()])),
+            Arc::new(PanicSink),
+        );
+
+        assert_eq!(reg.dispatch_bar(&bar("x"), Duration::from_secs(1)), 0);
+        assert_eq!(reg.desired_bar_symbols().len(), 1);
+        // 第二轮仍登记（不因 panic 摘除）。
+        assert_eq!(reg.dispatch_bar(&bar("x"), Duration::from_secs(1)), 0);
+        assert_eq!(reg.desired_bar_symbols().len(), 1);
     }
 
     // ---- 异常 sink 摘除 ----

@@ -1777,7 +1777,9 @@ fn finalize_position_batch(
     rows: Vec<crate::ctp::core::event::PositionSnapshot>,
 ) -> Vec<crate::api::PositionInfo> {
     use crate::ctp::instrument_dir::PRODUCT_OPTIONS;
-    use crate::ctp::mapping::{merge_option_position_snapshots, merge_position_snapshots};
+    use crate::ctp::mapping::{
+        merge_option_position_snapshots, merge_position_snapshots, open_cost_is_valid,
+    };
     use crate::ctp::position_dir::PositionSide;
 
     let (mut groups, order) = group_position_rows(rows);
@@ -1792,8 +1794,8 @@ fn finalize_position_batch(
             continue;
         };
         let mult = ctx.instrument_dir.multiple(&instrument);
-        // 产品类型决定成本/保证金口径：期权用 OpenCost、只取柜台正 UseMargin；
-        // 期货沿用逐日盯市 PositionCost + 成本×比率兜底。
+        // 成本价基准：期货/期权均用 OpenCost（缺失回退 PositionCost）；
+        // 保证金兜底仅在期货上按 PositionCost×方向比率补齐，期权只取柜台正 UseMargin。
         let product_class = ctx.instrument_dir.product_class(&instrument);
         let is_option = product_class == Some(PRODUCT_OPTIONS);
         // 合约多/空保证金率与乘数同源（InstrumentDir）；仅期货的 merge 兜底使用。
@@ -1801,21 +1803,18 @@ fn finalize_position_batch(
         // 原始分片取证：柜台可能只在一行记保证金。下一轮对账据此判断是
         // “1 手有值 + 1 手 0”还是“单行 position=2 只给半额”，用于验证补齐口径。
         // 每组只告警一次（避免今/昨多行重复刷屏）；逐行明细保留在 debug。
-        let missing_open_cost = is_option
-            && group
-                .iter()
-                .any(|r| !(r.open_cost.is_finite() && r.open_cost > 0.0));
+        let missing_open_cost = group.iter().any(|r| !open_cost_is_valid(r));
         if missing_open_cost {
             tracing::warn!(
                 account = %ctx.account,
                 instrument = %instrument,
                 rows = group.len(),
-                "CTP 期权持仓存在 OpenCost 缺失/非法，缺失行按 PositionCost 回退"
+                is_option,
+                "CTP 持仓存在 OpenCost 缺失/非法，缺失行成本价按 PositionCost 回退"
             );
         }
         for row in &group {
-            let open_cost_valid = row.open_cost.is_finite() && row.open_cost > 0.0;
-            let cost_basis = if is_option && open_cost_valid {
+            let cost_basis = if open_cost_is_valid(row) {
                 "open_cost"
             } else {
                 "position_cost"

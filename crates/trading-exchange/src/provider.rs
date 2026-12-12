@@ -103,6 +103,9 @@ pub struct ProviderDeps {
     pub hyperliquid: HyperliquidConfig,
     /// 行情订阅兴趣供给（宿主读仓位∪规则）；None=不做动态订阅。
     pub market_interest: Option<Arc<dyn MarketInterest>>,
+    /// 下单预热登记（CTP 首单缺盘口时临时并入业务兴趣；其它所忽略）。
+    /// 与 `market_interest` 的实现共享同一 Arc，CTP 适配器登记后宿主兴趣可见。
+    pub quote_demand: Arc<crate::quote_demand::QuoteDemand>,
     /// K线历史回补的分页大小与页间节流（仅 binance/deribit/hyperliquid 三家
     /// `market_history` 使用；CTP 无历史接口）。交易所无关的统一缺省见
     /// [`HistoricalFetchConfig::default_for_backfill`]。

@@ -12,7 +12,8 @@
 //!   独立线程在日盘收盘后触发。
 //!
 //! 全程 `std::sync::Mutex`（OS 线程，非 async）；锁内不调用外部 sink（先收集命中
-//! 列表，再在 [`market_hub::safe_notify`] 隔离下回调）。
+//! 列表，再在 [`market_hub::dispatch_local_bridge`] 隔离下回调——K线桥慢/panic 仅
+//! 边沿告警、不摘除来源）。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,7 @@ use crate::ctp::instrument_dir::InstrumentDir;
 use crate::market::{
     BarSink, DesiredSource, Kline, KlineInterval, MarketDataStream, SubscriptionGuard,
 };
-use crate::market_hub::{safe_notify, NotifyOutcome, NETWORK_SINK_BUDGET};
+use crate::market_hub::{dispatch_local_bridge, BridgeState};
 
 /// 落 RawTick 时除聚合三量外的盘口/日 OHLC 字段（CandleTick 保持精简，1m 聚合不用它们）。
 ///
@@ -84,9 +85,17 @@ struct BarClient {
     id: u64,
     source: Arc<dyn DesiredSource>,
     sink: Arc<dyn BarSink>,
+    /// 最近一次派发的降级态（慢/panic），用于边沿告警去抖。
+    bridge_state: BridgeState,
 }
 
-/// bar 定稿路由器：bar 到达时分发给期望集命中的 K线消费者，坏/慢者摘除。
+/// dispatch 快照项：id + sink + 当前降级态 + 来源（锁内克隆、释锁后使用）。
+type DispatchTarget = (u64, Arc<dyn BarSink>, BridgeState, Arc<dyn DesiredSource>);
+
+/// bar 定稿路由器：bar 到达时分发给期望集命中的 K线消费者。
+///
+/// 本层消费者均为**本地 K线桥**（纯内存 fanout）：慢/panic 仅边沿告警、**不摘除**，
+/// 否则来源（期望符号）被删 → 订阅并集变空 → K线永久停更（2026-12-05 事故根因）。
 /// 同时作为 [`BarAggSink`] 的下游 [`BarSink`]。
 ///
 /// 本层只做**订阅成员过滤**：精确订阅某合约（如 cu2611）或订阅了其品种前缀
@@ -110,10 +119,12 @@ impl BarRouter {
         *idg += 1;
         let id = *idg;
         drop(idg);
-        self.clients
-            .lock()
-            .unwrap()
-            .push(BarClient { id, source, sink });
+        self.clients.lock().unwrap().push(BarClient {
+            id,
+            source,
+            sink,
+            bridge_state: BridgeState::Ok,
+        });
         id
     }
 
@@ -131,32 +142,43 @@ impl BarRouter {
     }
 
     fn dispatch(&self, bar: &Kline) -> usize {
-        // 锁内克隆命中 sink 列表，释锁后再回调（不持锁调外部代码）。
-        let targets: Vec<(u64, Arc<dyn BarSink>)> = {
+        // 锁内只克隆句柄，释锁后再调外部 `source.symbols()`/sink（避免锁内执行外部代码，
+        // 且 `symbols()` 若 panic 不会毒化 clients 锁而拖死 ctp-md 线程）。
+        let snapshot: Vec<DispatchTarget> = {
             let clients = self.clients.lock().unwrap();
             clients
                 .iter()
-                .filter(|c| {
-                    let syms: HashSet<String> = c.source.symbols().into_iter().collect();
-                    Self::client_accepts(&syms, &bar.symbol)
+                .map(|c| {
+                    (
+                        c.id,
+                        Arc::clone(&c.sink),
+                        c.bridge_state,
+                        Arc::clone(&c.source),
+                    )
                 })
-                .map(|c| (c.id, Arc::clone(&c.sink)))
                 .collect()
         };
-        let mut evicted = Vec::new();
-        for (id, sink) in targets {
-            match safe_notify(sink.as_ref(), bar, NETWORK_SINK_BUDGET) {
-                NotifyOutcome::Ok => {}
-                _ => evicted.push(id),
+        // K线桥慢/panic 仅边沿告警，绝不摘除；仅在状态跳变时回写（热路径免无谓加锁）。
+        let mut updates = Vec::new();
+        for (id, sink, prev, source) in snapshot {
+            let syms: HashSet<String> = source.symbols().into_iter().collect();
+            if !Self::client_accepts(&syms, &bar.symbol) {
+                continue;
+            }
+            let next = dispatch_local_bridge(sink.as_ref(), bar, id, prev);
+            if next != prev {
+                updates.push((id, next));
             }
         }
-        if !evicted.is_empty() {
-            self.clients
-                .lock()
-                .unwrap()
-                .retain(|c| !evicted.contains(&c.id));
+        if !updates.is_empty() {
+            let mut clients = self.clients.lock().unwrap();
+            for (id, next) in updates {
+                if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
+                    c.bridge_state = next;
+                }
+            }
         }
-        evicted.len()
+        0
     }
 }
 
@@ -737,6 +759,34 @@ mod tests {
     impl BarSink for PanicSink {
         fn on_bar(&self, _bar: &Kline) {
             panic!("boom");
+        }
+    }
+
+    /// 固定延时的慢 sink（K线桥不摘除策略测试用）。
+    struct SlowSink {
+        delay: Duration,
+    }
+    impl BarSink for SlowSink {
+        fn on_bar(&self, _bar: &Kline) {
+            std::thread::sleep(self.delay);
+        }
+    }
+
+    fn kline(symbol: &str) -> Kline {
+        Kline {
+            venue: "ctp".into(),
+            symbol: symbol.into(),
+            interval: KlineInterval::M1,
+            trading_day: 20261023,
+            start_ms: 0,
+            end_ms: 60_000,
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: 1,
+            quote_volume: Decimal::ZERO,
+            extras: Default::default(),
         }
     }
 
@@ -1340,7 +1390,24 @@ mod tests {
     }
 
     #[test]
-    fn bad_sink_is_evicted_on_route() {
+    fn slow_local_sink_is_kept_on_route() {
+        // K线桥（本地 fanout）超预算只边沿告警，绝不摘除；否则来源永久丢失。
+        let router = BarRouter::new();
+        router.add(
+            Arc::new(FixedSymbols::new(vec!["cu".into()])),
+            Arc::new(SlowSink {
+                delay: Duration::from_millis(60),
+            }),
+        );
+        assert_eq!(router.dispatch(&kline("cu2512")), 0);
+        assert_eq!(router.clients.lock().unwrap().len(), 1);
+        // 持续慢仍保留。
+        assert_eq!(router.dispatch(&kline("cu2512")), 0);
+        assert_eq!(router.clients.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn panicking_sink_is_kept_on_route() {
         let (t, v, d) = tables();
         d.put(
             "cu",
@@ -1359,10 +1426,10 @@ mod tests {
                 Arc::new(PanicSink),
             )
             .unwrap();
-        // 跨分钟定稿触发 panic sink：被吞住并摘除（不 panic 出 drain）。
+        // 跨分钟定稿触发 panic sink：被吞住（不 panic 出 drain），来源保留。
         s.on_kline_tick("cu2512", &mk(1, 600_000), &RawTickDepth::default());
         s.on_kline_tick("cu2512", &mk(2, 660_000), &RawTickDepth::default());
-        assert_eq!(s.router.clients.lock().unwrap().len(), 0);
+        assert_eq!(s.router.clients.lock().unwrap().len(), 1);
     }
 
     #[test]
