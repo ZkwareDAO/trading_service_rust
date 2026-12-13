@@ -13,7 +13,7 @@ use crate::rules::{build_rule, RuleCreateInput};
 use crate::state::AppState;
 use trading_models::WatchRule;
 
-/// `POST /api/v1/rules` 请求体（文档 §4.6.1）。
+/// `POST /api/v1/rules` 请求体。
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertRuleRequestDto {
     /// 带 id=更新；缺省/0=创建。
@@ -366,7 +366,7 @@ pub async fn rule_status_batch(
 }
 
 // =====================================================================
-// 连锁规则批量创建（§9 两遍落库）
+// 连锁规则批量创建（两遍落库）
 // =====================================================================
 
 /// `POST /api/v1/rules/batch` 请求体。
@@ -388,7 +388,7 @@ pub async fn batch_create_rules(
         return Err(ApiError::bad_request("rules 不能为空"));
     }
 
-    // —— 零 IO 预校验（§9.5）：ref 名唯一、action 引用目标存在（前向合法）——
+    // —— 零 IO 预校验：ref 名唯一、action 引用目标存在（前向合法）——
     // 未携带 ref 的条目给内部唯一名（不会也不应被引用）。
     let entries: Vec<(String, String)> = req
         .rules
@@ -522,10 +522,46 @@ mod tests {
 
     use crate::api::test_support::app_with_accounts;
 
+    /// 带一个合成 binance 账户的 account.csv 正文。
+    const ACCOUNT_CSV: &str =
+        "0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n";
+
     /// 起带一个 binance 账户的应用。
     async fn app() -> Router {
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts(ACCOUNT_CSV).await;
         crate::api::router().with_state(app.state.clone())
+    }
+
+    /// 起带一个 binance 账户的应用，并种一条 BTCUSDT 多仓。
+    ///
+    /// 返回 `(router, 仓位 id, state)`：router 走真实 handler，state 供直接读表断言。
+    async fn app_with_long_position() -> (Router, u64, crate::state::AppState) {
+        let app = app_with_accounts(ACCOUNT_CSV).await;
+        let account_id = app
+            .state
+            .accounts
+            .resolve("test_binance", Some("binance"))
+            .unwrap()
+            .id;
+        let pos_id = app
+            .state
+            .store
+            .positions()
+            .unwrap()
+            .insert(trading_models::Position::new(
+                account_id,
+                "binance",
+                "BTCUSDT",
+                trading_models::Side::Buy,
+            ))
+            .unwrap()
+            .id;
+        let state = app.state.clone();
+        (
+            crate::api::router().with_state(state.clone()),
+            pos_id,
+            state,
+        )
     }
 
     async fn post(router: &Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
@@ -554,7 +590,7 @@ mod tests {
     #[tokio::test]
     async fn create_risk_rule_binds_position_id() {
         // Arrange：先解析账户真实 id，再建一条该账户持仓拿到 position_id。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -646,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn resubmit_profit_drawdown_updates_instead_of_appending() {
         // 复现生产：profit_drawdown >=0.05 连发两次相同请求，应更新而非新增。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -682,7 +718,7 @@ mod tests {
     #[tokio::test]
     async fn different_condition_kind_is_still_a_new_rule() {
         // Arrange
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -790,7 +826,7 @@ mod tests {
     #[tokio::test]
     async fn batch_create_two_pass_inserts_and_backfills_actions() {
         // Arrange：账户 + 一条持仓。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -844,7 +880,7 @@ mod tests {
     #[tokio::test]
     async fn batch_resubmit_same_rules_updates_instead_of_duplicating() {
         // Arrange：账户 + 一条持仓。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -911,7 +947,7 @@ mod tests {
     #[tokio::test]
     async fn resubmit_same_value_updates_instead_of_appending() {
         // 身份完全一致（含 value）时绝不 append：两次相同请求复用同 id 走更新。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -954,7 +990,7 @@ mod tests {
     #[tokio::test]
     async fn resubmit_changed_value_creates_new_rule() {
         // 身份其余字段一致、仅 value 不同 → 不复用，创建第二条独立规则。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -1005,7 +1041,7 @@ mod tests {
     #[tokio::test]
     async fn batch_resubmit_changed_value_appends_new_rule() {
         // 批量接口同口径：value 不同 → append 新行；value 相同 → 复用更新。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -1054,7 +1090,7 @@ mod tests {
     #[tokio::test]
     async fn batch_resubmit_same_value_updates_field_with_same_id() {
         // 批量接口：身份完全一致（含 value）→ 绝不 append，复用同 id 更新。
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         let account_id = app
             .state
             .accounts
@@ -1110,5 +1146,66 @@ mod tests {
         let (status, v) = post(&router, "/api/v1/rules/batch", "{nope}").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(v["code"], 40001);
+    }
+
+    #[tokio::test]
+    async fn create_risk_rule_without_active_position_returns_40001() {
+        let router = app().await;
+        let body = r#"{"account":"test_binance","rule_type":"risk","position_id":999999,
+            "condition_kind":"roi","operator":">=","value":0.1}"#;
+        let (status, v) = post(&router, "/api/v1/rules", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["code"], 40001);
+    }
+
+    #[tokio::test]
+    async fn position_link_without_target_returns_40001() {
+        let (router, pos_id, _) = app_with_long_position().await;
+
+        let body = format!(
+            r#"{{"account":"test_binance","rule_type":"risk","position_id":{pos_id},
+                "condition_kind":"position","condition_instrument":"FILUSDT",
+                "operator":"==","value":0}}"#
+        );
+        let (status, v) = post(&router, "/api/v1/rules", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["code"], 40001);
+    }
+
+    #[tokio::test]
+    async fn operator_distinguishes_long_and_short_rules() {
+        let (router, pos_id, state) = app_with_long_position().await;
+
+        let long = format!(
+            r#"{{"account":"test_binance","rule_type":"risk","position_id":{pos_id},
+                "condition_kind":"roi","operator":">=","value":0.1}}"#
+        );
+        let short = format!(
+            r#"{{"account":"test_binance","rule_type":"risk","position_id":{pos_id},
+                "condition_kind":"roi","operator":"<=","value":-0.1}}"#
+        );
+        let (_, a) = post(&router, "/api/v1/rules", &long).await;
+        let (_, b) = post(&router, "/api/v1/rules", &short).await;
+        assert_ne!(a["data"]["id"], b["data"]["id"], "多空阈值应为两条独立规则");
+        assert_eq!(state.store.rule_repo().unwrap().list_active().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_rule_resubmit_same_identity_updates_order_type() {
+        let router = app().await;
+        let first = r#"{"account":"test_binance","rule_type":"new","exchange":"binance",
+            "instrument":"btcusdt","side":"buy","order_type":"limit","price":80000,
+            "quantity":0.1,"condition_kind":"price","condition_instrument":"BTCUSDT",
+            "operator":">=","value":90000}"#;
+        let (_, a) = post(&router, "/api/v1/rules", first).await;
+        let id = a["data"]["id"].as_u64().unwrap();
+
+        let second = r#"{"account":"test_binance","rule_type":"new","exchange":"binance",
+            "instrument":"btcusdt","side":"buy","order_type":"market",
+            "quantity":0.2,"condition_kind":"price","condition_instrument":"BTCUSDT",
+            "operator":">=","value":90000}"#;
+        let (_, b) = post(&router, "/api/v1/rules", second).await;
+        assert_eq!(b["data"]["id"].as_u64().unwrap(), id, "同身份应复用 id");
+        assert_eq!(b["data"]["order_type"], "MARKET");
     }
 }

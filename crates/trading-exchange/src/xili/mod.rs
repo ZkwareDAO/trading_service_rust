@@ -6,6 +6,8 @@
 //!
 //! 初始化、连接方式、trait 实现、代码层级均与 binance 一致，没有为它做额外封装。
 
+pub mod history;
+pub mod market;
 pub mod provider;
 pub mod user_stream;
 
@@ -13,13 +15,14 @@ use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use trading_core::protocol::{
-    PositionSnapshot, RestAck, RestCancelOrder, RestPlaceOrder, REST_CANCEL_PATH, REST_PLACE_PATH,
-    REST_POSITIONS_PATH,
+    OrderEvent, PositionSnapshot, RestAck, RestCancelOrder, RestPlaceOrder, REST_CANCEL_PATH,
+    REST_PLACE_PATH, REST_POSITIONS_PATH,
 };
 use trading_models::{InstrumentType, OrderStatus, TimeInForce};
 
 use crate::api::{
-    ExchangeApi, OrderAck, OrderLookup, OrderRef, PlaceOrderRequest, PositionInfo, ReferencePrice,
+    ExchangeApi, OrderAck, OrderLookup, OrderRef, OrderState, PlaceOrderRequest, PositionInfo,
+    ReferencePrice,
 };
 use crate::provider::VenueEndpoint;
 use crate::translate::status_from_wire;
@@ -135,8 +138,18 @@ impl ExchangeApi for XiliExchange {
             reduce_only: req.reduce_only,
             leverage: 1,
         };
-        self.post_accepted(REST_PLACE_PATH, &body, "订单", &req.client_order_id)
-            .await
+        // 拒单不是调用失败：原样返回 accepted=false，由服务层按「交易所拒绝」收敛为
+        // REJECTED 终态（走异常会误判成 UNKNOWN）。
+        let ack: RestAck = self.post(REST_PLACE_PATH, &body).await?;
+        if !ack.accepted {
+            tracing::warn!(
+                exchange = %self.name,
+                client_order_id = %req.client_order_id,
+                message = ?ack.message,
+                "xili REST place_order rejected"
+            );
+        }
+        Ok(to_order_ack(ack))
     }
 
     async fn cancel_order(&self, instrument: &str, order: &OrderRef) -> anyhow::Result<OrderAck> {
@@ -148,9 +161,45 @@ impl ExchangeApi for XiliExchange {
             .await
     }
 
-    async fn query_order(&self, _instrument: &str, _order: &OrderRef) -> OrderLookup {
-        // xili 不支持查单：能力缺失而非"订单不存在"，按 Unavailable（不误判查无）。
-        OrderLookup::Unavailable
+    async fn query_order(&self, _instrument: &str, order: &OrderRef) -> OrderLookup {
+        let url = format!(
+            "{}/orders?client_order_id={}",
+            self.base_url.trim_end_matches('/'),
+            urlencode(&order.client_order_id)
+        );
+        let resp = match self.http.get(&url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                tracing::warn!(exchange = %self.name, error = %e, "xili query_order 请求失败");
+                return OrderLookup::Unavailable;
+            }
+        };
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return OrderLookup::NotExists;
+        }
+        if !status.is_success() {
+            tracing::warn!(exchange = %self.name, http_status = %status, body = %text, "xili query_order 失败");
+            return OrderLookup::Unavailable;
+        }
+        let ev: OrderEvent = match serde_json::from_str(&text) {
+            Ok(ev) => ev,
+            Err(e) => {
+                tracing::warn!(exchange = %self.name, error = %e, body = %text, "xili query_order 应答解析失败");
+                return OrderLookup::Unavailable;
+            }
+        };
+        OrderLookup::Found(OrderState {
+            client_order_id: Some(ev.client_order_id),
+            exchange_order_id: ev.exchange_order_id,
+            instrument: ev.instrument,
+            status: status_from_wire(&ev.status),
+            filled_quantity: ev.filled_quantity.unwrap_or(Decimal::ZERO),
+            average_price: ev.filled_price,
+            position_side: crate::api::OrderPositionSide::Both,
+            venue_extra: None,
+        })
     }
 
     async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
@@ -184,6 +233,7 @@ impl ExchangeApi for XiliExchange {
                     mark_price: None,
                     unrealized_pnl: None,
                     leverage: None,
+                    multiplier: None,
                     notional: None,
                     margin: None,
                     update_ms: None,

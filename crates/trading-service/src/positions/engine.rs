@@ -20,13 +20,22 @@ use trading_exchange::api::{OrderPositionSide, PositionInfo};
 use trading_exchange::port::{PositionSnapshotSink, QuoteObserver};
 use trading_exchange::PositionProfile;
 use trading_models::{
-    diff_positions, Instrument, InstrumentType, MarketKind, Position, PositionPrice, QtyUnit, Side,
-    Venue,
+    diff_positions, find_duplicate_active_groups, Instrument, InstrumentType, MarketKind, Position,
+    PositionPrice, QtyUnit, Side, Venue,
 };
 use trading_store::{LeverageKey, LeverageRepo, PositionRepo};
 
 /// 行情入站键 `(quote_venue, quote_kind)`：on_quote 据此反查到所属档案。
 type QuoteKey = (Venue, MarketKind);
+
+/// CTP 交易所规范名（与 trading-exchange `ctp::provider::NAME` 口径一致）。
+const CTP_EXCHANGE: &str = "ctp";
+/// CTP 国内交易席位的结算币种：人民币。
+///
+/// 币种挂在柜台 `CThostFtdcProductField`（需额外 `ReqQryProduct` 且 ctp2rs v1alpha1
+/// 未封装该回调），而国内六所对境内席位一律 CNY 结算（INE 原油的 USD 口径仅限境外
+/// 特殊参与者，本系统不接）。将来支持境外席位时，把此处替换为按产品查询的币种即可。
+const CTP_SETTLE_CCY: &str = "CNY";
 
 /// 仓位档案的**只读索引**：由 [`PositionProfile`] 列表在启动前一次性构建。
 ///
@@ -197,6 +206,17 @@ impl PositionEngine {
         let local = self
             .positions
             .list_active_scope(account_id, exchange, &types);
+        // 可观测：本地同 key 多条活跃行（历史脏数据）→ diff_positions 本轮会保留 keeper、
+        // 其余软平仓；这里先告警，便于定位是哪批数据被治愈。
+        let duplicates = find_duplicate_active_groups(&local);
+        if !duplicates.is_empty() {
+            tracing::warn!(
+                exchange,
+                account,
+                duplicate_groups = ?duplicates,
+                "仓位对账发现重复活跃仓位：本轮保留 keeper，其余软平仓"
+            );
+        }
         let diffs = diff_positions(snapshot, local, now_ms);
         if diffs.is_empty() {
             return;
@@ -294,7 +314,8 @@ where
     // 单位/乘数/结算币种按交易所收敛：
     // binance USDM：按币、乘数 1、USDT；
     // deribit 期权：按张(contract)、乘数 1（精确 contract_size 在 OrderRule）、
-    //   结算币种取合约首段（BTC/ETH）。
+    //   结算币种取合约首段（BTC/ETH）；
+    // ctp 国内期货：按手(contract)、乘数取合约规格（rb=10、IF=300…）、人民币结算。
     if exchange == "deribit" {
         p.qty_unit = QtyUnit::Contract;
         p.multiplier = Decimal::ONE;
@@ -304,6 +325,11 @@ where
             .next()
             .unwrap_or("BTC")
             .to_string();
+    } else if exchange == CTP_EXCHANGE {
+        p.qty_unit = QtyUnit::Contract;
+        // 真实合约乘数由适配层经合约表预热下传；缺省 1（防御，正常路径必带值）。
+        p.multiplier = info.multiplier.unwrap_or(Decimal::ONE);
+        p.settle_currency = CTP_SETTLE_CCY.to_string();
     } else {
         p.qty_unit = QtyUnit::Base;
         p.multiplier = Decimal::ONE;
@@ -318,16 +344,28 @@ where
         .map(|ms| ms as u64)
         .unwrap_or(now_ms);
 
-    // 估值价：交易所标记价优先，行情表兜底；都无价时按 0 重估（指标安全归零）。
+    // 估值价：交易所标记价 → 行情表 tick；两者皆无（如 CTP 首开新合约、行情订阅
+    // 空窗）时回退开仓均价——语义为“刚成交、暂无浮盈”，roi=0，避免把 0 当现价
+    // 算出多仓 roi≈-1 的异常值；首个真实 tick 由 on_quote→revalue_by_price 覆盖。
+    // entry 也非正则保持 0（revalued 对 0 成本/无价的边界安全归零，不除零）。
     let price = info
         .mark_price
         .or_else(|| price_of(&info.instrument))
+        .filter(|p| *p > Decimal::ZERO)
+        .or_else(|| Some(info.entry_price).filter(|p| *p > Decimal::ZERO))
         .unwrap_or(Decimal::ZERO);
-    let mut valued = p.revalued(price);
-    // 保证金：逐仓取交易所口径；交叉（无值）按重算后的 notional/leverage 自算。
-    valued.margin = info
+
+    // 保证金必须在 revalued 算 roi 之前就位（roi=pnl/margin）。
+    // 优先柜台权威占用保证金（CTP UseMargin、逐仓 isolatedMargin、HL marginUsed）；
+    // 柜台不给（全仓/deribit/现货）按**建仓成本**口径兜底 = cost/leverage
+    // （pos_price×量×乘数/lev），固定不随现价漂移；加/减仓随均价×量重算。
+    let cost_basis = p.pos_price * p.quantity * p.multiplier;
+    p.margin = info
         .margin
-        .unwrap_or_else(|| margin_from_notional(valued.notional, valued.leverage));
+        .filter(|m| *m > Decimal::ZERO)
+        .unwrap_or_else(|| margin_from_cost(cost_basis, p.leverage));
+
+    let mut valued = p.revalued(price);
     // 无价但交易所直接回报了未实现盈亏：采纳之（比率仍待行情价补算）。
     if price == Decimal::ZERO {
         if let Some(pnl) = info.unrealized_pnl {
@@ -337,12 +375,13 @@ where
     valued
 }
 
-/// 交叉保证金口径：notional / leverage；杠杆为 0 返回 0，不除零。
-fn margin_from_notional(notional: Decimal, leverage: u64) -> Decimal {
+/// 成本口径保证金兜底：建仓成本 / 杠杆；杠杆为 0 返回 0（不除零）。
+/// 锚定建仓成本而非当前 notional，保证 ROI 分母不随现价漂移。
+fn margin_from_cost(cost: Decimal, leverage: u64) -> Decimal {
     if leverage == 0 {
         Decimal::ZERO
     } else {
-        notional / Decimal::from(leverage)
+        cost / Decimal::from(leverage)
     }
 }
 
@@ -423,6 +462,7 @@ mod tests {
             unrealized_pnl: None,
             leverage,
             notional: None,
+            multiplier: None,
             margin: None,
             update_ms: Some(1_000),
         }
@@ -461,6 +501,7 @@ mod tests {
             unrealized_pnl: pnl.map(dec),
             leverage,
             notional: None,
+            multiplier: None,
             margin: margin.map(dec),
             update_ms: Some(1_000),
         }
@@ -496,9 +537,173 @@ mod tests {
         assert_eq!(p.pos_price, dec("80000"));
         assert_eq!(p.current_price, dec("80100"));
         assert_eq!(p.notional, dec("8010"));
-        assert_eq!(p.margin, dec("801"));
+        // 无柜台 margin 时按建仓成本兜底（cost/lev=80000×0.1/10=800），
+        // 锚定成本而非现价 notional，ROI 分母不随行情漂移。
+        assert_eq!(p.margin, dec("800"));
         assert_eq!(p.leverage, 10);
         assert_eq!(p.exchange_update_time, 1000);
+    }
+
+    #[test]
+    fn ctp_position_uses_unit_price_with_contract_multiple_and_cny() {
+        // rb 螺纹：3 手多头，开仓单价 3205、现价 3210，合约乘数 10（吨/手）。
+        // 适配层已把 PositionCost 折算为单价，并经 multiplier 下传真实乘数。
+        let ctp = PositionInfo {
+            instrument: "rb2510".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("3"),
+            entry_price: dec("3205"),
+            mark_price: Some(dec("3210")),
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("10")),
+            notional: None,
+            margin: None,
+            update_ms: Some(1_000),
+        };
+        let no_price = |_: &str| None;
+        let v = snapshot_positions(7, "ctp", &[ctp], &no_price, 2_000);
+        let p = &v[0];
+        // 单位：手（contract）；成本/现价同为「每吨单价」量纲。
+        assert_eq!(p.qty_unit, QtyUnit::Contract);
+        assert_eq!(p.pos_price, dec("3205"));
+        assert_eq!(p.current_price, dec("3210"));
+        assert_eq!(p.multiplier, dec("10"));
+        assert_eq!(p.settle_currency, "CNY");
+        // 名义额 = 单价 × 手数 × 乘数 = 3210×3×10 = 96300（修复前错误地只 = 单价×手数）。
+        assert_eq!(p.notional, dec("96300"));
+        // 多头盈亏 = (3210−3205)×3×10 = 150（修复前因乘数缺失/量纲错而严重失真）。
+        assert_eq!(p.pnl_value, dec("150"));
+    }
+
+    #[test]
+    fn ctp_first_open_without_quote_falls_back_to_entry_price_roi_neutral() {
+        // CTP 首开新合约：持仓快照无现价、行情订阅空窗 QuoteTable 也无价。
+        // 不得以 0 当现价（会把多仓算成 roi≈-1）；应以开仓均价兜底，roi=0。
+        let ctp = PositionInfo {
+            instrument: "rb2510".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("3"),
+            entry_price: dec("3205"),
+            mark_price: None,
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("10")),
+            notional: None,
+            margin: None,
+            update_ms: Some(1_000),
+        };
+        let no_price = |_: &str| None;
+        let v = snapshot_positions(7, "ctp", &[ctp], &no_price, 2_000);
+        let p = &v[0];
+        assert_eq!(p.current_price, dec("3205"), "现价缺省回退开仓均价");
+        assert_eq!(p.roi, dec("0"), "开仓均价对开仓均价，roi 必须中性为 0");
+        assert_eq!(p.pnl_value, dec("0"));
+        // notional = entry × 手 × 乘数 = 3205×3×10 = 96150（成本口径，非 0）。
+        assert_eq!(p.notional, dec("96150"));
+    }
+
+    #[test]
+    fn ctp_snapshot_roi_uses_real_use_margin_for_margin_rate() {
+        // CTP 不回 leverage（恒为 1），但回真实占用保证金 UseMargin。
+        // entry=3205、3 手、乘数10 → 合约成本 96150；UseMargin=9615（10%）。
+        // 行情 3365.25：每手赚 160.25×10=1602.5，3 手 pnl=4807.5。
+        // ROI（保证金口径）= 4807.5 / 9615 = 0.5（涨约 5% 价格、保证金率 10% → +50%）。
+        let ctp = PositionInfo {
+            instrument: "rb2510".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("3"),
+            entry_price: dec("3205"),
+            mark_price: None,
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("10")),
+            notional: None,
+            margin: Some(dec("9615")),
+            update_ms: Some(1_000),
+        };
+        let quote = |sym: &str| (sym == "rb2510").then(|| dec("3365.25"));
+        let v = snapshot_positions(7, "ctp", &[ctp], &quote, 2_000);
+        let p = &v[0];
+        assert_eq!(p.margin, dec("9615"), "采用柜台真实 UseMargin");
+        assert_eq!(p.roi, dec("0.5"), "roi=pnl/UseMargin，体现 10% 保证金率");
+    }
+
+    #[test]
+    fn ctp_option_buy_margin_falls_back_to_open_cost_and_roi_is_premium_yield() {
+        // 期权买方 UseMargin=0（适配层 margin=None）：引擎按建仓成本兜底。
+        // 权利金 10、2 手、乘数 5 → 成本 100；现价 12 → pnl=20，roi=20/100=0.2。
+        let ctp = PositionInfo {
+            instrument: "cu2612C146000".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("2"),
+            entry_price: dec("10"),
+            mark_price: Some(dec("12")),
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("5")),
+            notional: None,
+            margin: None,
+            update_ms: Some(1_000),
+        };
+        let no_price = |_: &str| None;
+        let v = snapshot_positions(7, "ctp", &[ctp], &no_price, 2_000);
+        let p = &v[0];
+        assert_eq!(p.margin, dec("100"), "买方保证金兜底=OpenCost 成本口径");
+        assert_eq!(p.roi, dec("0.2"), "ROI=权利金收益/权利金成本");
+    }
+
+    #[test]
+    fn ctp_option_seller_roi_uses_counter_margin() {
+        // 卖方柜台回真实 UseMargin=80：roi=pnl/80。
+        let ctp = PositionInfo {
+            instrument: "cu2612C146000".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("-2"),
+            entry_price: dec("10"),
+            mark_price: Some(dec("9")),
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("5")),
+            notional: None,
+            margin: Some(dec("80")),
+            update_ms: Some(1_000),
+        };
+        let no_price = |_: &str| None;
+        let v = snapshot_positions(7, "ctp", &[ctp], &no_price, 2_000);
+        let p = &v[0];
+        assert_eq!(p.margin, dec("80"), "卖方采用柜台保证金");
+        // 空头 pnl=(10−9)×2×5=10 → roi=10/80=0.125。
+        assert_eq!(p.roi, dec("0.125"));
+    }
+
+    #[test]
+    fn ctp_real_quote_overrides_entry_fallback() {
+        // 回归：行情 tick 到达后，QuoteTable 的真实现价必须覆盖 entry 兜底。
+        let ctp = PositionInfo {
+            instrument: "rb2510".into(),
+            instrument_type: InstrumentType::Futures,
+            position_side: OrderPositionSide::Both,
+            signed_quantity: dec("3"),
+            entry_price: dec("3205"),
+            mark_price: None,
+            unrealized_pnl: None,
+            leverage: None,
+            multiplier: Some(dec("10")),
+            notional: None,
+            margin: None,
+            update_ms: Some(1_000),
+        };
+        let quote = |sym: &str| (sym == "rb2510").then(|| dec("3210"));
+        let v = snapshot_positions(7, "ctp", &[ctp], &quote, 2_000);
+        let p = &v[0];
+        assert_eq!(p.current_price, dec("3210"));
+        assert_eq!(p.pnl_value, dec("150"));
     }
 
     #[test]
@@ -722,6 +927,8 @@ mod tests {
         btc.quantity = dec("1");
         btc.pos_price = dec("100");
         btc.leverage = 10;
+        // 占用保证金 = cost/lev = 10（与生产对账填充一致）。
+        btc.margin = dec("10");
         let mut xili = Position::new(7, "xili", "BTCUSDT", Side::Buy);
         xili.quantity = dec("1");
         xili.pos_price = dec("100");
@@ -767,6 +974,8 @@ mod tests {
         btc.quantity = dec("0.001");
         btc.pos_price = dec("80000");
         btc.leverage = 3;
+        // 占用保证金 = cost/lev = 80/3（生产为柜台 marginUsed，此处取成本兜底口径）。
+        btc.margin = dec("80") / Decimal::from(3);
         repo.apply_diffs(diff_positions(vec![btc], vec![], 1))
             .unwrap();
 
@@ -902,6 +1111,7 @@ mod tests {
             unrealized_pnl: None,
             leverage: Some(1),
             notional: None,
+            multiplier: None,
             margin: None,
             update_ms: Some(1_000),
         }
@@ -989,5 +1199,62 @@ mod tests {
         assert_eq!(deribit_rows[0].id, deribit_id, "deribit 须原地 Updated");
         assert_eq!(binance_rows[0].quantity, dec("2"));
         assert_eq!(deribit_rows[0].quantity, dec("2"));
+    }
+
+    #[tokio::test]
+    async fn empty_snapshot_sets_tombstone_close_fields() {
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("alice", 7)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+
+        engine
+            .on_position_snapshot(
+                "binance",
+                "alice",
+                &[info(
+                    "BTCUSDT",
+                    OrderPositionSide::Both,
+                    "1",
+                    "100",
+                    Some("125"),
+                    Some(10),
+                    None,
+                    None,
+                )],
+            )
+            .await;
+        engine.on_position_snapshot("binance", "alice", &[]).await;
+
+        let row = repo
+            .find_latest_including_deleted(
+                7,
+                "binance",
+                InstrumentType::Futures,
+                "BTCUSDT",
+                Side::Buy,
+            )
+            .expect("空快照后应保留 tombstone 行");
+        assert!(row.deleted, "空快照必须软删仓位");
+        assert!(row.close_time.is_some(), "软删必须写 close_time");
+        assert_eq!(row.quantity, dec("1"), "平仓后保留末值数量");
+    }
+
+    #[tokio::test]
+    async fn deribit_position_sync_uses_unit_leverage_and_btc_settle() {
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("alice", 7)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+
+        engine
+            .on_position_snapshot(
+                "deribit",
+                "alice",
+                &[deribit_info("BTC-27DEC24-100000-C", "1", Some("0.05"))],
+            )
+            .await;
+
+        let rows = repo.list_active();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].leverage, 1, "Deribit 仓位杠杆恒为 1");
+        assert_eq!(rows[0].multiplier, dec("1"), "Deribit 期权乘数按 1 记");
+        assert_eq!(rows[0].settle_currency, "BTC", "结算币种取合约首段");
     }
 }

@@ -1,11 +1,12 @@
 //! 仓位定时播报与告警（**纯通知、无业务操作**）。
 //!
 //! 每 1h 三个动作，全部发 [`NotifyChannel::Position`] 通道：
-//! 1. **播报 C**：遍历账户 → 经注册表构建 [`ExchangeApi`] 拉取归一化持仓
-//!    （`get_positions`，只读、与业务链共用同一口径）→ 按账户渲染一条 markdown；
-//! 2. **告警 1**：本地活跃仓位过滤 deribit 且 `roi <= 阈值`（默认 -0.20）；
-//! 3. **告警 2**：本地活跃仓位过滤 deribit，按「账户 × 标的」查是否存在 active 的
-//!    risk 类型规则，未覆盖者播报。
+//! 1. **播报 C**：按交易所档案取数——交易所快照账户经注册表拉 `get_positions`，
+//!    本地仓位账户（CTP，持仓查询无实时 mark）直接读已重估的活跃仓位——
+//!    按账户渲染一条 markdown；
+//! 2. **告警 1**：档案登记阈值的交易所，活跃仓位 `roi <= 阈值`（默认 -0.20）；
+//! 3. **告警 2**：档案登记阈值的交易所，按「账户 × 标的」查是否存在 active 的
+//!    risk 类型规则（规则按 position_id 绑定仓位），未覆盖者播报。
 //!
 //! 与 [`super::NotifyHub`] 同风格：fire-and-forget，任何失败只 `warn!`，
 //! 绝不影响交易路径；URL 未配置则整轮静默（零外联）。
@@ -20,13 +21,14 @@ use trading_exchange::registry::ExchangeRegistry;
 use trading_models::Side;
 use trading_store::positions::PositionRepo;
 use trading_store::rules::RuleRepo;
-use trading_store::AccountManager;
+use trading_store::{AccountBrief, AccountManager};
 
 use super::channel::NotifyChannel;
 use super::message::{
-    render_no_rule_positions, render_position_report, render_roi_alert, NoRuleItem,
-    PositionReportItem,
+    render_no_rule_positions, render_position_report, render_roi_alert, LeverageDisplay,
+    NoRuleItem, PositionReportItem,
 };
+use super::profile::{NotifyProfiles, ReportLeverageLine, ReportSource};
 use super::NotifyHub;
 
 /// 默认 ROI 告警阈值：-20%（比率口径）。
@@ -34,15 +36,101 @@ pub fn default_roi_alert_threshold() -> Decimal {
     Decimal::new(-20, 2)
 }
 
-/// 参与本地告警（ROI 阈值 / 未设规则仓位）的交易所集合；播报 C 不受此限（全所播报）。
-/// 扩充只需在此登记交易所名。
-/// 注意：`position.roi` 为保证金口径（含杠杆），同一阈值在不同所语义不同
-/// （合约含杠杆放大），扩充时需按所重新定标。
-const ALERT_EXCHANGES: &[&str] = &["deribit"];
+/// 告警分组：`(account_id, exchange)` → 活跃仓位引用（BTreeMap 稳定排序）。
+type AlertGroups<'a> = BTreeMap<(u64, String), Vec<&'a trading_models::Position>>;
 
-/// 该交易所是否参与本地告警。
-fn is_alert_exchange(exchange: &str) -> bool {
-    ALERT_EXCHANGES.contains(&exchange)
+/// 告警 2 的「已覆盖」索引：活跃 risk 规则按**仓位 id** 绑定（risk 规则的
+/// `instrument` 恒为空，见 `service.rs` 建规则口径），故优先以
+/// `(account_id, position_id)` 匹配持仓；仅 `position_id == 0` 且带标的的
+/// 历史/其他形态才回退按 `(account_id, instrument)` 匹配。
+#[derive(Default)]
+struct RuleCoverage {
+    /// 按仓位绑定的规则：`(account_id, position_id)`。
+    positions: HashSet<(u64, u64)>,
+    /// 按标的兜底的规则：`(account_id, instrument)`。
+    instruments: HashSet<(u64, String)>,
+}
+
+impl RuleCoverage {
+    /// 从活跃规则构建覆盖索引（非 risk 类型不参与）。
+    fn from_risk_rules(rules: &[trading_models::WatchRule]) -> Self {
+        let mut coverage = Self::default();
+        for rule in rules {
+            if rule.rule_type != trading_models::WatchRuleType::Risk {
+                continue;
+            }
+            if rule.position_id != 0 {
+                coverage
+                    .positions
+                    .insert((rule.account_id, rule.position_id));
+            } else if !rule.instrument.is_empty() {
+                coverage
+                    .instruments
+                    .insert((rule.account_id, rule.instrument.clone()));
+            }
+        }
+        coverage
+    }
+
+    /// 该活跃仓位是否已被某条 risk 规则覆盖。
+    fn covers(&self, p: &trading_models::Position) -> bool {
+        self.positions.contains(&(p.account_id, p.id))
+            || self
+                .instruments
+                .contains(&(p.account_id, p.instrument.clone()))
+    }
+}
+
+/// 告警 1 过滤 + 分组（纯函数）：仅档案带阈值的交易所参与，`roi <= threshold`
+/// 进入；按 `(account_id, exchange)` 分组，BTreeMap 保证稳定顺序。
+///
+/// 注意：`position.roi` 统一为保证金口径（pnl/占用保证金），各所语义一致。
+fn roi_alert_groups<'a>(
+    active: &'a [trading_models::Position],
+    profiles: &NotifyProfiles,
+) -> AlertGroups<'a> {
+    let mut groups = AlertGroups::new();
+    for p in active {
+        let Some(threshold) = profiles.get(&p.exchange).alert_threshold else {
+            continue;
+        };
+        // 严格大于才跳过：恰好等于阈值也要告警。
+        if p.roi > threshold {
+            continue;
+        }
+        groups
+            .entry((p.account_id, p.exchange.clone()))
+            .or_default()
+            .push(p);
+    }
+    groups
+}
+
+/// 告警 2 过滤 + 分组（纯函数）：仅档案参与告警的交易所（有阈值）；
+/// 已被 active risk 规则覆盖的持仓（按 position_id 优先、instrument 兜底）跳过；
+/// 同账户同交易所同标的只保留一条。
+fn no_rule_alert_groups<'a>(
+    active: &'a [trading_models::Position],
+    coverage: &RuleCoverage,
+    profiles: &NotifyProfiles,
+) -> AlertGroups<'a> {
+    let mut groups = AlertGroups::new();
+    for p in active {
+        // 是否参与告警统一由档案决定（当前以「登记阈值」为参与标志）。
+        if profiles.get(&p.exchange).alert_threshold.is_none() {
+            continue;
+        }
+        if coverage.covers(p) {
+            continue;
+        }
+        let items = groups
+            .entry((p.account_id, p.exchange.clone()))
+            .or_default();
+        if !items.iter().any(|i| i.instrument == p.instrument) {
+            items.push(p);
+        }
+    }
+    groups
 }
 
 /// 距下一个整点的毫秒数（整点对齐用）：如 10:30:00 → 30 分钟。
@@ -67,8 +155,6 @@ pub struct PositionReporter {
     accounts: AccountManager,
     positions: PositionRepo,
     rules: RuleRepo,
-    /// deribit ROI 告警阈值（比率口径，如 -0.20）。
-    roi_threshold: Decimal,
 }
 
 impl PositionReporter {
@@ -78,7 +164,6 @@ impl PositionReporter {
         accounts: AccountManager,
         positions: PositionRepo,
         rules: RuleRepo,
-        roi_threshold: Decimal,
     ) -> Self {
         Self {
             hub,
@@ -86,7 +171,6 @@ impl PositionReporter {
             accounts,
             positions,
             rules,
-            roi_threshold,
         }
     }
 
@@ -114,119 +198,138 @@ impl PositionReporter {
 
     // ---- 播报 C：逐账户拉取交易所真实持仓 ----
 
-    /// 遍历活动账户，逐账户拉取并播报；单账户失败只 warn，不中断其余账户。
+    /// 遍历活动账户，按档案选择取数来源并播报；单账户失败只 warn，不中断其余。
     async fn report_all_accounts(&self) {
         let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
             return;
         };
+        // 本轮本地仓位快照：多 CTP 账户共用，避免逐账户整表克隆，也保证同一轮口径一致。
+        let active = self.positions.list_active();
         for brief in self.accounts.list_active_briefs() {
-            // 各所 build_api 按产品路由：binance/HL 仅 futures、deribit 仅 option。
-            // 播报要覆盖多产品账户，逐产品尝试（不支持的所/产品报错即跳过）。
-            let products: &[&str] = match brief.exchange.as_str() {
-                "deribit" => &["option"],
-                // binance/HL 当前仅永续；后续接入现货在此追加。
-                _ => &["futures"],
-            };
-            for product in products {
-                // 单账户/单产品失败只 warn，不中断其余。
-                let Ok(api) = self
-                    .registry
-                    .connect(&brief.exchange, Some(product), &brief.name)
-                else {
-                    tracing::warn!(account = %brief.name, exchange = %brief.exchange, product, "仓位播报：构建交易所主体失败，跳过该产品");
-                    continue;
-                };
-                match api.get_positions().await {
-                    Ok(list) if !list.is_empty() => {
-                        let items: Vec<PositionReportItem> =
-                            list.iter().filter_map(report_item_from_info).collect();
-                        if items.is_empty() {
-                            continue;
-                        }
-                        let content = render_position_report(&brief.name, &brief.exchange, &items);
-                        self.send(
-                            url,
-                            content,
-                            &format!("{} - {}", brief.name, brief.exchange),
-                        );
-                    }
-                    Ok(_) => tracing::debug!(account = %brief.name, "仓位播报：无持仓，跳过"),
-                    Err(e) => {
-                        tracing::warn!(account = %brief.name, exchange = %brief.exchange, error = %e, "仓位播报：拉取持仓失败，跳过该账户");
-                    }
+            let profile = self.hub.profile(&brief.exchange);
+            match profile.report_source {
+                ReportSource::ExchangeSnapshot => self.report_exchange_snapshot(url, &brief).await,
+                ReportSource::LocalPositions => {
+                    self.report_local_positions(url, &brief, profile.report_leverage, &active)
                 }
             }
         }
     }
 
-    // ---- 告警 1：deribit ROI 低于阈值 ----
+    /// 交易所快照播报：逐产品拉取只读持仓（deribit/binance 现状）。
+    async fn report_exchange_snapshot(&self, url: &str, brief: &AccountBrief) {
+        // 各所 build_api 按产品路由：binance/HL 仅 futures、deribit 仅 option。
+        // 播报要覆盖多产品账户，逐产品尝试（不支持的所/产品报错即跳过）。
+        let products: &[&str] = match brief.exchange.as_str() {
+            "deribit" => &["option"],
+            // binance/HL 当前仅永续；后续接入现货在此追加。
+            _ => &["futures"],
+        };
+        for product in products {
+            // 单账户/单产品失败只 warn，不中断其余。
+            let Ok(api) = self
+                .registry
+                .connect(&brief.exchange, Some(product), &brief.name)
+            else {
+                tracing::warn!(account = %brief.name, exchange = %brief.exchange, product, "仓位播报：构建交易所主体失败，跳过该产品");
+                continue;
+            };
+            match api.get_positions().await {
+                Ok(list) if !list.is_empty() => {
+                    let items: Vec<PositionReportItem> =
+                        list.iter().filter_map(report_item_from_info).collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let content = render_position_report(&brief.name, &brief.exchange, &items);
+                    self.send(
+                        url,
+                        content,
+                        &format!("{} - {}", brief.name, brief.exchange),
+                    );
+                }
+                Ok(_) => tracing::debug!(account = %brief.name, "仓位播报：无持仓，跳过"),
+                Err(e) => {
+                    tracing::warn!(account = %brief.name, exchange = %brief.exchange, error = %e, "仓位播报：拉取持仓失败，跳过该账户");
+                }
+            }
+        }
+    }
 
-    /// 本地活跃仓位过滤告警交易所 + roi 阈值，按账户聚合渲染告警。
+    /// 本地仓位播报：CTP 持仓查询无实时 mark，走已由行情驱动重估的活跃仓位。
+    fn report_local_positions(
+        &self,
+        url: &str,
+        brief: &AccountBrief,
+        leverage_line: ReportLeverageLine,
+        active: &[trading_models::Position],
+    ) {
+        let Some(account_id) = self.accounts.account_id_by_name(&brief.name) else {
+            tracing::warn!(account = %brief.name, "仓位播报：账户名查不到 id，跳过");
+            return;
+        };
+        let items = local_report_items(account_id, &brief.exchange, leverage_line, active);
+        if items.is_empty() {
+            tracing::debug!(account = %brief.name, "仓位播报：无本地持仓，跳过");
+            return;
+        }
+        let content = render_position_report(&brief.name, &brief.exchange, &items);
+        self.send(
+            url,
+            content,
+            &format!("{} - {}", brief.name, brief.exchange),
+        );
+    }
+
+    // ---- 告警 1：档案登记的交易所 ROI 低于阈值 ----
+
+    /// 本地活跃仓位按档案阈值过滤，按 `(账户, 交易所)` 聚合渲染告警。
     fn alert_roi_below_threshold(&self) {
         let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
             return;
         };
-        let threshold = self.roi_threshold;
-        // BTreeMap 按账户稳定排序，便于阅读与断言。
-        let mut by_account: BTreeMap<u64, Vec<PositionReportItem>> = BTreeMap::new();
         let active = self.positions.list_active();
-        for p in &active {
-            if !is_alert_exchange(&p.exchange) || p.roi > threshold {
-                continue;
-            }
-            let item = report_item_from_local(p);
-            by_account.entry(p.account_id).or_default().push(item);
-        }
-        for (account_id, items) in by_account {
+        for ((account_id, exchange), positions) in roi_alert_groups(&active, &self.hub.profiles) {
             let account = self.account_name(account_id);
-            let content = render_roi_alert(&account, "deribit", &items);
-            self.send(url, content, &format!("告警仓位({account} - deribit)"));
+            let leverage_line = self.hub.profile(&exchange).report_leverage;
+            let items: Vec<PositionReportItem> = positions
+                .iter()
+                .map(|p| report_item_from_local(p, leverage_line))
+                .collect();
+            let content = render_roi_alert(&account, &exchange, &items);
+            self.send(url, content, &format!("告警仓位({account} - {exchange})"));
         }
     }
 
-    // ---- 告警 2：deribit 未设置 active risk 规则的仓位 ----
+    // ---- 告警 2：档案登记的交易所未设置 active risk 规则的仓位 ----
 
-    /// 按「账户 × 标的」维度：活跃 deribit 仓位若不存在任何 active 的 risk 类型
-    /// 规则，则播报（同标的多仓位只报一次）。
+    /// 按「账户 × 仓位」维度：活跃仓位若不存在任何 active 的 risk 类型规则，
+    /// 则播报（同标的多仓位只报一次）；交易所范围由档案决定。
     fn alert_positions_without_rule(&self) {
         let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
             return;
         };
-        // active risk 规则索引：(account_id, instrument)。
-        let covered: HashSet<(u64, String)> = self
-            .rules
-            .list_active()
-            .into_iter()
-            .filter(|r| r.rule_type == trading_models::WatchRuleType::Risk)
-            .map(|r| (r.account_id, r.instrument))
-            .collect();
+        // active risk 规则覆盖索引：risk 规则按 position_id 绑定仓位（instrument 为空）。
+        let coverage = RuleCoverage::from_risk_rules(&self.rules.list_active());
 
-        // 按账户聚合渲染条目（借用本轮 active 快照）：过滤与「同标的去重」
-        // 判定均只依据合约名，不改变筛选/聚合口径。
+        // 过滤与「同标的去重」均只依据合约名，不改变筛选/聚合口径。
         let active = self.positions.list_active();
-        let mut by_account: BTreeMap<u64, Vec<NoRuleItem>> = BTreeMap::new();
-        for p in &active {
-            if !is_alert_exchange(&p.exchange)
-                || covered.contains(&(p.account_id, p.instrument.clone()))
-            {
-                continue;
-            }
-            // 同标的多仓位只报一次。
-            let items = by_account.entry(p.account_id).or_default();
-            if !items.iter().any(|i| i.instrument == p.instrument) {
-                items.push(NoRuleItem {
+        for ((account_id, exchange), positions) in
+            no_rule_alert_groups(&active, &coverage, &self.hub.profiles)
+        {
+            let account = self.account_name(account_id);
+            let items: Vec<NoRuleItem> = positions
+                .iter()
+                .map(|p| NoRuleItem {
                     instrument: &p.instrument,
                     roi: p.roi,
-                });
-            }
-        }
-        for (account_id, items) in by_account {
-            let account = self.account_name(account_id);
-            let content = render_no_rule_positions(&account, "deribit", &items);
+                })
+                .collect();
+            let content = render_no_rule_positions(&account, &exchange, &items);
             self.send(
                 url,
                 content,
-                &format!("未设置盯盘规则仓位({account} - deribit)"),
+                &format!("未设置盯盘规则仓位({account} - {exchange})"),
             );
         }
     }
@@ -289,24 +392,73 @@ fn report_item_from_info(p: &PositionInfo) -> Option<PositionReportItem<'_>> {
         market_price,
         entry_price: p.entry_price,
         quantity: p.signed_quantity.abs(),
-        leverage,
+        // 交易所快照口径与改造前一致：仅 >0 显示「杠杆倍数」。
+        leverage: (leverage > 0).then_some(LeverageDisplay::Multiple(leverage)),
         pnl: p.unrealized_pnl.unwrap_or(Decimal::ZERO),
         roi: calc_roi(p.entry_price, market_price, leverage, side),
     })
 }
 
 /// 本地活跃仓位 → 播报条目：ROI 直接取本地行情驱动重估值（与告警同源）。
-fn report_item_from_local(p: &trading_models::Position) -> PositionReportItem<'_> {
+fn report_item_from_local(
+    p: &trading_models::Position,
+    leverage_line: ReportLeverageLine,
+) -> PositionReportItem<'_> {
     PositionReportItem {
         instrument: &p.instrument,
         side: p.side,
         market_price: p.current_price,
         entry_price: p.pos_price,
         quantity: p.quantity,
-        leverage: p.leverage,
+        leverage: leverage_display(p, leverage_line),
         pnl: p.pnl_value,
         roi: p.roi,
     }
+}
+
+/// 按档案选择杠杆行：交易所倍数 / 保证金比例（比率 = margin / 名义价值）。
+///
+/// 分母（`pos_price × quantity × multiplier`）≤0 或 margin ≤0 时返回 None，
+/// 渲染层省略该行，绝不除零。
+fn leverage_display(
+    p: &trading_models::Position,
+    line: ReportLeverageLine,
+) -> Option<LeverageDisplay> {
+    match line {
+        ReportLeverageLine::ExchangeMultiple => {
+            (p.leverage > 0).then_some(LeverageDisplay::Multiple(p.leverage))
+        }
+        ReportLeverageLine::MarginRatio => {
+            if p.margin <= Decimal::ZERO {
+                return None;
+            }
+            let notional = p
+                .pos_price
+                .checked_mul(p.quantity)
+                .and_then(|v| v.checked_mul(p.multiplier))
+                .unwrap_or(Decimal::ZERO);
+            if notional <= Decimal::ZERO {
+                return None;
+            }
+            p.margin
+                .checked_div(notional)
+                .map(LeverageDisplay::MarginRatio)
+        }
+    }
+}
+
+/// 本地活跃仓位 → 指定账户 + 交易所的播报条目（CTP 等无实时 mark 的所）。
+fn local_report_items<'a>(
+    account_id: u64,
+    exchange: &str,
+    leverage_line: ReportLeverageLine,
+    active: &'a [trading_models::Position],
+) -> Vec<PositionReportItem<'a>> {
+    active
+        .iter()
+        .filter(|p| p.account_id == account_id && p.exchange == exchange)
+        .map(|p| report_item_from_local(p, leverage_line))
+        .collect()
 }
 
 #[cfg(test)]
@@ -360,6 +512,258 @@ mod tests {
         assert_eq!(calc_roi(dec("0"), dec("1"), 1, Side::Buy), Decimal::ZERO);
     }
 
+    // ---- Task 3：本地仓位播报（CTP）----
+
+    /// 构造一个本地合约仓位（成本/现价/保证金/杠杆可调）。
+    fn position(exchange: &str, instrument: &str, account_id: u64) -> trading_models::Position {
+        let mut p = trading_models::Position::new(account_id, exchange, instrument, Side::Buy);
+        p.instrument_type = trading_models::InstrumentType::Futures;
+        p.pos_price = dec("4000");
+        p.current_price = dec("4100");
+        p.quantity = dec("1");
+        p.multiplier = dec("10");
+        p.margin = dec("4000");
+        p.leverage = 10;
+        p.pnl_value = dec("100");
+        p.roi = dec("0.025");
+        p
+    }
+
+    #[test]
+    fn local_report_items_filters_by_account_and_exchange() {
+        // 只取目标账户 + 目标交易所的活跃仓位。
+        let active = vec![
+            position("ctp", "rb2612", 1),
+            position("ctp", "rb2612", 2),
+            position("binance", "BTCUSDT", 1),
+        ];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::MarginRatio, &active);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].instrument, "rb2612");
+    }
+
+    #[test]
+    fn local_report_items_margin_ratio_uses_margin_over_notional() {
+        // 保证金 4000 / 名义 4000×1×10=40000 = 10%。
+        let active = vec![position("ctp", "rb2612", 1)];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::MarginRatio, &active);
+        assert_eq!(
+            items[0].leverage,
+            Some(crate::notify::message::LeverageDisplay::MarginRatio(dec(
+                "0.1"
+            )))
+        );
+    }
+
+    #[test]
+    fn local_report_items_margin_ratio_omitted_when_denominator_or_margin_zero() {
+        // 分母 ≤0 或 margin ≤0：省略该行（None），不产生除零/荒谬比例。
+        let mut no_margin = position("ctp", "rb2612", 1);
+        no_margin.margin = Decimal::ZERO;
+        let active = [no_margin];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::MarginRatio, &active);
+        assert_eq!(items[0].leverage, None);
+
+        let mut no_price = position("ctp", "rb2612", 1);
+        no_price.pos_price = Decimal::ZERO;
+        let active = [no_price];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::MarginRatio, &active);
+        assert_eq!(items[0].leverage, None);
+    }
+
+    #[test]
+    fn local_report_items_exchange_multiple_preserves_leverage_line() {
+        let mut p = position("ctp", "rb2612", 1);
+        p.leverage = 7;
+        let active = [p];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::ExchangeMultiple, &active);
+        assert_eq!(
+            items[0].leverage,
+            Some(crate::notify::message::LeverageDisplay::Multiple(7))
+        );
+
+        // 杠杆 0（无杠杆）：省略行。
+        let mut zero = position("ctp", "rb2612", 1);
+        zero.leverage = 0;
+        let active = [zero];
+        let items = local_report_items(1, "ctp", ReportLeverageLine::ExchangeMultiple, &active);
+        assert_eq!(items[0].leverage, None);
+    }
+
+    // ---- Task 4：档案驱动告警（ROI 阈值 / 未设规则）----
+
+    fn profiles(deribit: &str, ctp: &str) -> super::super::profile::NotifyProfiles {
+        super::super::profile::NotifyProfiles::from_config(dec(deribit), dec(ctp))
+    }
+
+    fn pos_with_roi(exchange: &str, instrument: &str, roi: &str) -> trading_models::Position {
+        let mut p = position(exchange, instrument, 1);
+        p.roi = dec(roi);
+        p
+    }
+
+    #[test]
+    fn roi_alert_groups_uses_per_venue_threshold_and_groups_by_exchange() {
+        // deribit/ctp 各 1 条越阈值；ctp 未越阈值与未登记交易所（binance）均不出现。
+        let active = vec![
+            pos_with_roi("deribit", "BTC-P", "-0.25"),
+            pos_with_roi("ctp", "rb2612", "-0.25"),
+            pos_with_roi("ctp", "rb2701", "-0.05"),
+            pos_with_roi("binance", "BTCUSDT", "-0.90"),
+        ];
+        let groups = roi_alert_groups(&active, &profiles("-0.20", "-0.20"));
+
+        assert_eq!(groups.len(), 2, "实际: {groups:?}");
+        assert_eq!(groups[&(1u64, "deribit".to_string())].len(), 1);
+        let ctp = &groups[&(1u64, "ctp".to_string())];
+        assert_eq!(ctp.len(), 1);
+        assert_eq!(ctp[0].instrument, "rb2612");
+    }
+
+    #[test]
+    fn roi_alert_groups_thresholds_are_independent() {
+        // CTP roi=-0.30：阈值 -0.20 时告警，阈值 -0.50 时不告警（deribit 阈值不影响）。
+        let active = vec![pos_with_roi("ctp", "rb2612", "-0.30")];
+        assert!(roi_alert_groups(&active, &profiles("-0.20", "-0.50")).is_empty());
+        assert_eq!(
+            roi_alert_groups(&active, &profiles("-0.20", "-0.20")).len(),
+            1
+        );
+
+        // deribit 同理：roi=-0.15 在阈值 -0.10 时告警、-0.20 时不告警。
+        let active = vec![pos_with_roi("deribit", "BTC-P", "-0.15")];
+        assert_eq!(
+            roi_alert_groups(&active, &profiles("-0.10", "-0.20")).len(),
+            1
+        );
+        assert!(roi_alert_groups(&active, &profiles("-0.20", "-0.20")).is_empty());
+    }
+
+    #[test]
+    fn roi_alert_groups_boundary_equal_threshold_alerts() {
+        // 语义为 roi <= 阈值（严格大于才跳过）：恰好等于阈值也告警。
+        let active = vec![pos_with_roi("ctp", "rb2612", "-0.20")];
+        let groups = roi_alert_groups(&active, &profiles("-0.20", "-0.20"));
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
+    }
+
+    /// 构造一条最小规则：只填覆盖判断所需字段（类型/账户/仓位 id/标的）。
+    fn watch_rule(
+        rule_type: trading_models::WatchRuleType,
+        account_id: u64,
+        position_id: u64,
+        instrument: &str,
+    ) -> trading_models::WatchRule {
+        trading_models::WatchRule {
+            id: 0,
+            position_id,
+            rule_type,
+            condition_kind: trading_models::WatchConditionKind::Roi,
+            condition_instrument: None,
+            operator: ">=".to_string(),
+            value: dec("0.1"),
+            action: "self".to_string(),
+            status: trading_models::WatchRuleStatus::Active,
+            exchange: String::new(),
+            account_id,
+            instrument: instrument.to_string(),
+            instrument_type: trading_models::InstrumentType::Futures,
+            side: Side::Buy,
+            price: Decimal::ZERO,
+            quantity: Decimal::ZERO,
+            order_type: trading_models::OrderType::Market,
+            quantity_pct: Decimal::ONE,
+            leverage: 1,
+            order_cash: Decimal::ZERO,
+            deleted: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn no_rule_alert_groups_filters_by_alert_profile_and_dedups_instrument() {
+        // deribit 已被规则覆盖 → 跳过；binance 未登记 → 跳过；
+        // ctp 同账户同标的两条仓位 → 只报一次。
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            0,
+            "BTC-P",
+        )]);
+        let active = vec![
+            position("deribit", "BTC-P", 1),
+            position("binance", "BTCUSDT", 1),
+            position("ctp", "rb2612", 1),
+            position("ctp", "rb2612", 1),
+        ];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+
+        assert_eq!(groups.len(), 1, "实际: {groups:?}");
+        let ctp = &groups[&(1u64, "ctp".to_string())];
+        assert_eq!(ctp.len(), 1);
+        assert_eq!(ctp[0].instrument, "rb2612");
+    }
+
+    #[test]
+    fn no_rule_alert_groups_position_bound_risk_rule_covers_by_position_id() {
+        // 生产形态：risk 规则 instrument 为空、按 position_id 绑定 → 覆盖同 id 仓位。
+        let mut p = position("ctp", "TA701", 1);
+        p.id = 601;
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            601,
+            "",
+        )]);
+        let active = [p];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert!(groups.is_empty(), "绑定 id 相同应沉默，实际: {groups:?}");
+    }
+
+    #[test]
+    fn no_rule_alert_groups_bound_rule_does_not_cover_other_position() {
+        // 规则绑定 id=601，持仓 id=602 → 仍播报。
+        let mut p = position("ctp", "TA701", 1);
+        p.id = 602;
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            601,
+            "",
+        )]);
+        let active = [p];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
+    }
+
+    #[test]
+    fn no_rule_alert_groups_open_rule_does_not_cover_position() {
+        // new 开仓条件单（带 instrument）不是盯盘规则 → 仓照常播报。
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::New,
+            1,
+            0,
+            "TA703",
+        )]);
+        let active = [position("ctp", "TA701", 1)];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
+    }
+
+    #[test]
+    fn rule_coverage_empty_instrument_and_zero_position_covers_nothing() {
+        // position_id=0 且 instrument 为空 → 不产生覆盖（防误吞全部仓位）。
+        let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
+            trading_models::WatchRuleType::Risk,
+            1,
+            0,
+            "",
+        )]);
+        let p = position("ctp", "TA701", 1);
+        assert!(!coverage.covers(&p));
+    }
+
     #[test]
     fn report_item_from_info_abs_quantity_and_computed_roi() {
         // Arrange：binance 单向空仓（负数量、无杠杆字段缺省）。
@@ -372,6 +776,7 @@ mod tests {
             mark_price: Some(dec("2970")),
             unrealized_pnl: Some(dec("15")),
             leverage: Some(5),
+            multiplier: None,
             notional: None,
             margin: None,
             update_ms: None,

@@ -5,15 +5,17 @@
 //! * [`BinanceProvider`]：注册表用的套件入口，仅覆盖 binance 唯一精确名，
 //!   并在进程级启动规则同步与公共行情任务。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::task::JoinHandle;
 
 use crate::api::ExchangeApi;
 use crate::binance::client::{BinanceFuturesClientCache, BinanceFuturesOptions};
-use crate::binance::services::spawn_shared;
+use crate::binance::services::{self, spawn_market_hubs};
+use crate::binance::stream::BinanceMarketStream;
 use crate::binance::user_stream::{BinanceUserProvider, BinanceVenueConnector};
 use crate::binance::venue::BinanceUser;
+use crate::market::MarketDataStream;
 use crate::port::{CredentialResolver, OrderEventSink};
 use crate::provider::{ProviderDeps, VenueProvider};
 
@@ -53,13 +55,21 @@ impl BinanceUsers {
                 "binance 合约需要在 account.csv 配置 exchange=binance 的账户 `{account}`"
             )
         })?;
-        let opts = BinanceFuturesOptions::new(cred.is_testnet, self.timeout_ms);
+        let crate::port::ExchangeCredential::ApiSecret {
+            position_mode,
+            is_testnet,
+            ..
+        } = &cred
+        else {
+            anyhow::bail!("binance 凭证形态错误：应为 ApiSecret");
+        };
+        let opts = BinanceFuturesOptions::new(*is_testnet, self.timeout_ms);
         let sdk = self.cache.get_or_build(account, &cred, opts)?;
         Ok(Arc::new(BinanceUser::from_sdk(
             sdk,
             Arc::clone(&self.rules),
-            cred.position_mode,
-            cred.is_testnet,
+            *position_mode,
+            *is_testnet,
         )))
     }
 }
@@ -75,6 +85,8 @@ impl BinanceUserProvider for BinanceUsers {
 pub struct BinanceProvider {
     users: Arc<BinanceUsers>,
     deps: ProviderDeps,
+    /// 现货/合约两条本所拥有的行情流（首次取用即一起构造，进程单例）。
+    market_hubs: OnceLock<(Arc<BinanceMarketStream>, Arc<BinanceMarketStream>)>,
 }
 
 impl BinanceProvider {
@@ -84,7 +96,31 @@ impl BinanceProvider {
             Arc::clone(&deps.rules),
             deps.rest_timeout.as_millis().max(1) as u64,
         ));
-        Self { users, deps }
+        Self {
+            users,
+            deps,
+            market_hubs: OnceLock::new(),
+        }
+    }
+
+    /// 懒构造并返回 (现货, 合约) 两条本所行情流单例。
+    fn ensure_market_hubs(&self) -> &(Arc<BinanceMarketStream>, Arc<BinanceMarketStream>) {
+        self.market_hubs.get_or_init(|| {
+            let hubs = spawn_market_hubs(
+                Arc::clone(&self.deps.quotes),
+                self.deps.quote_observer.clone(),
+            );
+            // 无条件全量落盘 sink 在单例首次创建闭包内注册一次（闭包仅执行一次，
+            // 避免 ensure 多次调用重复挂同一 sink 导致 bar 重复 append）。
+            // 本期 K线只接通合约（KlineService 作用域仅 futures）：只注册到合约引擎，
+            // 现货引擎不订阅任何 kline 频道；且 Kline/CSV 路径无 instrument_type
+            // 维度（venue="binance" 唯一），同时挂现货会让将来的现货/合约同名标的
+            // 静默写进同一 CSV，故刻意不注册现货。
+            if let Some(persist) = &self.deps.persist_bar_sink {
+                hubs.1.register_persistent_bar_sink(Arc::clone(persist));
+            }
+            hubs
+        })
     }
 }
 
@@ -96,6 +132,19 @@ impl VenueProvider for BinanceProvider {
     /// 接入仓位流水线：Binance U 本位永续档案（对账 Futures，入站/兜底均币安合约行情）。
     fn position_profile(&self) -> Option<crate::PositionProfile> {
         Some(crate::PositionProfile::binance())
+    }
+
+    /// Binance U 本位永续历史 K线回补能力（/fapi/v1/klines）。实现无状态、构造廉价
+    /// （仅 clone 共享 HTTP client + Copy 配置），故每次取用新建，无需 OnceLock 缓存。
+    fn market_history(&self) -> Option<Arc<dyn crate::market::HistoricalKlines>> {
+        let h = self.deps.hist_fetch;
+        Some(Arc::new(
+            crate::binance::historical::BinanceHistorical::new(
+                self.deps.http.clone(),
+                h.page_size,
+                h.page_delay,
+            ),
+        ))
     }
 
     /// Binance 现货/合约标的一律大写（交易所原生口径）；宿主据此在写内存订单前归一。
@@ -117,6 +166,21 @@ impl VenueProvider for BinanceProvider {
                 anyhow::bail!("binance 现货适配器尚未接入（当前仅支持 instrument_type=futures）")
             }
             other => anyhow::bail!("binance 不支持的产品 `{other}`"),
+        }
+    }
+
+    fn build_market_stream(
+        &self,
+        _exchange: &str,
+        instrument_type: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn MarketDataStream>> {
+        let (spot, futures) = self.ensure_market_hubs();
+        let product = trading_core::protocol::normalize_instrument_type(instrument_type);
+        match product.as_str() {
+            // 现货行情 hub 提供（现货下单 REST 尚未接入，但公共行情可用）。
+            "spot" => Ok(Arc::clone(spot) as Arc<dyn MarketDataStream>),
+            "futures" => Ok(Arc::clone(futures) as Arc<dyn MarketDataStream>),
+            other => anyhow::bail!("binance 行情不支持产品 `{other}`"),
         }
     }
 
@@ -149,13 +213,13 @@ impl VenueProvider for BinanceProvider {
             );
             return;
         }
-        // 交易所级公共任务：规则同步/公共行情恒定正式网，与账户无关。
-        // 行情写价后经观察口驱动仅本交易所仓位的重估（现货会在观察口内被忽略）。
-        spawn_shared(
+        // 规则同步（保留）：启动全量 + 定时整表刷新，恒定正式网、与账户无关。
+        services::spawn_rule_sync(
             Arc::clone(&self.deps.rules),
-            Arc::clone(&self.deps.quotes),
             self.deps.rule_refresh_interval,
-            self.deps.quote_observer.clone(),
         );
+        // 公共行情：现货 last + 合约 mark 两条全市场 hub（URL 即订阅全市场，
+        // 空集=全市场、建连即推）。ensure 内已 spawn 驱动任务。
+        let _ = self.ensure_market_hubs();
     }
 }

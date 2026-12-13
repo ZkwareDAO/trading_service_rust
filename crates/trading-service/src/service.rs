@@ -102,7 +102,7 @@ pub(crate) struct CancelOrderInput {
 /// 内核事件回调出口：决定后台受理/失败事件发往何处。
 ///
 /// * WS 路径：`ToStrategy`——沿用原 send_event 推给策略连接；
-/// * REST 路径：`Ignore`——后台事件不推送（文档规定靠轮询/WS 路由）。
+/// * REST 路径：`Ignore`——后台事件不推送（靠轮询/WS 路由）。
 #[derive(Debug, Clone)]
 pub(crate) enum Callback {
     /// 发往该策略身份的南向连接（含原日志）。
@@ -182,12 +182,20 @@ pub(crate) async fn submit_order_core(
 
     let orders = state.store.order_repo().expect("order repo after recover");
 
-    // 取量二选一：quantity 优先；否则 order_cash ÷ 参考价换算。
+    // 规则行在建单前取一次：现金口径的乘数/步长与后续对齐共用同一行。
+    let rule_key = trading_models::OrderRuleKey::new(&venue, instrument_type, &instrument);
+    let rule_row = state.store.order_rules().get(&rule_key);
+
+    // 取量二选一：quantity 优先；否则 cash ÷（参考价 × 乘数）换算。
     let quantity = if raw_quantity > Decimal::ZERO {
         raw_quantity
     } else if order_cash > Decimal::ZERO {
         let limit_price = (!matches!(order_type, OrderType::Market)).then_some(price);
-        let Some(ref_price) = crate::cashqty::reference_price(
+        // 参考价口径：限价单=委托价；市价单=本地盘口/估值价。市价单本地无价时
+        // （期权等标的未进行情订阅集），向**所属适配器**问一次参考价（各所
+        // `get_reference_price` 自带口径：deribit=主网 ticker mark）。取价是
+        // venue 的职责，服务层只消费结果、不新增网络通道。
+        let local_ref = crate::cashqty::reference_price(
             &state.store.quotes(),
             &venue,
             instrument_type,
@@ -195,13 +203,49 @@ pub(crate) async fn submit_order_core(
             side,
             order_type,
             limit_price,
-        ) else {
+        );
+        let ref_price = match local_ref {
+            Some(p) => Some(p),
+            None if matches!(order_type, OrderType::Market) => {
+                let connect_type = connect_hint(instrument_type);
+                match state
+                    .exchanges
+                    .connect(&venue, Some(connect_type), &account)
+                {
+                    Ok(adapter) => match adapter.get_reference_price(&instrument).await {
+                        Ok(rp) => Some(rp.price),
+                        Err(e) => {
+                            return Err(RejectReason::new(format!(
+                                "order_cash 换算失败：无法取参考价（{e}）"
+                            ))
+                            .into());
+                        }
+                    },
+                    Err(e) => {
+                        return Err(RejectReason::new(format!(
+                            "order_cash 换算失败：无法连接交易所（{e}）"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            None => None,
+        };
+        let Some(ref_price) = ref_price.filter(|p| *p > Decimal::ZERO) else {
             return Err(RejectReason::new(
                 "order_cash 换算失败：缺少可用参考价（行情未就绪或未接入该交易所）",
             )
             .into());
         };
-        let Some(q) = crate::cashqty::cash_to_quantity(order_cash, ref_price) else {
+        // 规格优先级：规则行 → 交易所 provider 静态规格 → 缺省 1；CTP 缺乘数
+        // 时 fail-closed（错误信息带「合约乘数未就绪」）。
+        let spec = crate::cashqty::resolve_spec(
+            rule_row.as_deref(),
+            state.exchanges.contract_spec(&venue, &instrument),
+            state.exchanges.requires_contract_multiplier(&venue),
+        )
+        .map_err(|e| RejectReason::new(format!("order_cash 换算失败：{e}")))?;
+        let Some(q) = crate::cashqty::cash_to_quantity(order_cash, ref_price, &spec) else {
             return Err(RejectReason::new("order_cash 换算出的数量非正").into());
         };
         q
@@ -212,14 +256,11 @@ pub(crate) async fn submit_order_core(
     // 建单前按交易规则步长对齐数量（领域层收口），使订单行数量 = 实际委托量
     // = 通知数量。规则未就绪（启动同步窗口/测试未 seed）时**容错透传**：不改
     // 同步建单契约，最终对齐/校验仍由 venue 在实际下单时兜底。
-    let quantity = {
-        let rule_key = trading_models::OrderRuleKey::new(&venue, instrument_type, &instrument);
-        match state.store.order_rules().get(&rule_key) {
-            Some(qrow) => trading_core::order_rule::align_quantity(&qrow, order_type, quantity)
-                .map_err(|e| RejectReason::new(format!("数量对齐失败 {instrument}: {e:?}")))?,
-            // 规则缺失：透传原量，交给 venue 兜底（保持原同步 PLACING 行为）。
-            None => quantity,
-        }
+    let quantity = match rule_row {
+        Some(qrow) => trading_core::order_rule::align_quantity(&qrow, order_type, quantity)
+            .map_err(|e| RejectReason::new(format!("数量对齐失败 {instrument}: {e:?}")))?,
+        // 规则缺失：透传原量，交给 venue 兜底（保持原同步 PLACING 行为）。
+        None => quantity,
     };
 
     // —— 内存建单（PLACING；id/时间戳由框架表分配）——
@@ -235,7 +276,7 @@ pub(crate) async fn submit_order_core(
     order.order_cash = order_cash;
     order.instrument_type = instrument_type;
     // 测试网是账户属性：随该下单账户。
-    order.test_net = trading_account.is_testnet;
+    order.test_net = trading_account.is_testnet();
     order.order_type = order_type;
     order.time_in_force = time_in_force;
     order.order_price = if matches!(order_type, OrderType::Market) {
@@ -278,7 +319,7 @@ pub(crate) async fn submit_order_core(
         // positionSide 统一收口：权威实现在 binance::prep（单向=BOTH，hedge
         // 平仓锁定被平持仓而非反向开仓）。
         position_side: trading_exchange::binance::prep::order_position_side(
-            trading_account.position_mode,
+            trading_account.position_mode(),
             side,
             order.reduce_only,
         ),
@@ -312,9 +353,13 @@ pub(crate) async fn submit_order_core(
             }
         };
 
-        // 期货开仓、且显式带杠杆时：读对账缓存的杠杆，命中且相等则**整次跳过**
-        // （省权重）；缓存缺失/不一致才 set_leverage。平仓单不碰杠杆。
-        if matches!(order.instrument_type, InstrumentType::Futures) && set_leverage_explicit {
+        // 期货开仓、显式带杠杆、且该所支持程序化杠杆时：读对账缓存，命中相等跳过，
+        // 否则 set_leverage。平仓单不碰杠杆；CTP 等不支持杠杆的所整段跳过（其
+        // set_leverage 恒报错，不能据此拒单）。
+        if matches!(order.instrument_type, InstrumentType::Futures)
+            && set_leverage_explicit
+            && adapter.supports_programmatic_leverage()
+        {
             let cached = state
                 .store
                 .leverage_repo()
@@ -340,6 +385,28 @@ pub(crate) async fn submit_order_core(
         }
 
         match adapter.place_order(&req).await {
+            Ok(ack) if !ack.accepted => {
+                // 适配器以“应答成功但明确未受理”表达确定性拒绝（CTP 小数手/缺价/
+                // SHFE 未就绪/柜台同步受理码非 0）：收敛为 REJECTED，不能误标 NEW。
+                let reason = ack
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "交易所拒绝下单".to_string());
+                warn!(%client_order_id, error = %reason, "place_order rejected by exchange (ack)");
+                if let Err(re) = orders.apply_rejection(&client_order_id) {
+                    warn!(%client_order_id, error = %re, "apply_rejection failed");
+                }
+                emit(&state, &callback, |strategy| {
+                    with_cid(
+                        ClientEvent::error(
+                            format!("交易所拒绝下单: {reason}"),
+                            Some(strategy.to_string()),
+                        ),
+                        &client_order_id,
+                    )
+                })
+                .await;
+            }
             Ok(ack) => {
                 let acknowledged = orders
                     .apply_ack(&client_order_id, ack.exchange_order_id, OrderStatus::New)
@@ -466,12 +533,9 @@ pub(crate) async fn submit_cancel_core(
     let instrument = order.instrument.clone();
     let connect_type = connect_hint(order.instrument_type);
     let account = input.account.unwrap_or_else(|| "default".to_string());
-    // 撤单统一以客户单号 cid 为准（调用方只传 cid 即可撤）；cid 必然存在。
-    // 交易所单号仅作适配器内部首选失败时的兜底（各 venue 路由自己决定）。
-    let mut order_ref = OrderRef::new(client_order_id.clone());
-    if let Some(exch_id) = order.exchange_order_id.clone() {
-        order_ref = order_ref.with_exchange(exch_id);
-    }
+    // 撤单统一以客户单号 cid 为准（cid 必带）；已知 eid 一并装入，由各适配器
+    // 内部决定首选/兜底单号（宿主不写交易所分支），与规则兜底查单同范式。
+    let order_ref = OrderRef::from_order(&order);
     let returned = order.clone();
 
     tokio::spawn(async move {
@@ -483,6 +547,11 @@ pub(crate) async fn submit_cancel_core(
                 Ok(ack) => {
                     let updated = orders.apply_canceled(&client_order_id).unwrap_or(order);
                     info!(%client_order_id, exchange_order_id = ?ack.exchange_order_id, "cancel accepted");
+                    // 手动撤单成功即终态：若该单由规则产生，把关联规则 in_use → retired
+                    // （语义退休，不复位 active）。与 WS 终态回报共用同一收口
+                    // （event.rs），retire 幂等；随后的柜台撤单确认重复退休仅 warn。
+                    // rule_id=0 的策略单内部直接返回，无副作用。
+                    crate::event::retire_rule_for_terminal_order(&state, &updated);
                     emit(&state, &callback, |_| {
                         ClientEvent::order_snapshot("ack", OrderStatus::Canceled.wire(), &updated)
                     })
@@ -540,12 +609,127 @@ pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
         "cancel_order" | "cancel" => cancel_order(state, strategy, cmd).await,
         "get_positions" => get_positions(state, strategy, cmd).await,
         "get_order" => get_order(state, strategy, cmd).await,
+        "get_klines" => get_klines(state, strategy, cmd).await,
         "create_rule" | "create_watch_rule" => create_rule(state, strategy, cmd).await,
+        "subscribe_kline" | "subscribe_klines" => subscribe_kline(state, strategy, cmd).await,
+        "unsubscribe_kline" | "unsubscribe_klines" => unsubscribe_kline(state, strategy, cmd).await,
         other => {
             warn!(option = %other, "unknown south command");
             let ev = ClientEvent::error(format!("未知命令 `{other}`"), Some(strategy.clone()));
             send_event(&state, &strategy, &ev).await;
         }
+    }
+}
+
+/// 解析一条 K线订阅命令的标的列表：优先 `symbols[]`，否则回退单标的 instrument()。
+fn kline_symbols(cmd: &SouthCommand) -> Vec<String> {
+    let list: Vec<String> = cmd
+        .symbols
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !list.is_empty() {
+        return list;
+    }
+    cmd.instrument()
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+/// subscribe_kline：校验 exchange/周期/标的后登记（幂等）；交易所侧下轮对账增订。
+async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
+    if let Some(err) = validate_kline(&state, &cmd) {
+        send_event(
+            &state,
+            &strategy,
+            &ClientEvent::error(err, Some(strategy.clone())),
+        )
+        .await;
+        return;
+    }
+    let exchange = cmd.exchange().unwrap_or_default().to_string();
+    let symbols = kline_symbols(&cmd);
+    if symbols.is_empty() {
+        send_event(
+            &state,
+            &strategy,
+            &ClientEvent::error(
+                "subscribe_kline 需要 symbols[] 或 symbol",
+                Some(strategy.clone()),
+            ),
+        )
+        .await;
+        return;
+    }
+    let all_contracts = cmd.all_contracts.unwrap_or(false);
+    state
+        .kline
+        .subscribe(&strategy, &exchange, &symbols, all_contracts);
+    let scope = if all_contracts {
+        "全部合约"
+    } else {
+        "仅主力"
+    };
+    let msg = format!(
+        "已订阅 {} 个 {} 1m K线标的（{scope}）",
+        symbols.len(),
+        exchange
+    );
+    send_event(
+        &state,
+        &strategy,
+        &ClientEvent::ack(msg, Some(strategy.clone())),
+    )
+    .await;
+}
+
+/// unsubscribe_kline：移除该策略对应订阅（归零自动向交易所退订）。
+async fn unsubscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
+    if let Some(err) = validate_kline(&state, &cmd) {
+        send_event(
+            &state,
+            &strategy,
+            &ClientEvent::error(err, Some(strategy.clone())),
+        )
+        .await;
+        return;
+    }
+    let exchange = cmd.exchange().unwrap_or_default().to_string();
+    let symbols = kline_symbols(&cmd);
+    if !symbols.is_empty() {
+        state.kline.unsubscribe(&strategy, &exchange, &symbols);
+    }
+    let msg = if symbols.is_empty() {
+        "未指定标的，无退订".to_string()
+    } else {
+        format!("已退订 {} 个 {} 1m K线标的", symbols.len(), exchange)
+    };
+    send_event(
+        &state,
+        &strategy,
+        &ClientEvent::ack(msg, Some(strategy.clone())),
+    )
+    .await;
+}
+
+/// K线命令公共校验：exchange 必填且受支持、周期仅支持 1m。返回错误文案。
+fn validate_kline(state: &AppState, cmd: &SouthCommand) -> Option<String> {
+    let Some(exchange) = cmd.exchange() else {
+        return Some("subscribe_kline 缺少 exchange".to_string());
+    };
+    // 注册表内已配置的交易所（含自定义 xili 端点名）优先；ctp 在未编译 feature
+    // 时没有 provider，但南向订阅登记仍应可用，故保留已知 K 线交易所白名单兜底。
+    const KNOWN_KLINE_VENUES: &[&str] = &["binance", "deribit", "hyperliquid", "ctp", "xili"];
+    if !state.exchanges.is_supported(exchange) && !KNOWN_KLINE_VENUES.contains(&exchange) {
+        return Some(format!("K线暂不支持交易所 `{exchange}`"));
+    }
+    match trading_core::protocol::normalize_kline_interval(cmd.interval.as_deref()) {
+        Some(_) => None,
+        None => Some(format!(
+            "不支持的 K线周期 `{}`（本期仅 1m）",
+            cmd.interval.as_deref().unwrap_or("")
+        )),
     }
 }
 
@@ -952,6 +1136,67 @@ async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand) {
     send_value(&state, &strategy, &frame).await;
 }
 
+/// get_klines：只读本地（内存保留窗 + 归档 CSV），应答自定义 `kline_history` 帧。
+/// 不调交易所（三家现场回补是后续 P4）；非法参数/未知所回 error，无数据回空数组。
+async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
+    // 复用 K线命令公共校验（exchange 必填且四所白名单、interval 仅 1m）。
+    if let Some(err) = validate_kline(&state, &cmd) {
+        let ev = ClientEvent::error(err, Some(strategy.clone()));
+        return send_event(&state, &strategy, &ev).await;
+    }
+    let exchange = cmd.exchange().unwrap_or_default().to_string();
+    let Some(symbol) = cmd.instrument() else {
+        let ev = ClientEvent::error(
+            "get_klines 需要 symbol（或 instrument）".to_string(),
+            Some(strategy.clone()),
+        );
+        return send_event(&state, &strategy, &ev).await;
+    };
+    // 区间非法（start≥end）：回 error。
+    if let (Some(s), Some(e)) = (cmd.start_time, cmd.end_time) {
+        if s >= e {
+            let ev = ClientEvent::error(
+                format!("get_klines 非法区间：start_time({s}) 必须 < end_time({e})"),
+                Some(strategy.clone()),
+            );
+            return send_event(&state, &strategy, &ev).await;
+        }
+    }
+
+    let page = match state
+        .kline
+        .history(&exchange, symbol, cmd.start_time, cmd.end_time, cmd.limit)
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            // 冷读 IO 异常等：WS 不细分错误码，回 error 帧。
+            let ev = ClientEvent::error(format!("get_klines 失败：{e}"), Some(strategy.clone()));
+            return send_event(&state, &strategy, &ev).await;
+        }
+    };
+
+    let klines: Vec<serde_json::Value> = page
+        .bars
+        .iter()
+        .map(crate::kline_history::bar_to_kline_event)
+        .map(|k| serde_json::to_value(k).unwrap_or(serde_json::Value::Null))
+        .collect();
+    let frame = serde_json::json!({
+        "type": "kline_history",
+        "status": "OK",
+        "exchange": exchange,
+        "symbol": symbol,
+        "interval": crate::kline::KLINE_INTERVAL,
+        // 回带本次实际生效查询键（无 req_id 的应答归属依据）；空结果且无区间时为 null。
+        "start_time": page.eff_start,
+        "end_time": page.eff_end,
+        "has_more": page.has_more,
+        "klines": klines,
+    });
+    send_value(&state, &strategy, &frame).await;
+}
+
 async fn reject(
     state: &AppState,
     strategy: &str,
@@ -1000,6 +1245,7 @@ mod tests {
     };
     use rust_decimal::Decimal;
     use std::str::FromStr;
+    use trading_exchange::market::DesiredSource;
     use trading_models::{InstrumentType, Order, OrderStatus, OrderType, Side, TimeInForce};
 
     #[test]
@@ -1056,9 +1302,10 @@ mod tests {
     #[tokio::test]
     async fn submit_core_aligns_quantity_to_lot_step_before_insert() {
         // Arrange：起带 binance 账户的应用，并在规则表放入合成交易规则。
-        let app =
-            crate::api::test_support::app_with_accounts("0,tb,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "0,tb,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         app.state.store.order_rules().put(binance_rule());
 
         let d = |s: &str| rust_decimal::Decimal::from_str(s).unwrap();
@@ -1089,6 +1336,256 @@ mod tests {
 
         // Assert：订单行数量已对齐到 0.002（与实际仓位/通知一致）。
         assert_eq!(order.order_quantity, d("0.002"));
+    }
+
+    /// 现金口径计入规则行乘数：30000 ÷ (3000×10) = 1 手（限价单无需行情）。
+    #[tokio::test]
+    async fn submit_core_cash_quantity_accounts_rule_multiplier() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,tb,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let d = |s: &str| rust_decimal::Decimal::from_str(s).unwrap();
+        let mut rule = binance_rule();
+        rule.multiplier = d("10");
+        rule.qty_step = d("1");
+        rule.qty_min = Some(d("1"));
+        app.state.store.order_rules().put(rule);
+
+        let input = PlaceOrderInput {
+            exchange: "binance".into(),
+            account: "tb".into(),
+            instrument: "BTCUSDT".into(),
+            instrument_type: InstrumentType::Futures,
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: d("3000"),
+            quantity: Decimal::ZERO,
+            order_cash: d("30000"),
+            reduce_only: false,
+            set_leverage_explicit: false,
+            leverage: 1,
+            strategy_name: None,
+            signal_id: None,
+            client_order_id: new_client_id(),
+        };
+
+        let order = submit_order_core(app.state.clone(), input, Callback::Ignore)
+            .await
+            .unwrap();
+        assert_eq!(order.order_quantity, d("1"));
+    }
+
+    // ---- 现金换算缺价：deribit 期权市价单经适配器参考价补价 ----
+
+    /// 参考价恒返回 mark 的假适配器（模拟 deribit `public/ticker` 取数）；
+    /// `place_order` 回 accepted，便于端到端断言数量换算。
+    struct FixedRefApi(Decimal);
+    #[async_trait::async_trait]
+    impl ExchangeApi for FixedRefApi {
+        fn exchange(&self) -> &str {
+            "fake-opt"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            Ok(OrderAck {
+                accepted: true,
+                client_order_id: "x".into(),
+                exchange_order_id: None,
+                status: OrderStatus::New,
+                message: None,
+                placed_type: None,
+                placed_price: None,
+                placed_quantity: None,
+            })
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, instrument: &str) -> anyhow::Result<ReferencePrice> {
+            Ok(ReferencePrice {
+                instrument: instrument.to_string(),
+                basis: trading_exchange::api::PriceBasis::Mark,
+                price: self.0,
+            })
+        }
+    }
+
+    /// 假期权所 provider：`contract_spec` 给乘数 1、步长 0.1（真实 eth 期权口径），
+    /// `requires_contract_multiplier=true`（与 deribit 一致）。
+    struct FakeOptProvider(Decimal);
+    impl VenueProvider for FakeOptProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-opt"
+        }
+        fn contract_spec(&self, _: &str, _: &str) -> Option<trading_exchange::api::ContractSpec> {
+            Some(trading_exchange::api::ContractSpec {
+                multiplier: Decimal::ONE,
+                lot_step: Some(Decimal::new(1, 1)),
+            })
+        }
+        fn requires_contract_multiplier(&self) -> bool {
+            true
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FixedRefApi(self.0)))
+        }
+    }
+
+    fn cash_input(venue: &str, itype: InstrumentType, cash: &str) -> PlaceOrderInput {
+        PlaceOrderInput {
+            exchange: venue.into(),
+            account: "default".into(),
+            instrument: "ETH-27DEC26-3000-C".into(),
+            instrument_type: itype,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Gtc,
+            price: Decimal::ZERO,
+            quantity: Decimal::ZERO,
+            order_cash: Decimal::from_str(cash).unwrap(),
+            reduce_only: false,
+            set_leverage_explicit: false,
+            leverage: 1,
+            strategy_name: None,
+            signal_id: None,
+            client_order_id: new_client_id(),
+        }
+    }
+
+    /// 本地 QuoteTable 无价（市场行情未订阅该标的）时，期权市价现金单经适配器
+    /// `get_reference_price` 补价完成换算：cash=1、mark=0.05、乘数 1、步长 0.1
+    /// → 1÷0.05=20 张（再按 0.1 对齐仍 20）。
+    #[tokio::test]
+    async fn market_cash_option_uses_adapter_reference_price_when_local_missing() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,default,fake-opt,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let state = crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FakeOptProvider(Decimal::from_str("0.05").unwrap()),
+            )])),
+            ..app.state
+        };
+        let order = submit_order_core(
+            state.clone(),
+            cash_input("fake-opt", InstrumentType::Option, "1"),
+            Callback::Ignore,
+        )
+        .await
+        .expect("应经适配器补价后换算成功");
+        assert_eq!(order.order_quantity, Decimal::from_str("20").unwrap());
+        let _ = state;
+    }
+
+    /// 适配器取价失败（如主网不可达）时按原语义拒单，错误带「无法取参考价」。
+    #[tokio::test]
+    async fn market_cash_option_rejects_when_adapter_reference_price_fails() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,default,fake-fail,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let state = crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FailingRefProvider,
+            )])),
+            ..app.state
+        };
+        let err = submit_order_core(
+            state,
+            cash_input_for(
+                "fake-fail",
+                InstrumentType::Option,
+                "1",
+                "ETH-27DEC26-3000-C",
+            ),
+            Callback::Ignore,
+        )
+        .await
+        .expect_err("取价失败应拒");
+        match err {
+            crate::service::OrderCoreError::Reject(r) => {
+                assert!(r.message.contains("无法取参考价"), "实际: {}", r.message)
+            }
+            crate::service::OrderCoreError::DuplicateSignal(_) => panic!("不应走重复信号"),
+        };
+    }
+
+    /// 取价必失败的桩：provider → api.get_reference_price 直接 bail。
+    struct FailingRefApi;
+    #[async_trait::async_trait]
+    impl ExchangeApi for FailingRefApi {
+        fn exchange(&self) -> &str {
+            "fake-fail"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("ticker unreachable")
+        }
+    }
+
+    struct FailingRefProvider;
+    impl VenueProvider for FailingRefProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-fail"
+        }
+        fn contract_spec(&self, _: &str, _: &str) -> Option<trading_exchange::api::ContractSpec> {
+            Some(trading_exchange::api::ContractSpec {
+                multiplier: Decimal::ONE,
+                lot_step: Some(Decimal::new(1, 1)),
+            })
+        }
+        fn requires_contract_multiplier(&self) -> bool {
+            true
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FailingRefApi))
+        }
+    }
+
+    fn cash_input_for(
+        venue: &str,
+        itype: InstrumentType,
+        cash: &str,
+        instrument: &str,
+    ) -> PlaceOrderInput {
+        let mut input = cash_input(venue, itype, cash);
+        input.instrument = instrument.to_string();
+        input
     }
 
     // ---- get_order：南向 WS 查单（活动/tombstone/历史/缺参/越权）----
@@ -1133,9 +1630,10 @@ mod tests {
 
     #[tokio::test]
     async fn get_order_returns_active_order() {
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let cid = "0x000000000000000000000000000000a1";
         let acct_id = app
@@ -1166,9 +1664,10 @@ mod tests {
     #[tokio::test]
     async fn get_order_returns_terminal_tombstone() {
         // 当日终态单已软删：peek tombstone 仍须可读。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let cid = "0x000000000000000000000000000000a2";
         let acct_id = app
@@ -1197,9 +1696,10 @@ mod tests {
     #[tokio::test]
     async fn get_order_falls_back_to_history_file() {
         // 跨日已 purge：内存无此单，从历史 CSV 回读。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let cid = "0x000000000000000000000000000000a3";
         let acct_id = app
@@ -1228,9 +1728,10 @@ mod tests {
 
     #[tokio::test]
     async fn get_order_errors_on_missing_cid() {
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let mut ws = connect_south(&url, "s1").await;
 
@@ -1242,9 +1743,10 @@ mod tests {
     #[tokio::test]
     async fn get_order_rejects_other_strategy_order() {
         // 订单属于 s2：s1 不得查到（归属校验失败按查无处理）。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let cid = "0x000000000000000000000000000000a4";
         let acct_id = app
@@ -1272,9 +1774,10 @@ mod tests {
     async fn get_order_supports_signal_id_key() {
         // WS get_order 也应支持按 signal_id（配合握手策略身份）查询，
         // 与 REST GET /orders 等价。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let cid = "0x000000000000000000000000000000a5";
         let acct_id = app
@@ -1328,6 +1831,173 @@ mod tests {
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
     }
 
+    // ---- get_klines：南向 WS 本地历史取数（热读/空/翻页/错误）----
+
+    /// 发一条 get_klines 命令（body 为 exchange 之后的 JSON 片段）并读回一帧。
+    async fn send_get_klines(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        body: &str,
+    ) -> serde_json::Value {
+        use futures_util::{SinkExt, StreamExt};
+        let cmd = format!(r#"{{"option":"get_klines",{body}}}"#);
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(cmd.into()))
+            .await
+            .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    /// 往内存 BarTable 灌入最近 n 根（结束于当前分钟）binance BTCUSDT bar，返回各 start。
+    fn seed_recent_bars(state: &crate::state::AppState, n: i64) -> Vec<i64> {
+        use chrono::TimeZone;
+        use trading_models::Bar;
+        let now_min = chrono::Utc::now().timestamp_millis() / 60_000 * 60_000;
+        let mut starts = Vec::new();
+        for i in 0..n {
+            let start = now_min - (n - 1 - i) * 60_000;
+            let day: u32 = chrono::Utc
+                .timestamp_millis_opt(start)
+                .single()
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string()
+                .parse()
+                .unwrap();
+            let mut b = Bar::new("binance", "BTCUSDT", day, start, start + 60_000);
+            b.close = rust_decimal::Decimal::from(100 + i);
+            state.store.bar_table().upsert(b);
+            starts.push(start);
+        }
+        starts
+    }
+
+    #[tokio::test]
+    async fn get_klines_explicit_window_returns_frame_and_keys() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let starts = seed_recent_bars(&app.state, 3);
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_klines(
+            &mut ws,
+            &format!(
+                r#""exchange":"binance","symbol":"BTCUSDT","start_time":{},"end_time":{}"#,
+                starts[0],
+                starts[2] + 60_000
+            ),
+        )
+        .await;
+
+        assert_eq!(v["type"], "kline_history");
+        assert_eq!(v["status"], "OK");
+        assert_eq!(v["exchange"], "binance");
+        assert_eq!(v["symbol"], "BTCUSDT");
+        assert_eq!(v["interval"], "1m");
+        assert_eq!(v["start_time"], starts[0]);
+        assert_eq!(v["end_time"], starts[2] + 60_000);
+        assert_eq!(v["has_more"], false);
+        assert_eq!(v["klines"].as_array().unwrap().len(), 3);
+        // 元素与实时推送同形（venue/start/flatten 公共字段）。
+        assert_eq!(v["klines"][0]["venue"], "binance");
+        assert_eq!(v["klines"][0]["start_time"], starts[0]);
+        assert_eq!(v["klines"][0]["close"], 100);
+    }
+
+    #[tokio::test]
+    async fn get_klines_no_data_returns_empty_list_not_error() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_klines(&mut ws, r#""exchange":"binance","symbol":"ETHUSDT""#).await;
+        assert_eq!(v["type"], "kline_history");
+        assert_eq!(v["status"], "OK");
+        assert_eq!(v["klines"].as_array().unwrap().len(), 0);
+        assert_eq!(v["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn get_klines_limit_has_more_and_pagination_no_overlap() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let starts = seed_recent_bars(&app.state, 5);
+        let mut ws = connect_south(&url, "s1").await;
+
+        // 宽窗 + limit=2 → 最早 2 根、has_more=true。
+        let v1 = send_get_klines(
+            &mut ws,
+            &format!(
+                r#""exchange":"binance","symbol":"BTCUSDT","start_time":{},"end_time":{},"limit":2"#,
+                starts[0],
+                starts[4] + 60_000
+            ),
+        )
+        .await;
+        assert_eq!(v1["klines"].as_array().unwrap().len(), 2);
+        assert_eq!(v1["klines"][0]["start_time"], starts[0]);
+        assert_eq!(v1["klines"][1]["start_time"], starts[1]);
+        assert_eq!(v1["has_more"], true);
+
+        // 翻页：起点用上一页最后一根 start + step（左闭右开，无重叠）。
+        let v2 = send_get_klines(
+            &mut ws,
+            &format!(
+                r#""exchange":"binance","symbol":"BTCUSDT","start_time":{},"end_time":{},"limit":2"#,
+                starts[2],
+                starts[4] + 60_000
+            ),
+        )
+        .await;
+        assert_eq!(v2["klines"][0]["start_time"], starts[2]);
+        assert_eq!(v2["klines"][1]["start_time"], starts[3]);
+    }
+
+    #[tokio::test]
+    async fn get_klines_recent_default_returns_last_n_with_effective_keys() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let starts = seed_recent_bars(&app.state, 3);
+        let mut ws = connect_south(&url, "s1").await;
+
+        // 不给区间：取最近 N（默认 300，3 根全回），eff 键回填首/末根 start。
+        let v = send_get_klines(&mut ws, r#""exchange":"binance","symbol":"BTCUSDT""#).await;
+        assert_eq!(v["klines"].as_array().unwrap().len(), 3);
+        assert_eq!(v["start_time"], starts[0]);
+        assert_eq!(v["end_time"], starts[2]);
+        assert_eq!(v["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn get_klines_rejects_bad_params_with_error_frame() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        seed_recent_bars(&app.state, 1);
+        let mut ws = connect_south(&url, "s1").await;
+
+        // 未知所。
+        let v = send_get_klines(&mut ws, r#""exchange":"x","symbol":"BTCUSDT""#).await;
+        assert_eq!(v["type"], "error");
+        // 缺 symbol。
+        let v = send_get_klines(&mut ws, r#""exchange":"binance""#).await;
+        assert_eq!(v["type"], "error");
+        // 周期非 1m。
+        let v = send_get_klines(
+            &mut ws,
+            r#""exchange":"binance","symbol":"BTCUSDT","interval":"5m""#,
+        )
+        .await;
+        assert_eq!(v["type"], "error");
+        // start≥end。
+        let v = send_get_klines(
+            &mut ws,
+            r#""exchange":"binance","symbol":"BTCUSDT","start_time":100,"end_time":100"#,
+        )
+        .await;
+        assert_eq!(v["type"], "error");
+    }
+
     /// 在本地仓位表插入一条指定账户/标的/方向/合约形状的仓位，返回其本地 id。
     fn insert_position(
         state: &crate::state::AppState,
@@ -1345,9 +2015,10 @@ mod tests {
     #[tokio::test]
     async fn get_positions_reads_local_table_with_full_fields() {
         // Arrange：本地仓位表有一条活跃仓（不接入任何交易所适配器）。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let acct_id = app
             .state
@@ -1390,7 +2061,7 @@ mod tests {
     async fn get_positions_no_args_returns_all_rows() {
         // Arrange：两个账户各一条仓位。
         let app = crate::api::test_support::app_with_accounts(
-            "1,alice,binance,K,s,,one_way,0,0,0,0\n2,bob,binance,K,s,,one_way,0,0,0,0\n",
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n2,bob,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
         )
         .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
@@ -1430,9 +2101,10 @@ mod tests {
     #[tokio::test]
     async fn get_positions_filters_by_account_exchange_type_instrument() {
         // Arrange：同账户两条不同标的仓位。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let acct_id = app
             .state
@@ -1473,9 +2145,10 @@ mod tests {
     #[tokio::test]
     async fn get_positions_no_match_returns_empty_list_not_error() {
         // Arrange：本地有一条 BTCUSDT 仓位。
-        let app =
-            crate::api::test_support::app_with_accounts("1,alice,binance,K,s,,one_way,0,0,0,0\n")
-                .await;
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
         let url = crate::api::test_support::serve_south_ws(&app.state).await;
         let acct_id = app
             .state
@@ -1502,5 +2175,368 @@ mod tests {
         // Assert：正常空列表，而非错误帧。
         assert_eq!(v["type"], "positions");
         assert_eq!(v["positions"].as_array().unwrap().len(), 0);
+    }
+
+    // ---- 手动撤单成功 → 关联规则语义退休（真机 rule7 卡 in_use 回归）----
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use trading_exchange::api::{
+        ExchangeApi, OrderAck, OrderLookup, OrderRef, PlaceOrderRequest, PositionInfo,
+        ReferencePrice,
+    };
+    use trading_exchange::provider::VenueProvider;
+    use trading_exchange::registry::ExchangeRegistry;
+    use trading_models::{WatchConditionKind, WatchRule, WatchRuleAction, WatchRuleStatus};
+
+    use super::{submit_cancel_core, CancelOrderInput};
+
+    /// 撤单恒受理的假适配器：不发出任何网络请求，`cancel_order` 直接回 accepted。
+    struct CancelOkApi;
+    #[async_trait::async_trait]
+    impl ExchangeApi for CancelOkApi {
+        fn exchange(&self) -> &str {
+            "cancel-ok"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("本夹具只覆盖撤单路径")
+        }
+        async fn cancel_order(
+            &self,
+            _instrument: &str,
+            order: &OrderRef,
+        ) -> anyhow::Result<OrderAck> {
+            Ok(OrderAck {
+                accepted: true,
+                client_order_id: order.client_order_id.clone(),
+                exchange_order_id: Some("eid-cancel-ok".to_string()),
+                status: OrderStatus::Canceled,
+                message: None,
+                placed_type: None,
+                placed_price: None,
+                placed_quantity: None,
+            })
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("本夹具只覆盖撤单路径")
+        }
+    }
+
+    /// 只产出 [`CancelOkApi`] 的假所 provider（精确名匹配，唯一所名 `cancel-ok`）。
+    #[derive(Clone)]
+    struct CancelOkProvider;
+    impl VenueProvider for CancelOkProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "cancel-ok"
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(CancelOkApi))
+        }
+    }
+
+    /// 起空账户应用，把交易所注册表替换为仅含「撤单恒受理」假所的注册表。
+    async fn app_with_cancel_ok() -> crate::state::AppState {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                CancelOkProvider,
+            )])),
+            ..app.state
+        }
+    }
+
+    /// 撤单内核入参（账户/所固定为假所）。
+    fn cancel_input(cid: &str) -> CancelOrderInput {
+        CancelOrderInput {
+            client_order_id: cid.to_string(),
+            account: Some("default".to_string()),
+            exchange: Some("cancel-ok".to_string()),
+        }
+    }
+
+    /// 撤单 ack 在 spawn 的后台任务里落地，轮询至多 1s 等待谓词命中，超时即失败。
+    async fn wait_until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..50 {
+            if let Some(value) = ready() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("等待撤单后台任务收口超时（>1s）");
+    }
+
+    /// 种一条非终态订单；with_rule=true 时同时种已 claim（in_use）的关联风控规则，
+    /// 订单 rule_id 指向该规则；否则 rule_id=0（策略单）。返回 (cid, rule_id)。
+    fn seed_cancel_order(state: &crate::state::AppState, with_rule: bool) -> (String, u64) {
+        let cid = format!("0x{}", "c".repeat(32));
+        let rule_id = if with_rule {
+            let rules = state.store.rule_repo().unwrap();
+            let rule = rules
+                .insert(WatchRule::new_risk(
+                    1,
+                    1,
+                    WatchConditionKind::Price,
+                    Some("rb2612".to_string()),
+                    ">=",
+                    Decimal::ONE,
+                    WatchRuleAction::UseSelf,
+                    OrderType::Limit,
+                    Decimal::from(4050),
+                    Decimal::ZERO,
+                    Decimal::ONE,
+                ))
+                .unwrap();
+            // 规则已命中：active → in_use（等待平仓单终态退休）。
+            assert!(rules.claim_self(rule.id).unwrap());
+            rule.id
+        } else {
+            0
+        };
+
+        let mut order = Order::new(1, cid.clone(), "cancel-ok", "rb2612", Side::Sell);
+        order.rule_id = rule_id;
+        state.store.order_repo().unwrap().insert(order).unwrap();
+        (cid, rule_id)
+    }
+
+    /// 手动撤 in_use 规则单成功：规则必须语义退休（retired + deleted），不复位 active。
+    #[tokio::test]
+    async fn cancel_accepted_retires_associated_inuse_rule() {
+        // Arrange：in_use 风控规则 + 其非终态订单。
+        let state = app_with_cancel_ok().await;
+        let (cid, rule_id) = seed_cancel_order(&state, true);
+        assert_ne!(rule_id, 0);
+
+        // Act：手动撤单内核受理（后台任务执行适配器撤单 + 本地收口）。
+        let returned = submit_cancel_core(state.clone(), cancel_input(&cid), Callback::Ignore)
+            .await
+            .unwrap();
+        // 同步返回的是撤单前快照。
+        assert_eq!(returned.status, OrderStatus::Placing);
+
+        // Assert：规则语义退休（不是复位 active）；订单进入 Canceled 终态。
+        let rules = state.store.rule_repo().unwrap();
+        let rule = wait_until(|| rules.get_including_deleted(rule_id).filter(|r| r.deleted)).await;
+        assert_eq!(
+            rule.status,
+            WatchRuleStatus::Retired,
+            "手动撤单成功必须把 in_use 关联规则退休（真机 rule7 卡 in_use 回归）"
+        );
+        let orders = state.store.order_repo().unwrap();
+        let order = wait_until(|| {
+            orders
+                .peek_by_cid(&cid)
+                .filter(|o| o.status == OrderStatus::Canceled)
+        })
+        .await;
+        assert_eq!(order.status, OrderStatus::Canceled);
+    }
+
+    /// 策略单（rule_id=0）撤单成功：无规则可退、幂等无副作用，订单照常 Canceled。
+    #[tokio::test]
+    async fn cancel_accepted_strategy_order_has_no_rule_to_retire() {
+        // Arrange：无关联规则的策略单。
+        let state = app_with_cancel_ok().await;
+        let (cid, rule_id) = seed_cancel_order(&state, false);
+        assert_eq!(rule_id, 0);
+
+        // Act：撤单受理不报错。
+        submit_cancel_core(state.clone(), cancel_input(&cid), Callback::Ignore)
+            .await
+            .unwrap();
+
+        // Assert：订单终态 Canceled；规则表始终为空（没有任何退休动作）。
+        let orders = state.store.order_repo().unwrap();
+        let order = wait_until(|| {
+            orders
+                .peek_by_cid(&cid)
+                .filter(|o| o.status == OrderStatus::Canceled)
+        })
+        .await;
+        assert_eq!(order.status, OrderStatus::Canceled);
+        assert!(state
+            .store
+            .rule_repo()
+            .unwrap()
+            .list_non_retired()
+            .is_empty());
+    }
+
+    /// 发一条 K线命令并读回一帧应答。
+    async fn send_kline(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        body: &str,
+    ) -> serde_json::Value {
+        use futures_util::{SinkExt, StreamExt};
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(body.into()))
+            .await
+            .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subscribe_kline_acks_and_registers_then_disconnect_clears() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        // 订阅 CTP 具体合约 + 品种前缀。
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"subscribe_kline","exchange":"ctp","instrument_type":"futures","symbols":["cu2512","cu"],"interval":"1m"}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "ack");
+        // 登记表作用域快照立即含两符号（驱动交易所下轮增订）。
+        assert_eq!(
+            app.state
+                .kline
+                .source_for("ctp", InstrumentType::Futures)
+                .symbols(),
+            vec!["cu".to_string(), "cu2512".to_string()]
+        );
+
+        // 退订具体合约：只剩品种。
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"unsubscribe_kline","exchange":"ctp","symbols":["cu2512"]}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "ack");
+        assert_eq!(
+            app.state
+                .kline
+                .source_for("ctp", InstrumentType::Futures)
+                .symbols(),
+            vec!["cu".to_string()]
+        );
+
+        // 关闭连接 → 断连清理：该策略订阅全部消失。
+        use futures_util::StreamExt;
+        ws.close(None).await.unwrap();
+        // 给服务端读循环处理关闭帧的时间。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut deadline = 0u32;
+        while !app
+            .state
+            .kline
+            .source_for("ctp", InstrumentType::Futures)
+            .symbols()
+            .is_empty()
+            && deadline < 50
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            deadline += 1;
+        }
+        assert!(app
+            .state
+            .kline
+            .source_for("ctp", InstrumentType::Futures)
+            .symbols()
+            .is_empty());
+        let _ = ws.next().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_kline_all_contracts_acks_scope_and_unsubscribe_clears_both_modes() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        // all_contracts=true：ack 文案标注“全部合约”。
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"subscribe_kline","exchange":"ctp","instrument_type":"futures","symbols":["cu"],"all_contracts":true}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "ack");
+        assert!(
+            v["message"].as_str().unwrap_or("").contains("全部合约"),
+            "ack 应标注订阅范围: {v}"
+        );
+
+        // 退订不传开关：两种模式的 key 都摘除，作用域快照清空。
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"unsubscribe_kline","exchange":"ctp","symbols":["cu"]}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "ack");
+        assert!(app
+            .state
+            .kline
+            .source_for("ctp", InstrumentType::Futures)
+            .symbols()
+            .is_empty());
+
+        // 缺省（不传开关）：按“仅主力”登记并回显。
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"subscribe_kline","exchange":"ctp","symbols":["cu"]}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "ack");
+        assert!(
+            v["message"].as_str().unwrap_or("").contains("仅主力"),
+            "缺省 ack 应标注仅主力: {v}"
+        );
+        assert_eq!(
+            app.state
+                .kline
+                .source_for("ctp", InstrumentType::Futures)
+                .symbols(),
+            vec!["cu".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_kline_rejects_bad_interval_and_unknown_venue() {
+        let app = crate::api::test_support::app_with_accounts("").await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"subscribe_kline","exchange":"ctp","symbols":["cu2512"],"interval":"5m"}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "error");
+
+        let v = send_kline(
+            &mut ws,
+            r#"{"option":"subscribe_kline","exchange":"nope","symbols":["x"]}"#,
+        )
+        .await;
+        assert_eq!(v["type"], "error");
+
+        // 缺 exchange（validate 返回 None 分支：exchange 缺失）。
+        let v = send_kline(&mut ws, r#"{"option":"subscribe_kline","symbols":["x"]}"#).await;
+        assert_eq!(v["type"], "error");
+
+        // 被拒后登记表保持为空。
+        assert!(app
+            .state
+            .kline
+            .source_for("ctp", InstrumentType::Futures)
+            .symbols()
+            .is_empty());
     }
 }

@@ -31,6 +31,18 @@ use crate::south_auth::SouthAuth;
 /// 启动期静态端点覆盖（进程级，随进程生命周期）。
 pub type VenueEndpoints = Arc<Vec<VenueEndpoint>>;
 
+/// 交易所注册表装配工厂。
+///
+/// 生产装配用 [`ExchangeRegistry::builtin`]；测试（如 M1 全链路 E2E）可注入
+/// 自定义 provider 集（`trading-sim`），从而复用真实 `TradingStore`/`AppState`/
+/// 规则引擎，无需改动本装配层。
+pub type RegistryFactory = Arc<dyn Fn(ProviderDeps) -> ExchangeRegistry + Send + Sync>;
+
+/// 生产默认注册表工厂：登记全部内置交易所套件。
+pub fn builtin_registry_factory() -> RegistryFactory {
+    Arc::new(ExchangeRegistry::builtin)
+}
+
 /// 装配 [`AppState`] 所需的进程级参数。
 ///
 /// 数据句柄（各 repo、行情/规则表、账户表）全部由 [`TradingStore`] 统一提供，
@@ -50,12 +62,26 @@ pub struct AssemblyDeps {
     pub position_debounce: Duration,
     /// 仓位定时全量对账周期。
     pub position_reconcile_interval: Duration,
+    /// BarTable 每序列内存保留 bar 条数上限（缺省 1440）。
+    pub kline_retain_bars: usize,
+    /// BarTable 每序列内存保留时长（缺省 24h）。
+    pub kline_retain_age: Duration,
+    /// get_klines 历史取数缺省/最大返回根数（缺省 300/1500）。
+    pub kline_history_limits: crate::kline_history::HistoryLimits,
+    /// 三家 K线缺口内部扫描周期（0=关闭周期扫描，实时尾检仍在）。
+    pub kline_gap_scan_interval: Duration,
+    /// 三家静默停推阈值（必须 >0）。
+    pub kline_stall_threshold: Duration,
     /// 本地模拟所静态端点覆盖。
     pub endpoints: VenueEndpoints,
     /// 企业微信四通道 Webhook 对照表（空串=未配置）。
     pub channels: crate::notify::ChannelUrls,
+    /// 各交易所通知差异档案（唯一扩展点，main 按 CLI 阈值构造）。
+    pub notify_profiles: Arc<crate::notify::profile::NotifyProfiles>,
     /// 全部 venue 可调参数（deribit 价差/漂移、hyperliquid 滑点）。
     pub venue: crate::venue_config::LoadedVenueConfigs,
+    /// 交易所注册表装配工厂（生产 `builtin`；测试注入模拟所 provider）。
+    pub registry_factory: RegistryFactory,
 }
 
 #[derive(Clone)]
@@ -76,6 +102,8 @@ pub struct AppState {
     pub notify: NotifyHub,
     /// 南向策略连接握手鉴权（单一共享密钥 + nonce 防重放；dev 旁路除外）。
     pub south_auth: SouthAuth,
+    /// K线服务编排（订阅登记/fan-out/CSV 刷盘；进程一份）。
+    pub kline: Arc<crate::kline::KlineService>,
 }
 
 impl AppState {
@@ -90,10 +118,22 @@ impl AppState {
             rule_refresh_interval,
             position_debounce,
             position_reconcile_interval,
+            kline_retain_bars,
+            kline_retain_age,
+            kline_history_limits,
+            kline_gap_scan_interval,
+            kline_stall_threshold,
             endpoints,
             channels,
+            notify_profiles,
             venue,
+            registry_factory,
         } = deps;
+
+        // K线单表保留窗在任何 bar 到达前按 CLI/config 收紧（缺省 1440 条 / 24h）。
+        store
+            .bar_table()
+            .set_retention(kline_retain_bars, kline_retain_age);
 
         // —— 数据句柄全部来自 store（进程内单例）——
         let orders = store.order_repo().expect("order repo after recover");
@@ -121,8 +161,41 @@ impl AppState {
             account_lookup,
             store.leverage_repo(),
         ));
+        // 首单行情预热登记：CTP 适配器与兴趣供给共享同一 Arc（登记→订阅→写盘口）。
+        let quote_demand = Arc::new(trading_exchange::quote_demand::QuoteDemand::default());
         let market_interest: Arc<dyn trading_exchange::port::MarketInterest> =
-            Arc::new(MarketInterests::new(positions.clone(), watch_rules.clone()));
+            Arc::new(MarketInterests::new(
+                positions.clone(),
+                watch_rules.clone(),
+                Arc::clone(&quote_demand),
+            ));
+
+        // K线服务提前构造：CTP 需要把其「无条件全量持久化 sink」经 ProviderDeps 注入
+        // 交易所适配层（非主力/零订阅也落 CSV）；句柄全部取自 store 单例，fan-out
+        // 复用南向连接 hub。assemble 只在 tokio runtime 内调用，可直接取 Handle。
+        let kline_pusher = Arc::new(crate::kline::HubKlinePusher::new(
+            hub.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+        // 缺口检测参数（步长取服务内 1m 常量；扫描周期允许 0=关闭周期扫描）。
+        // stall>0、scan≥0 已由 config::parse_gap_timings 启动校验，此处 expect 仅表达该不变式。
+        let to_ms = |d: Duration| d.as_millis().min(i64::MAX as u128) as i64;
+        let gap_cfg = crate::kline_gap::GapScanConfig::new(
+            crate::kline::KLINE_STEP_MS,
+            to_ms(kline_stall_threshold),
+            to_ms(kline_gap_scan_interval),
+        )
+        .expect("缺口检测参数已由 parse_gap_timings 校验为合法");
+        let kline = Arc::new(crate::kline::KlineService::new(
+            Arc::clone(&store),
+            kline_pusher,
+            crate::venue_config::kline_baselines(&venue),
+            kline_history_limits,
+            gap_cfg,
+            crate::kline_backfill::BackfillRuntimeConfig::from(&venue.kline.backfill),
+            venue.kline.flush.max_rows,
+        ));
+
         let provider_deps = ProviderDeps {
             http,
             rules,
@@ -141,8 +214,28 @@ impl AppState {
             venue: venue.deribit,
             hyperliquid: venue.hyperliquid,
             market_interest: Some(Arc::clone(&market_interest)),
+            quote_demand,
+            // CTP 运行参数：venue.toml [ctp] 段（venue_config 已回退 vendored 缺省）。
+            #[cfg(feature = "ctp")]
+            ctp: venue.ctp.clone(),
+            // CTP K线三表（进程单例，纯内存不落盘，仿 quotes 由 store MemoryTables 持有）。
+            #[cfg(feature = "ctp")]
+            ctp_ticks: store.ctp_ticks(),
+            #[cfg(feature = "ctp")]
+            ctp_last_stats: store.ctp_last_stats(),
+            #[cfg(feature = "ctp")]
+            ctp_dominants: store.ctp_dominants(),
+            // K线：无条件全量持久化 sink（定稿即落 CSV，绕过 symbol/主力路由）。
+            // 交易所无关：四家 provider 各自在行情流单例创建时注册到自己的引擎/聚合器。
+            persist_bar_sink: Some(kline.persistence_sink()),
+            // K线历史回补分页/节流：读 venue.toml [kline.backfill]。
+            hist_fetch: trading_exchange::provider::HistoricalFetchConfig {
+                page_size: venue.kline.backfill.page_size,
+                page_delay: venue.kline.backfill.page_delay,
+            },
         };
-        let exchanges = Arc::new(ExchangeRegistry::builtin(provider_deps));
+        // 注册表经注入工厂装配：生产为内置套件，E2E 测试为模拟所 provider。
+        let exchanges = Arc::new(registry_factory(provider_deps));
         // 启动自检（fail-fast）：汇总各 provider 自描述的仓位档案装入引擎并校验，
         // 装配失败（空集/重复 exchange 等）直接 panic，拒绝「某所静默不对账」带病启动。
         engine
@@ -167,6 +260,7 @@ impl AppState {
             watch_rules.clone(),
             Arc::new(accounts.clone()),
             channels,
+            notify_profiles,
         );
 
         let rule_engine = RuleEngine::new(
@@ -181,6 +275,7 @@ impl AppState {
         .with_order_querier(rule_querier)
         .with_notify_hub(notify.clone());
 
+        // K线服务已在 provider_deps 之前构造（其 CTP 无条件持久化 sink 需注入 deps）。
         Self {
             store,
             hub,
@@ -190,6 +285,7 @@ impl AppState {
             position_engine: engine,
             notify,
             south_auth,
+            kline,
         }
     }
 

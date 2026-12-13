@@ -11,9 +11,11 @@
 //!   [`RestCancelOrder`] / [`RestAck`]；
 //! * 回报/应答（trading-service -> strategy）：[`ClientEvent`]。
 
+use std::collections::BTreeMap;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use trading_models::{Order, OrderStatus, OrderType, Side};
+use trading_models::{KlineExtra, Order, OrderStatus, OrderType, Side};
 
 use crate::decimal_wire;
 
@@ -132,6 +134,39 @@ pub struct SouthCommand {
     /// 创建为 pending（链式后继，等待激活）；缺省 active。
     #[serde(default)]
     pub pending: bool,
+
+    // —— subscribe_kline / unsubscribe_kline 专用（其余命令忽略）——
+    /// 要订阅的标的列表：具体合约（BTCUSDT/cu2512）或 CTP 品种前缀（cu）。
+    /// 兼容单标的 `symbol`：未给 symbols 时服务层回退取 instrument()。
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    /// K线周期；缺省/仅支持 "1m"。
+    #[serde(default)]
+    pub interval: Option<String>,
+    /// K线订阅范围开关：false/缺省＝品种前缀订阅只推当前主力合约；
+    /// true＝推该品种全部在交易合约。仅对品种前缀（如 CTP `cu`）生效，
+    /// 具体合约订阅（如 `cu2512`）不受影响；非 CTP 所无品种语义，开关为 no-op。
+    #[serde(default, alias = "allContracts")]
+    pub all_contracts: Option<bool>,
+
+    // —— get_klines 专用（其余命令忽略；全部可选）——
+    /// 历史 K线查询起点（UTC 毫秒，含）；缺省=取最近 N 根。
+    #[serde(default)]
+    pub start_time: Option<i64>,
+    /// 历史 K线查询终点（UTC 毫秒，不含）；缺省=开放。
+    #[serde(default)]
+    pub end_time: Option<i64>,
+    /// 返回根数上限；缺省/0 用服务默认（300），超过服务硬上限（1500）截断。
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// K线周期统一归一：空/1m/1min/1minute → "1m"；其余 None（本期仅支持 1m）。
+pub fn normalize_kline_interval(raw: Option<&str>) -> Option<&'static str> {
+    match raw.unwrap_or("1m").trim().to_ascii_lowercase().as_str() {
+        "" | "1m" | "1min" | "1minute" => Some("1m"),
+        _ => None,
+    }
 }
 
 /// 标的类型归一化：futures/perpetual/swap/futures_usdm -> futures，option -> option，
@@ -311,45 +346,103 @@ pub struct ClientEvent {
     /// ack / order_event / error / positions。
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
+    /// 统一信封按事件类别只填空载荷；空字段序列化时整体省略（不输出 null），
+    /// 读侧仍由 `default` 兼容缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_order_id: Option<String>,
     /// 来源信号 id（原样回传下单时的 signal_id），供策略侧据此识别回报归属；
-    /// 规则单（无 signal_id）为 null。
-    #[serde(default)]
+    /// 规则单（无 signal_id）省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_order_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_type: Option<String>,
-    #[serde(default)]
-    #[serde(with = "decimal_wire::opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "decimal_wire::opt"
+    )]
     pub order_price: Option<Decimal>,
-    #[serde(default)]
-    #[serde(with = "decimal_wire::opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "decimal_wire::opt"
+    )]
     pub order_quantity: Option<Decimal>,
     /// 平仓单标记（reduce_only=true）；仅 ack/order_event 随订单快照带出。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_only: Option<bool>,
-    #[serde(default)]
-    #[serde(with = "decimal_wire::opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "decimal_wire::opt"
+    )]
     pub filled_price: Option<Decimal>,
-    #[serde(default)]
-    #[serde(with = "decimal_wire::opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "decimal_wire::opt"
+    )]
     pub filled_quantity: Option<Decimal>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub positions: Option<Vec<PositionSnapshot>>,
+    /// type=kline_1m 时的定稿 bar 载荷（其余事件省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline: Option<KlineEvent>,
+    /// type=kline_1m_batch 时的同所批量定稿 bar 载荷（一帧多标的，其余事件省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub klines: Option<Vec<KlineEvent>>,
+}
+
+/// `kline_1m` 推送载荷：一根已定稿的 1 分钟 K线（只推定稿，不补历史）。
+///
+/// 12 个公共强类型字段四所一致；各所差异（CTP 的 exchange_id/open_interest、
+/// 币安的成交笔数/主动买入量额）经 [`Self::extras`] 以 `#[serde(flatten)]` 平铺到
+/// bar JSON 根。反序列化对未知 extra 键天然宽容（收进 map），客户端勿开 deny_unknown。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KlineEvent {
+    /// 交易所标识（binance/deribit/hyperliquid/ctp）。
+    pub venue: String,
+    /// 标的：CTP 如实为具体合约（cu2512，不拼主力连续）。
+    pub symbol: String,
+    /// 周期标识（本期仅 "1m"）。
+    pub interval: String,
+    /// 归属交易日 YYYYMMDD（CTP 夜盘归次日）。
+    pub trading_day: u32,
+    /// 桶开始时间（UTC 毫秒，含）。
+    pub start_time: i64,
+    /// 桶结束时间（UTC 毫秒，不含）。
+    pub end_time: i64,
+    #[serde(with = "decimal_wire")]
+    pub open: Decimal,
+    #[serde(with = "decimal_wire")]
+    pub high: Decimal,
+    #[serde(with = "decimal_wire")]
+    pub low: Decimal,
+    #[serde(with = "decimal_wire")]
+    pub close: Decimal,
+    /// 周期内成交量（增量；WS 所按各自口径，CTP 为累计差分）。
+    pub volume: i64,
+    /// 周期内成交额（增量，计价货币口径；CTP=Turnover、币安=q）。
+    #[serde(with = "decimal_wire")]
+    pub quote_volume: Decimal,
+    /// 各所扩展字段，flatten 平铺到 bar 根（CTP: exchange_id/open_interest；
+    /// 币安: trade_num/active_buy_volume/active_buy_quote_volume；其余所空）。
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extras: BTreeMap<String, KlineExtra>,
 }
 
 /// 持仓快照（get_position 应答元素，来自交易所实时查询）。
@@ -391,6 +484,8 @@ impl ClientEvent {
             filled_quantity: Some(order.filled_quantity),
             message: None,
             positions: None,
+            kline: None,
+            klines: None,
         }
     }
 
@@ -413,6 +508,8 @@ impl ClientEvent {
             filled_quantity: None,
             message: Some(message.into()),
             positions: None,
+            kline: None,
+            klines: None,
         }
     }
 
@@ -436,6 +533,8 @@ impl ClientEvent {
             filled_quantity: None,
             message: Some(message.into()),
             positions: None,
+            kline: None,
+            klines: None,
         }
     }
 
@@ -460,6 +559,67 @@ impl ClientEvent {
                 "持仓来自交易所实时查询，position_id 由服务端按内存活跃仓 join 回填".to_string(),
             ),
             positions: Some(positions),
+            kline: None,
+            klines: None,
+        }
+    }
+
+    /// 定稿 1 分钟 K线推送（type=kline_1m）；广播给订阅者，不带订单身份。
+    pub fn kline_1m(k: KlineEvent) -> Self {
+        ClientEvent {
+            kind: "kline_1m".to_string(),
+            status: None,
+            client_order_id: None,
+            signal_id: None,
+            exchange_order_id: None,
+            exchange: Some(k.venue.clone()),
+            strategy_name: None,
+            instrument: Some(k.symbol.clone()),
+            side: None,
+            order_type: None,
+            order_price: None,
+            order_quantity: None,
+            reduce_only: None,
+            filled_price: None,
+            filled_quantity: None,
+            message: None,
+            positions: None,
+            kline: Some(k),
+            klines: None,
+        }
+    }
+
+    /// 同一交易所同一时刻定稿的多标的 1 分钟 K线**批量**推送
+    /// （type=kline_1m_batch）：一帧携带数组，南向客户端按 venue 一次收齐。
+    ///
+    /// 组内按 `(symbol, start_time)` 升序排序，保证帧内容确定（不依赖入序）；
+    /// 不带任何订单身份，`kline`(单数) 恒为 None。
+    pub fn kline_1m_batch(venue: String, mut klines: Vec<KlineEvent>) -> Self {
+        klines.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then_with(|| a.start_time.cmp(&b.start_time))
+        });
+        ClientEvent {
+            kind: "kline_1m_batch".to_string(),
+            status: None,
+            client_order_id: None,
+            signal_id: None,
+            exchange_order_id: None,
+            exchange: Some(venue),
+            strategy_name: None,
+            instrument: None,
+            side: None,
+            order_type: None,
+            order_price: None,
+            order_quantity: None,
+            reduce_only: None,
+            filled_price: None,
+            filled_quantity: None,
+            message: None,
+            positions: None,
+            kline: None,
+            klines: Some(klines),
         }
     }
 }
@@ -594,6 +754,328 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         let back: PositionSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(back.position_id, Some(7));
+    }
+
+    #[test]
+    fn subscribe_kline_command_parses_symbols_and_interval() {
+        let raw = r#"{"option":"subscribe_kline","exchange":"ctp","instrument_type":"futures","symbols":["cu","cu2512"],"interval":"1m"}"#;
+        let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
+        assert_eq!(cmd.option_kind(), "subscribe_kline");
+        assert_eq!(cmd.symbols, vec!["cu", "cu2512"]);
+        assert_eq!(cmd.interval.as_deref(), Some("1m"));
+        // 旧报文（无 symbols/interval）默认空列表/缺省，向后兼容。
+        let old: SouthCommand = serde_json::from_str(r#"{"option":"place_order"}"#).unwrap();
+        assert!(old.symbols.is_empty());
+        assert_eq!(old.interval, None);
+    }
+
+    #[test]
+    fn subscribe_kline_all_contracts_defaults_none_and_parses_alias() {
+        // 缺省＝只推主力（None）；显式 true/false 与驼峰别名都要能解析。
+        let raw = r#"{"option":"subscribe_kline","exchange":"ctp","symbols":["cu"]}"#;
+        let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
+        assert_eq!(cmd.all_contracts, None);
+
+        let raw = r#"{"option":"subscribe_kline","exchange":"ctp","symbols":["cu"],"all_contracts":true}"#;
+        let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
+        assert_eq!(cmd.all_contracts, Some(true));
+
+        let raw =
+            r#"{"option":"subscribe_kline","exchange":"ctp","symbols":["cu"],"allContracts":true}"#;
+        let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
+        assert_eq!(cmd.all_contracts, Some(true));
+    }
+
+    #[test]
+    fn kline_interval_normalizes_leniently_or_rejects() {
+        assert_eq!(normalize_kline_interval(None), Some("1m"));
+        assert_eq!(normalize_kline_interval(Some("")), Some("1m"));
+        assert_eq!(normalize_kline_interval(Some("1M")), Some("1m"));
+        assert_eq!(normalize_kline_interval(Some("5m")), None);
+    }
+
+    #[test]
+    fn get_klines_command_parses_optional_window_and_limit() {
+        // 显式带区间与 limit：三字段原样解析（校验/归一在服务层）。
+        let raw = r#"{"option":"get_klines","exchange":"binance","symbol":"BTCUSDT",
+                       "interval":"1m","start_time":1729000000000,
+                       "end_time":1729003600000,"limit":500}"#;
+        let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
+        assert_eq!(cmd.option_kind(), "get_klines");
+        assert_eq!(cmd.exchange.as_deref(), Some("binance"));
+        assert_eq!(cmd.symbol.as_deref(), Some("BTCUSDT"));
+        assert_eq!(cmd.start_time, Some(1_729_000_000_000));
+        assert_eq!(cmd.end_time, Some(1_729_003_600_000));
+        assert_eq!(cmd.limit, Some(500));
+    }
+
+    #[test]
+    fn get_klines_command_defaults_window_and_limit_absent() {
+        // 旧报文/不带窗口：三字段缺省 None，向后兼容（取最近 N 由服务层补默认）。
+        let cmd: SouthCommand =
+            serde_json::from_str(r#"{"option":"get_klines","exchange":"ctp","symbol":"cu2512"}"#)
+                .unwrap();
+        assert_eq!(cmd.start_time, None);
+        assert_eq!(cmd.end_time, None);
+        assert_eq!(cmd.limit, None);
+    }
+
+    #[test]
+    fn kline_1m_event_round_trips_with_bar_payload() {
+        let ev = ClientEvent::kline_1m(KlineEvent {
+            venue: "ctp".into(),
+            symbol: "cu2512".into(),
+            interval: "1m".into(),
+            trading_day: 20261024,
+            start_time: 60_000,
+            end_time: 120_000,
+            open: rust_decimal::Decimal::from(75000),
+            high: rust_decimal::Decimal::from(75200),
+            low: rust_decimal::Decimal::from(74950),
+            close: rust_decimal::Decimal::from(75100),
+            volume: 12,
+            quote_volume: rust_decimal::Decimal::from(900000),
+            extras: BTreeMap::new(),
+        });
+        assert_eq!(ev.kind, "kline_1m");
+        let json = serde_json::to_string(&ev).unwrap();
+        let back: ClientEvent = serde_json::from_str(&json).unwrap();
+        let k = back.kline.unwrap();
+        assert_eq!(k.symbol, "cu2512");
+        assert_eq!(k.trading_day, 20261024);
+        assert_eq!(k.volume, 12);
+        assert_eq!(k.quote_volume, rust_decimal::Decimal::from(900000));
+        assert!(json.contains("\"type\":\"kline_1m\""));
+        // 成交额键已更名 quote_volume；旧键 turnover/open_interest 不再出现在公共字段。
+        assert!(json.contains("\"quote_volume\":900000"));
+        assert!(!json.contains("turnover"));
+        assert!(!json.contains("open_interest"));
+        // 避免未用告警：占位引用宏路径（实际用全路径）。
+        let _ = std::any::type_name::<Decimal>();
+    }
+
+    /// 构造一根最小可辨 K线（仅关键字段，便于断言排序/透传）。
+    fn batch_kline(venue: &str, symbol: &str, start: i64, close: i64) -> KlineEvent {
+        KlineEvent {
+            venue: venue.into(),
+            symbol: symbol.into(),
+            interval: "1m".into(),
+            trading_day: 20261027,
+            start_time: start,
+            end_time: start + 60_000,
+            open: Decimal::from(close),
+            high: Decimal::from(close),
+            low: Decimal::from(close),
+            close: Decimal::from(close),
+            volume: 1,
+            quote_volume: Decimal::ZERO,
+            extras: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn binance_bar_flattens_three_extras_and_omits_open_interest() {
+        use trading_models::KlineExtra;
+        let mut extras = BTreeMap::new();
+        extras.insert("trade_num".into(), KlineExtra::Int(1280));
+        // 小数取值证明 Num 走精确 JSON 数字（不经 f64、不带引号）。
+        let frac: Decimal = "55.5".parse().unwrap();
+        extras.insert("active_buy_volume".into(), KlineExtra::Num(frac));
+        extras.insert(
+            "active_buy_quote_volume".into(),
+            KlineExtra::Num(Decimal::from(5500)),
+        );
+        let k = KlineEvent {
+            venue: "binance".into(),
+            symbol: "BTCUSDT".into(),
+            interval: "1m".into(),
+            trading_day: 20261028,
+            start_time: 0,
+            end_time: 60_000,
+            open: Decimal::from(1),
+            high: Decimal::from(1),
+            low: Decimal::from(1),
+            close: Decimal::from(1),
+            volume: 100,
+            quote_volume: Decimal::from(9000),
+            extras,
+        };
+        let json = serde_json::to_string(&k).unwrap();
+        // 12 个公共字段中的 quote_volume；3 个币安 extra 平铺到根；无 open_interest/exchange_id。
+        assert!(json.contains("\"quote_volume\":9000"));
+        assert!(json.contains("\"trade_num\":1280"));
+        assert!(json.contains("\"active_buy_volume\":55.5"));
+        assert!(json.contains("\"active_buy_quote_volume\":5500"));
+        assert!(!json.contains("open_interest"));
+        assert!(!json.contains("exchange_id"));
+        // 往返：Int 严格回整数；小数 Num 必须保持 Num（Int 装不下分数，as_decimal 相等即无损）。
+        let back: KlineEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.extras.get("trade_num"), Some(&KlineExtra::Int(1280)));
+        assert_eq!(
+            back.extras
+                .get("active_buy_volume")
+                .and_then(|v| v.as_decimal()),
+            Some(frac)
+        );
+        assert_eq!(
+            back.extras
+                .get("active_buy_quote_volume")
+                .and_then(|v| v.as_decimal()),
+            Some(Decimal::from(5500))
+        );
+    }
+
+    #[test]
+    fn ctp_bar_flattens_exchange_id_and_open_interest_extras() {
+        use trading_models::KlineExtra;
+        let mut extras = BTreeMap::new();
+        extras.insert("exchange_id".into(), KlineExtra::Str("SHFE".into()));
+        extras.insert(
+            "open_interest".into(),
+            KlineExtra::Num(Decimal::from(120000)),
+        );
+        let k = KlineEvent {
+            venue: "ctp".into(),
+            symbol: "cu2512".into(),
+            interval: "1m".into(),
+            trading_day: 20261028,
+            start_time: 60_000,
+            end_time: 120_000,
+            open: Decimal::from(75200),
+            high: Decimal::from(75350),
+            low: Decimal::from(75180),
+            close: Decimal::from(75300),
+            volume: 128,
+            quote_volume: Decimal::from(9650000),
+            extras,
+        };
+        let json = serde_json::to_string(&k).unwrap();
+        assert!(json.contains("\"exchange_id\":\"SHFE\""));
+        assert!(json.contains("\"open_interest\":120000"));
+        // open_interest 来自 extras 平铺，KlineEvent 上不再有该具名字段。
+        let back: KlineEvent = serde_json::from_str(&json).unwrap();
+        // Str 严格回字符串；数值型 open_interest 整数取值可能回为 Int，按数值口径比较。
+        assert_eq!(
+            back.extras.get("exchange_id"),
+            Some(&KlineExtra::Str("SHFE".into()))
+        );
+        assert_eq!(
+            back.extras
+                .get("open_interest")
+                .and_then(KlineExtra::as_decimal),
+            Some(Decimal::from(120000))
+        );
+    }
+
+    #[test]
+    fn unknown_extra_keys_are_tolerated_on_deserialize() {
+        // 未来新所/新键：未知的标量 extra（字符串/数字）收进 flatten map，不致反序列化失败，
+        // 公共协议零改动即可透传。extras 约定为 str/int/num 三种标量。
+        let raw = r#"{"venue":"binance","symbol":"X","interval":"1m","trading_day":20261028,
+            "start_time":0,"end_time":60000,"open":1,"high":1,"low":1,"close":1,
+            "volume":1,"quote_volume":2,"future_metric":"abc","trade_num":7,"future_amt":1.25}"#;
+        let k: KlineEvent = serde_json::from_str(raw).unwrap();
+        assert_eq!(k.extras.get("trade_num"), Some(&KlineExtra::Int(7)));
+        assert_eq!(
+            k.extras.get("future_metric"),
+            Some(&KlineExtra::Str("abc".into()))
+        );
+        assert_eq!(
+            k.extras.get("future_amt").and_then(KlineExtra::as_decimal),
+            Some("1.25".parse::<Decimal>().unwrap())
+        );
+    }
+
+    #[test]
+    fn kline_1m_batch_carries_sorted_array_and_round_trips() {
+        // 故意乱序传入：构造器须按 (symbol, start_time) 排序，帧内容确定。
+        let ev = ClientEvent::kline_1m_batch(
+            "binance".to_string(),
+            vec![
+                batch_kline("binance", "ETHUSDT", 120_000, 2),
+                batch_kline("binance", "BTCUSDT", 60_000, 1),
+                batch_kline("binance", "BTCUSDT", 0, 9),
+            ],
+        );
+
+        // 帧头：新 type 名、exchange=venue；单帧 kline(单数) 必为 None。
+        assert_eq!(ev.kind, "kline_1m_batch");
+        assert_eq!(ev.exchange.as_deref(), Some("binance"));
+        assert!(ev.kline.is_none());
+        assert!(ev.instrument.is_none());
+
+        let klines = ev.klines.clone().expect("批量载荷存在");
+        assert_eq!(klines.len(), 3);
+        // 组内按 (symbol, start_time) 升序：BTCUSDT(0) < BTCUSDT(60000) < ETHUSDT(120000)。
+        assert_eq!(
+            klines
+                .iter()
+                .map(|k| (k.symbol.as_str(), k.start_time))
+                .collect::<Vec<_>>(),
+            vec![("BTCUSDT", 0), ("BTCUSDT", 60_000), ("ETHUSDT", 120_000)]
+        );
+
+        // serde 往返：JSON 含批量 type；单数 kline 为 None 时整个键省略（不再输出 null），
+        // klines 三元素回读齐全。
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"type\":\"kline_1m_batch\""));
+        assert!(!json.contains("\"kline\""));
+        assert!(json.contains("\"exchange\":\"binance\""));
+        let back: ClientEvent = serde_json::from_str(&json).unwrap();
+        let back_klines = back.klines.expect("回读批量载荷存在");
+        assert_eq!(back_klines, klines);
+        assert!(back.kline.is_none());
+    }
+
+    #[test]
+    fn kline_1m_batch_empty_is_still_distinct_frame() {
+        // 空数组也是合法批量帧（生产不会主动发空帧，但协议层不禁止、可往返）。
+        let ev = ClientEvent::kline_1m_batch("ctp".to_string(), Vec::new());
+        assert_eq!(ev.kind, "kline_1m_batch");
+        assert_eq!(ev.exchange.as_deref(), Some("ctp"));
+        let json = serde_json::to_string(&ev).unwrap();
+        let back: ClientEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.klines.as_ref().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn kline_batch_frame_omits_all_unrelated_null_fields() {
+        // 信封只保留有值的键：批量 K线帧恰为 type/exchange/klines，
+        // 不再附带订单/成交/持仓/ack 等十几个无关 null 字段。
+        let ev = ClientEvent::kline_1m_batch(
+            "ctp".to_string(),
+            vec![batch_kline("ctp", "rb2612", 0, 1)],
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        let keys: std::collections::BTreeSet<String> =
+            v.as_object().unwrap().keys().cloned().collect();
+        let expected: std::collections::BTreeSet<String> = ["type", "exchange", "klines"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(keys, expected);
+        // 省略空字段后仍能靠 #[serde(default)] 完整回读。
+        let back: ClientEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back.kind, "kline_1m_batch");
+        assert_eq!(back.klines.unwrap().len(), 1);
+        assert!(back.client_order_id.is_none() && back.positions.is_none() && back.kline.is_none());
+    }
+
+    #[test]
+    fn non_kline_frames_omit_kline_and_other_null_fields() {
+        // 对称性：订单/ack/持仓类帧同样不出现与本事件无关的 null 键（含 kline/klines）。
+        let ack = serde_json::to_string(&ClientEvent::ack("OK", None)).unwrap();
+        assert!(ack.contains("\"type\":\"ack\""));
+        for absent in [
+            "\"kline\"",
+            "\"klines\"",
+            "\"positions\"",
+            "\"client_order_id\"",
+            "\"filled_price\"",
+            "\"side\"",
+        ] {
+            assert!(!ack.contains(absent), "ack 不应出现空字段 {absent}: {ack}");
+        }
     }
 
     #[test]

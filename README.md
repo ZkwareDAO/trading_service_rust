@@ -41,7 +41,7 @@
 | `crates/trading-service/src/main.rs` | 二进制 **trading-service**：解析配置 → 实现出站端口 → 构造交易所注册表 → 南向 bind WS、管理 REST 与业务编排 |
 | `crates/trading-service/src/bin/xili-exchange.rs` | 二进制 **xili-exchange**：本地模拟交易所，固定端口同时提供 REST + `/ws` 账户事件，按节奏模拟成交 |
 | `crates/trading-service/src/bin/strategy-client.rs` | 二进制 **strategy-client**：参考策略客户端（含 HMAC 签名与各命令参数装配，发送一条命令并打印全部回报） |
-| `crates/trading-service/src/bin/account-tool.rs` | 二进制 **account-tool**：账户管理（`add-account` 追加/更新账户、密钥生成、secret 加密；交互式问答或参数直传） |
+| `crates/trading-service/src/bin/account-tool.rs` | 二进制 **account-tool**：账户管理（`add-account` 追加/更新账户、`migrate` 旧宽表迁移、密钥生成、credentials 加密；交互式问答或参数直传） |
 | `crates/trading-service/src/bin/loadtest.rs` | 二进制 **loadtest**：下单压测 |
 
 五个二进制同属一个 package，因此统一用 `cargo run -p trading-service --bin <名字>` 启动。
@@ -109,6 +109,36 @@ cargo run -p trading-service --bin strategy-client -- \
   --option get_positions --exchange demo_venue --account test_binance
 ```
 
+### 模拟行情（文件回放）与拒单注入
+
+`xili-exchange` 除下单/撤单/持仓 REST 与 `/ws` 账户事件外，还提供：
+
+- `/market` 行情 WS：trading-service 主动外连；按订阅集合回放本地历史文件。
+  - `--kline-dir <dir>`：递归读取仓库自带 Bar CSV（文件名即合约）推加密货币 1m bar；
+  - `--tick-dir <dir>`：递归读取 15 列 CTP tick CSV，推原始 tick 并聚合 1m bar；
+  - `--market-interval-ms`（默认 100）每条间隔；0 时按历史时间戳 + `--market-speed`；
+  - `--market-loop`（默认 true）播完循环；`--market-loop-pause-ms`（默认 2500）每轮
+    重推前的等待，需大于服务端分钟聚桶的关桶超时（2s），否则同一根 bar 会被反复
+    并入未关的桶并累积成超大帧。
+- `/klines` REST：同一批 Bar CSV 的历史取数，供 `market_history` 缺口回补。
+- `--reject-rate <0..1>` / `--reject-symbols` / `--reject-once`：下单失败注入，
+  REST 返回 `accepted=false`，trading-service 收敛为 `REJECTED` 终态。
+
+```bash
+# 终端 1：带历史文件回放与 20% 拒单的模拟所
+cargo run -p trading-service --bin xili-exchange -- \
+  --instance xili --addr 127.0.0.1:9200 \
+  --kline-dir ./data/kline/xili/1m \
+  --tick-dir ~/ctp_data/Tick \
+  --market-interval-ms 100 \
+  --reject-rate 0.2
+
+# 终端 2：服务启动即订阅（config/venue.toml）
+[xili]
+exchange = "xili"
+kline_symbols = ["BTCUSDT", "cu2512"]
+```
+
 ## 南向连接鉴权
 
 南向策略连接默认强制 HMAC-SHA256 握手鉴权（协议细节见 [docs/接口文档.md](docs/接口文档.md) 第一部分 §2，
@@ -142,15 +172,15 @@ cargo run -p trading-service --bin strategy-client -- --insecure
 账户**不读环境变量**，来源是人工可编辑的 `<data-dir>/account.csv`：
 
 ```
-id,name,exchange,api_key,api_secret,api_passphrase,position_mode,is_testnet,deleted,created_at,updated_at
-0,test_binance,binance,YOUR_API_KEY,your-secret,,one_way,0,0,0,0
+id,name,exchange,credentials,deleted,created_at,updated_at
+0,test_binance,binance,enc.v1.x8Fk2Q…,0,0,0
 ```
 
 - 重载经管理 API `POST /admin/accounts/reload` 显式触发；交易所连接随后按重载版本停旧起新（对账周期 `--account-reload-interval`，默认 2s）。
+- CTP 合约规格每日刷新（仅编译启用 ctp feature）：`POST /admin/ctp/refresh-specs`。用独立临时 trader 短连接阻塞拉取全量合约 + 投资者手续费率，落盘 `<data-dir>/ctp-specs/YYYYMM/{instruments,commissions}-YYYY-MM-DD.csv` 与 `latest/` 副本，并原地重灌进程内共享合约目录（在交易期货 + 期权）。耗时数十秒（受柜台 1s 流控），应放外部 cron（如盘后 14:55）调用；同一时刻仅允许一个刷新在跑，并发返回 `409`，成功返回 `{success,instruments,futures,commissions,error}`。
 - 新增账户即由 supervisor 拉起其用户数据流连接；删除/`deleted=1` 即停用连接；坏文件保留旧表。
-- `is_testnet=1` 时该账户的**下单 REST 与账户事件流**走用户级测试网（如 `testnet.binancefuture.com`）；公共行情恒定正式网。
-- `position_mode`：`one_way` / `hedge`。
-- `api_secret` 支持明文（仅联调，启动会告警并在内存归一化）或加密形态 `enc.v1.*`（AES-256-GCM，主密钥在 `<data-dir>/account.key`，0600，首启自动生成）。模板见 `deploy/account.example.csv`，账户管理工具见 `account-tool`。
+- `credentials` 为**整串凭证 JSON**（按 exchange 选 schema：REST 签名所 `{api_key, api_secret, api_passphrase?, position_mode, is_testnet}`，CTP `{broker_id, user_id, password, app_id, auth_code, investor_id?, front_address, is_production_mode?}`），支持明文 JSON（仅联调，启动会告警并在内存归一化）或加密形态 `enc.v1.*`（AES-256-GCM，主密钥在 `<data-dir>/account.key`，0600，首启自动生成）。REST 所的 `is_testnet`/`position_mode` 是账户级属性（随该账户的凭证 JSON）。
+- 模板见 `deploy/account.example.csv`，账户管理（含旧宽表迁移 `migrate`）见 `account-tool`。
 - 下单校验：真实 venue（如 binance）必须有名称与交易所都匹配的活动账户，否则直接回 `REJECTED`；本地模拟所账户可选。
 - `account.csv`、`*.key` 已在 `.gitignore`，禁止入库。
 
@@ -180,17 +210,19 @@ id,name,exchange,api_key,api_secret,api_passphrase,position_mode,is_testnet,dele
 生产环境一键部署（/opt 一体化布局，详见 [docs/部署文档.md](docs/部署文档.md)）：
 
 ```bash
-sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，注册 systemd 并启动
+sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，注册 systemd（不启动）
 ```
 
+- 首次部署完成后：添加账户、按需配置 `conf/venue.toml` 的 `[ctp]`，再执行
+  `sudo /opt/trading_service_rust/bin/start.sh`（enable + start）；
 - 安装目录属主为执行 sudo 的用户，日常管理用 `trading-service {status|log|reload|account|restart}`（管理入口已软链到 PATH，`account` 即交互式添加账户）；
 - `account.csv` 首次部署自动创建仅含表头的文件；添加账户用
   `/opt/trading_service_rust/bin/account-tool add-account`（逐项提问、secret 不回显、
-  写入前自动加密、可选测试网），落盘后 `trading-service reload` 热加载；
+  写入前自动加密、可选测试网）；服务已启动后增改账户用 `trading-service reload` 热加载；
 - **代理继承**：部署脚本自动探测执行用户的代理环境（`http_proxy`/`https_proxy`
   环境变量，或 `~/.proxy_env` 文件）注入 systemd 单元；直连外网的机器保持为空。
   注意 binance 等为 https/wss 目标，`https_proxy` 必须存在；
-- 升级即重跑部署脚本（配置与数据保留）；卸载用 `sudo ./deploy/uninstall.sh`。
+- 升级即重跑部署脚本并执行 `start.sh`（配置与数据保留）；卸载用 `sudo ./deploy/uninstall.sh`。
 
 ## 运行参数（trading-service CLI）
 
@@ -205,6 +237,13 @@ sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，�
 | `--account-key-file` | 空 | 账户主密钥路径（缺省取 `<data-dir>/account.key`，首启自动生成） |
 | `--south-secret-file` | 空 | 南向 HMAC 密钥路径（缺省取 `<data-dir>/south.key`，首启自动生成 0600） |
 | `--flush-interval` | `5s` | 脏表定时落盘周期 |
+| `--kline-flush-interval` | `5s` | K线（定稿 1m bar / CTP 原始 tick）批量 append 到 CSV 的周期（独立 OS 线程，同步 IO 不进 tokio worker） |
+| `--kline-retain-bars` | `1440` | BarTable 每序列（venue×symbol）内存保留的最近 bar 条数上限（1m，1440≈24h） |
+| `--kline-retain-age` | `24h` | BarTable 每序列 bar 的内存保留时长；与条数上限取先到者 |
+| `--kline-history-default-limit` | `300` | `get_klines` 不传 limit 时的缺省返回根数 |
+| `--kline-history-max-limit` | `1500` | `get_klines` 单次返回根数硬上限（超限截断） |
+| `--kline-gap-scan-interval` | `5m` | 三家 K线缺口内部扫描周期（binance/deribit/hyperliquid）；`0` 关闭周期扫描（实时尾检仍在） |
+| `--kline-stall-threshold` | `3m` | 三家静默停推阈值：`now-末键` 超过该时长即登记缺口（必须 >0） |
 | `--rest-timeout` | `5s` | 交易所 REST 超时 |
 | `--account-reload-interval` | `2s` | 账户表对账周期（重载版本变化即停旧起新） |
 | `--rule-refresh-interval` | `720h` | 交易所规则表刷新周期 |
@@ -230,17 +269,42 @@ sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，�
 | --- | --- | --- |
 | `http_proxy` / `https_proxy` | 否 | 出站代理（binance/deribit 为 https/wss 目标，`https_proxy` 必需才走代理）；部署脚本自动从执行用户环境或 `~/.proxy_env` 注入 systemd 单元 |
 | `no_proxy` | 否 | 直连例外列表；`localhost`、`127.*`、`::1` 恒直连（代码内建） |
+| `RUST_LOG` | 否 | tracing 过滤器；缺省 `info,trading_service=info,trading_store=info`（来源：`main.rs` 的 `EnvFilter::try_from_default_env`） |
 | `TRADING_DATA_DIR` | 否 | account-tool 默认路径基准目录（manage.sh 自动导出；未设时回退 `/opt/.../data` 探测，再回退 `./data`） |
 
 <!-- END AUTO-GENERATED -->
 
+CTP 模拟器联调专用变量（`CTP_MOCK_CTRL_TD` / `CTP_MOCK_CTRL_MD` /
+`CTP_MOCK_AUTO_TICK` / `CTP_MOCK_PRESET` / `CTP_MOCK_LOG` 等）只由 `third_party/ctp-mock`
+读取，详见 [third_party/ctp-mock/README.md](third_party/ctp-mock/README.md)。
+
 ## 测试
 
 ```bash
+# 一键门禁（fmt + clippy(all-features) + workspace + all-features）
+bash scripts/test-all.sh
+
+# 默认测试集（不含 ctp feature）；--all-features 覆盖 CTP 适配代码
 cargo test --workspace
-cargo clippy --workspace -- -D warnings
-cargo fmt --check
+cargo test --workspace --all-features
+
+# 分层聚焦（定位失败时用）
+cargo test -p trading-service --test e2e            # 跨模块业务链 E2E（21，in-process）
+cargo test -p trading-service --test blackbox       # 进程级黑盒 smoke（4）
+cargo test -p trading-exchange --test conformance   # 交易所接口契约
+cargo test -p trading-service --test api            # REST 接口级契约（33，ctp 时 34）
+cargo test -p trading-service --test south_ws       # 南向 WS 协议契约
+cargo test -p trading-service --test persistence    # 持久化往返
+cargo test -p trading-service --test properties     # 服务层 L1 属性测试
+cargo test -p trading-models  --test properties     # 领域模型 L1 属性测试
+
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+# CTP 模拟器是独立嵌套 workspace（自带 Cargo.lock/target，不在根 workspace 测试集内）
+cd third_party/ctp-mock && cargo test --workspace
 ```
+
+CTP 联调 / 历史 tick 回放需先构建模拟器：`scripts/build-ctp-mock.sh`。
 
 ## 贡献
 
@@ -253,6 +317,14 @@ CSV 异步落盘、重启恢复、账户热加载、管理 REST、盯盘规则�
 企业微信通知（开平仓播报/人工介入告警）。
 
 进行中/留待后续：历史跨日数据查询接口、更多产品类型（现货余额端点等）、REST 校验补全与错误码细分。
+
+---
+
+## 免责声明
+
+本项目是一套可对接真实交易所并执行实盘交易的系统，**不构成投资建议，不对
+任何交易盈亏负责**。接入真实资金前请以最小仓位充分验证，并妥善备份密钥。
+完整条款见 [DISCLAIMER.md](DISCLAIMER.md)。
 
 ---
 

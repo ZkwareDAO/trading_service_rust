@@ -15,7 +15,7 @@ use crate::service::{
 };
 use crate::state::AppState;
 
-/// `POST /api/v1/orders` 请求体（文档 §4.4）。
+/// `POST /api/v1/orders` 请求体。
 ///
 /// Decimal 字段直接收数字或字符串（serde 经 rust_decimal 字符串/数字反序列化）；
 /// REST 无 client_order_id/signal_id 字段——cid 服务端生成。
@@ -214,7 +214,7 @@ mod tests {
 
     /// 起带一个 binance 账户的应用，返回 router。
     async fn app() -> Router {
-        let app = app_with_accounts("0,test_binance,binance,K,s,,one_way,0,0,0,0\n").await;
+        let app = app_with_accounts("0,test_binance,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n").await;
         crate::api::router().with_state(app.state.clone())
     }
 

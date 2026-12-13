@@ -1,24 +1,32 @@
-//! 宿主侧行情兴趣供给：读 TradingStore（活跃仓位 ∪ 规则涉及标的），
+//! 宿主侧行情兴趣供给：读 TradingStore（活跃仓位 ∪ 规则涉及标的 ∪ 下单预热登记），
 //! 给出当前需要订阅的标的键。市场 worker 只取属于自身 venue/kind 的部分。
 //!
 //! 规则涉及标的同时计入**条件标的**与**动作（开/平仓）标的**：
 //! new rule 的两者可能是不同标的。
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use trading_exchange::port::{InterestKey, MarketInterest};
+use trading_exchange::quote_demand::QuoteDemand;
 use trading_models::{InstrumentType, MarketKind, Position, Venue, WatchRule, WatchRuleType};
 use trading_store::{PositionRepo, RuleRepo};
 
-/// 宿主兴趣供给（持有仓位/规则仓储句柄）。
+/// 宿主兴趣供给（持有仓位/规则仓储句柄与下单预热登记表）。
 pub struct MarketInterests {
     positions: PositionRepo,
     rules: RuleRepo,
+    /// 下单预热登记（CTP 首单无持仓/无规则前，先临时并入兴趣使其被订阅）。
+    quote_demand: Arc<QuoteDemand>,
 }
 
 impl MarketInterests {
-    pub fn new(positions: PositionRepo, rules: RuleRepo) -> Self {
-        Self { positions, rules }
+    pub fn new(positions: PositionRepo, rules: RuleRepo, quote_demand: Arc<QuoteDemand>) -> Self {
+        Self {
+            positions,
+            rules,
+            quote_demand,
+        }
     }
 }
 
@@ -29,6 +37,7 @@ fn venue_of(exchange: &str, itype: InstrumentType) -> Option<(Venue, MarketKind)
         ("binance", InstrumentType::Futures) => Some((Venue::BinanceFutures, MarketKind::Futures)),
         ("binance", InstrumentType::Spot) => Some((Venue::BinanceSpot, MarketKind::Spot)),
         ("hyperliquid", InstrumentType::Futures) => Some((Venue::Hyperliquid, MarketKind::Futures)),
+        ("ctp", InstrumentType::Futures) => Some((Venue::Ctp, MarketKind::Futures)),
         _ => None,
     }
 }
@@ -62,6 +71,22 @@ impl MarketInterest for MarketInterests {
         // 2) 未终止（active/pending/in_use）规则的条件标的 ∪ 动作标的。
         for r in self.rules.list_non_retired() {
             collect_rule(&r, &mut seen, &mut out, &mut push);
+        }
+
+        // 3) 下单预热登记：CTP 首单标的在成交/建规则前无持仓无规则，
+        //    借这里临时并入兴趣，使 MD 线程订阅并写入盘口（TTL 到期自动退订）。
+        let demanded = self.quote_demand.instruments();
+        if !demanded.is_empty() {
+            tracing::debug!(count = demanded.len(), ?demanded, "行情兴趣：下单预热登记");
+        }
+        for symbol in demanded {
+            push(
+                &mut seen,
+                &mut out,
+                Venue::Ctp,
+                MarketKind::Futures,
+                &symbol,
+            );
         }
 
         // 取完并集后做一道「按本所形状」的过滤：剔除被错挂到本所的其它所符号
@@ -125,6 +150,8 @@ fn is_native_symbol(venue: Venue, kind: MarketKind, symbol: &str) -> bool {
         // Hyperliquid：原生为裸币名（BTC）。USDT 后缀属币安符号→异常；
         // USDC 后缀（内部统一名）与裸币放行，宁可保留也不误删；空符号异常。
         (Venue::Hyperliquid, MarketKind::Futures) => !s.is_empty() && !s.ends_with("USDT"),
+        // CTP：合约号字母数字组合（rb2510 / IF2412），无分隔符约束，放行非空即可。
+        (Venue::Ctp, MarketKind::Futures) => !s.is_empty(),
         // binance / 未知所：默认放行。
         _ => true,
     }
@@ -170,17 +197,19 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// 内存 store 中注册仓位/规则表，返回兴趣供给与两个 repo。
-    fn harness() -> (MarketInterests, PositionRepo, RuleRepo) {
+    /// 内存 store 中注册仓位/规则表，返回兴趣供给、两个 repo 与共享预热登记表。
+    fn harness() -> (MarketInterests, PositionRepo, RuleRepo, Arc<QuoteDemand>) {
         let store = store_core::Store::new(Arc::new(store_core::SystemClock));
         let pos_table = store.register::<Position>().unwrap();
         let rule_table = store.register::<WatchRule>().unwrap();
         let positions = PositionRepo::new(pos_table);
         let rules = RuleRepo::new(rule_table);
+        let demand = Arc::new(QuoteDemand::default());
         (
-            MarketInterests::new(positions.clone(), rules.clone()),
+            MarketInterests::new(positions.clone(), rules.clone(), Arc::clone(&demand)),
             positions,
             rules,
+            demand,
         )
     }
 
@@ -310,7 +339,7 @@ mod tests {
 
     #[test]
     fn deribit_interests_drop_foreign_but_keep_action_and_native_condition() {
-        let (supply, _pos, rules) = harness();
+        let (supply, _pos, rules, _demand) = harness();
         // 动作标的 + 合法跨标的条件。
         rules
             .insert(deribit_rule(
@@ -345,7 +374,7 @@ mod tests {
 
     #[test]
     fn hl_interests_drop_foreign_and_binance_subscriptions_remain() {
-        let (supply, _pos, rules) = harness();
+        let (supply, _pos, rules, _demand) = harness();
         rules.insert(hl_rule("BTC", Some("BTCUSDT"))).unwrap();
 
         // binance 同所条件回归：动作/条件均应保留。
@@ -380,5 +409,40 @@ mod tests {
             MarketKind::Futures,
             "BTCUSDT"
         ));
+    }
+
+    // ---- 5) 下单预热登记并入兴趣并集 ----
+
+    #[test]
+    fn quote_demand_joins_ctp_interests_and_dedups_with_rules() {
+        let (supply, _pos, rules, demand) = harness();
+        // 规则已覆盖 cu2701；预热登记 rb2705（首单无持仓/无规则）与 cu2701（重复）。
+        let mut r = WatchRule::new_open(
+            3,
+            0,
+            "ctp",
+            "cu2701",
+            InstrumentType::Futures,
+            Side::Buy,
+            OrderType::Limit,
+            dec("70000"),
+            dec("1"),
+            1,
+        );
+        r.condition_kind = WatchConditionKind::Price;
+        rules.insert(r).unwrap();
+        demand.register("rb2705");
+        demand.register("cu2701");
+
+        let keys = supply.interests();
+        // 预热标的出现（CTP 期货），且与规则来源去重只保留一条。
+        assert!(has(&keys, Venue::Ctp, MarketKind::Futures, "rb2705"));
+        let cu_count = keys
+            .iter()
+            .filter(|k| {
+                k.venue == Venue::Ctp && k.kind == MarketKind::Futures && k.symbol == "cu2701"
+            })
+            .count();
+        assert_eq!(cu_count, 1, "规则 ∪ 预热必须去重");
     }
 }

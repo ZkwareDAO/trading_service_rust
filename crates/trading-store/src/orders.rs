@@ -217,6 +217,45 @@ impl OrderRepo {
         self.get_required(client_order_id)
     }
 
+    /// 交易所已明确终态、但 [`Self::apply_event`] 因成交量差一个精度单位把
+    /// FILLED 降级为 PARTIAL 时，由 REST 对账路径强制收敛到交易所终态并软删。
+    ///
+    /// * 成交量保持真实值（绝不补成委托量）；
+    /// * 已是终态则幂等返回；
+    /// * 软删后退出 `list_active`，避免对账无限重试。
+    pub fn force_terminal(
+        &self,
+        client_order_id: &str,
+        status: OrderStatus,
+    ) -> Result<Order, OrderRepoError> {
+        debug_assert!(status.is_terminal(), "force_terminal 只接受终态");
+        let current = self.get_required(client_order_id)?;
+        if current.status.is_terminal() {
+            return Ok(current);
+        }
+        let id = current.id;
+        self.table.update(id, |o| {
+            if o.status.is_terminal() {
+                return;
+            }
+            if o.filled_quantity < o.order_quantity {
+                tracing::warn!(
+                    client_order_id = %o.client_order_id,
+                    order_quantity = %o.order_quantity,
+                    filled_quantity = %o.filled_quantity,
+                    status = ?status,
+                    "交易所已明确终态但成交量不足，强制收敛（成交量保持真实值）"
+                );
+            }
+            o.status = status;
+            o.exchange_update_time = store_core::SystemClock::now_ms();
+            Self::apply_terminal_lifecycle(o);
+        })?;
+        let updated = self.get_required(client_order_id)?;
+        self.release_signal_if_terminal(&updated);
+        Ok(updated)
+    }
+
     /// 回写"实际挂出的委托要素"（如 deribit 把市价开仓转成限价漂移单）：
     /// 仅在非终结态（PLACING/NEW）单上更新类型/价/量；终态单不回退、原样返回。
     /// 任一字段为 None 表示该要素未被改写、保留现值。
@@ -292,6 +331,46 @@ impl OrderRepo {
         Ok(updated)
     }
 
+    /// cid miss 时的回查 fallback（各所通用）：按交易所侧单号定位本地 cid。
+    ///
+    /// 场景：柜台回报可能只带交易所侧标识——CTP 重启后内存映射丢失，
+    /// 事件 cid=OrderRef，而订单行受理时已落 `exchange_order_id`。
+    /// Binance 等事件恒带正确 cid，本方法不会被触达。
+    ///
+    /// 守卫：命中必须**唯一**，否则返回 None（宁可孤儿不可错配）；
+    /// cid 本可直接命中的行不参与（正常路径不受影响）。
+    pub fn resolve_cid_by_exchange_id(
+        &self,
+        ev_client_order_id: &str,
+        ev_exchange_order_id: Option<&str>,
+    ) -> Option<String> {
+        // 终态订单会被软删（本项目唯一软删规则点），而迟到的终态回报
+        // 恰是重启恢复的目标场景——必须查 including_deleted。
+        let hits: Vec<String> = self
+            .table
+            .list_including_deleted()
+            .into_iter()
+            .filter(|o| o.client_order_id != ev_client_order_id)
+            .filter(|o| {
+                o.exchange_order_id.as_deref() == Some(ev_client_order_id)
+                    || ev_exchange_order_id
+                        .is_some_and(|x| o.exchange_order_id.as_deref() == Some(x))
+            })
+            .map(|o| o.client_order_id)
+            .collect();
+        if hits.len() == 1 {
+            hits.into_iter().next()
+        } else {
+            if hits.len() > 1 {
+                tracing::warn!(
+                    count = hits.len(),
+                    "exchange_order_id 回查命中多行，拒绝改写"
+                );
+            }
+            None
+        }
+    }
+
     /// 应用北向订单回报（定点推进，禁浮点）。终结态订单收到回报报错。
     pub fn apply_event(&self, ev: &OrderEventInput) -> Result<Order, OrderRepoError> {
         let current = self.get_required(&ev.client_order_id)?;
@@ -342,7 +421,15 @@ impl OrderRepo {
                 }
                 OrderStatus::Partial => OrderStatus::Partial,
                 // 回报 FILLED 但成交量不足（超仓等）：如实标 PARTIAL。
-                OrderStatus::Filled => OrderStatus::Partial,
+                OrderStatus::Filled => {
+                    tracing::debug!(
+                        client_order_id = %o.client_order_id,
+                        order_quantity = %order_qty,
+                        filled_quantity = %o.filled_quantity,
+                        "FILLED 回报成交量不足，降级 PARTIAL"
+                    );
+                    OrderStatus::Partial
+                }
                 other => other,
             };
             // 与状态变更同锁收口：归一化后若为终态即软删（唯一软删规则点）。
@@ -721,5 +808,110 @@ mod tests {
         let repo = OrderRepo::new(table);
         assert_eq!(repo.get_by_cid(&cid).unwrap().account_id, 3);
         assert_eq!(repo.list_active().len(), 1);
+    }
+
+    // ---- cid miss 回查 fallback（各所通用；CTP 重启恢复的关键路径）----
+
+    fn cid(n: u64) -> String {
+        format!("0x{n:032x}")
+    }
+
+    fn order_with(cid: &str, exchange_order_id: Option<&str>) -> Order {
+        let mut o = Order::new(1, cid.to_string(), "binance", "BTCUSDT", Side::Buy);
+        o.exchange_order_id = exchange_order_id.map(str::to_string);
+        o.order_quantity = rust_decimal::Decimal::new(1, 0);
+        o
+    }
+
+    #[test]
+    fn resolve_by_exchange_id_hits_accept_stamp() {
+        // Arrange：订单行受理时已落 exchange_order_id=OrderRef（CTP 重启场景：
+        // 内存映射丢失，回报 cid=OrderRef，须按行内记录回查）。
+        let repo = repo();
+        repo.insert(order_with(&cid(1), Some("17"))).unwrap();
+
+        // Act：回报只带 cid="17"（OrderRef），本地 cid 是 0x…01。
+        let got = repo.resolve_cid_by_exchange_id("17", None);
+
+        // Assert：回查命中本地 cid。
+        assert_eq!(got.as_deref(), Some(cid(1).as_str()));
+    }
+
+    #[test]
+    fn resolve_by_event_exchange_order_id() {
+        // Arrange：行内已是 OrderSysID（首回报后升级）；事件自带同一单号。
+        let repo = repo();
+        repo.insert(order_with(&cid(2), Some("9001"))).unwrap();
+
+        // Act / Assert：事件 exchange_order_id 命中。
+        let got = repo.resolve_cid_by_exchange_id("0xother", Some("9001"));
+        assert_eq!(got.as_deref(), Some(cid(2).as_str()));
+    }
+
+    #[test]
+    fn resolve_requires_unique_match() {
+        // Arrange：两行同 exchange_order_id（异常数据）——宁可孤儿不可错配。
+        let repo = repo();
+        repo.insert(order_with(&cid(3), Some("17"))).unwrap();
+        repo.insert(order_with(&cid(4), Some("17"))).unwrap();
+
+        // Act / Assert：命中不唯一 → None（维持丢弃语义）。
+        assert!(repo.resolve_cid_by_exchange_id("17", None).is_none());
+    }
+
+    #[test]
+    fn resolve_skips_rows_whose_cid_already_hits() {
+        // Arrange：cid 本可直接命中的行不走 fallback（正常路径不受影响）。
+        let repo = repo();
+        repo.insert(order_with(&cid(5), Some("9001"))).unwrap();
+
+        // Act：ev.client_order_id 就是该行 cid。
+        let got = repo.resolve_cid_by_exchange_id(&cid(5), None);
+
+        // Assert：fallback 返回 None（调用方首查已命中，不需要改写）。
+        assert!(got.is_none());
+    }
+
+    // ---- force_terminal：交易所明确终态但成交量差一个精度单位 ----
+
+    #[test]
+    fn force_terminal_converges_short_filled_partial_keeping_true_quantity() {
+        let repo = repo();
+        let cid = seed(&repo); // order_quantity = 2
+                               // 交易所回报 FILLED 但只成交 1 → 状态机降级 PARTIAL。
+        let partial = repo
+            .apply_event(&event(
+                &cid,
+                Some(OrderStatus::Filled),
+                Some(80_000),
+                Some(1),
+            ))
+            .unwrap();
+        assert_eq!(partial.status, OrderStatus::Partial);
+
+        // 对账路径强制收敛到交易所终态：成交量保持 1，软删退出活动集合。
+        let forced = repo.force_terminal(&cid, OrderStatus::Filled).unwrap();
+        assert_eq!(forced.status, OrderStatus::Filled);
+        assert_eq!(forced.filled_quantity, Decimal::from(1));
+        assert!(forced.deleted);
+        assert!(repo.list_active().is_empty());
+    }
+
+    #[test]
+    fn force_terminal_is_idempotent_on_terminal_order() {
+        let repo = repo();
+        let cid = seed(&repo);
+        repo.apply_event(&event(
+            &cid,
+            Some(OrderStatus::Filled),
+            Some(80_000),
+            Some(2),
+        ))
+        .unwrap();
+
+        // 已终态再强制收敛：幂等返回，不报错、不改状态。
+        let again = repo.force_terminal(&cid, OrderStatus::Canceled).unwrap();
+        assert_eq!(again.status, OrderStatus::Filled);
+        assert!(again.deleted);
     }
 }

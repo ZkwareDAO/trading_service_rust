@@ -202,10 +202,30 @@ impl RuleEngine {
         Some(total)
     }
 
-    /// 按 position_id 取活跃持仓快照。
-    fn find_position(&self, position_id: u64) -> Option<Position> {
-        // 按主键直取（O(1)）；get 自动过滤已软删行，语义与“list_active 再找 id”一致。
-        self.positions.get_active(position_id)
+    /// 按规则绑定的 position_id 取活跃持仓快照，并校验账户归属。
+    ///
+    /// 规则/仓位 id 都是可回收的裸数字：position_id 复用后可能指向别的账户的
+    /// 仓位。不匹配时按"绑定失效"返回 None，由调用方走现有 retire 分支，
+    /// 避免规则去读/平别的账户仓位。
+    fn find_position(&self, rule: &WatchRule) -> Option<Position> {
+        // 按主键直取（O(1)）；get 自动过滤已软删行。
+        let position = self.positions.get_active(rule.position_id)?;
+        // 规则账户未知（尚未热加载）是暂时状态：保留现有"跳过、不 retire"语义；
+        // 只有账户可解析时，才把归属不一致判定为 id 复用/绑定失效。
+        // 仅在账户不一致（罕见）时才解析账户，避免热路径上的无谓分配。
+        if position.account_id != rule.account_id
+            && self.accounts.account_by_id(rule.account_id).is_some()
+        {
+            tracing::warn!(
+                rule_id = rule.id,
+                rule_account = rule.account_id,
+                position_id = rule.position_id,
+                position_account = position.account_id,
+                "规则绑定仓位归属账户不匹配，按绑定失效处理"
+            );
+            return None;
+        }
+        Some(position)
     }
 
     /// new 规则现金口径：未给 quantity、给了 order_cash 时，按命中瞬间的
@@ -229,7 +249,16 @@ impl RuleEngine {
             limit_price,
         )
         .ok_or_else(|| "order_cash 换算失败：缺少可用参考价（行情未就绪）".to_string())?;
-        let quantity = crate::cashqty::cash_to_quantity(rule.order_cash, ref_price)
+        // 规则引擎不持有 OrderRuleTable：规格只取自 provider 静态目录（CTP 乘数/
+        // 整数手）；其余所缺省乘数 1，维持原口径。CTP 未预热时 fail-closed。
+        let spec = crate::cashqty::resolve_spec(
+            None,
+            self.registry
+                .contract_spec(&rule.exchange, &rule.instrument),
+            self.registry.requires_contract_multiplier(&rule.exchange),
+        )
+        .map_err(|e| format!("order_cash 换算失败：{e}"))?;
+        let quantity = crate::cashqty::cash_to_quantity(rule.order_cash, ref_price, &spec)
             .ok_or_else(|| "order_cash 换算出的数量非正".to_string())?;
         let mut resolved = rule.clone();
         resolved.quantity = quantity;
@@ -308,7 +337,7 @@ impl RuleEngine {
                 // new 的 pending 规则 position_id 可合法为 0，不能误杀。
                 continue;
             }
-            if self.find_position(rule.position_id).is_none() {
+            if self.find_position(&rule).is_none() {
                 tracing::info!(
                     rule_id = rule.id,
                     position_id = rule.position_id,
@@ -333,7 +362,7 @@ impl RuleEngine {
             //   链式 new 规则可携带「信号仓位」id（如被激活后按该仓位 roi 决定是否开仓），
             //   该仓位只提供指标上下文，new 命中后的下单要素仍全部取规则行。
             let position = match rule.rule_type {
-                WatchRuleType::Risk => match self.find_position(rule.position_id) {
+                WatchRuleType::Risk => match self.find_position(&rule) {
                     Some(p) => Some(p),
                     None => {
                         tracing::info!(
@@ -347,7 +376,7 @@ impl RuleEngine {
                         continue;
                     }
                 },
-                WatchRuleType::New => self.find_position(rule.position_id),
+                WatchRuleType::New => self.find_position(&rule),
             };
             let account_id = rule.account_id;
             // 指标上下文与跨标的查询作用域一并按 position 取：
@@ -490,15 +519,47 @@ impl RuleEngine {
             tracing::info!(cid = %order.client_order_id, reason, "REST 兜底：策略单终态已收敛");
             return;
         }
-        match self.rules.retire(order.rule_id) {
-            Ok(()) => tracing::info!(
-                cid = %order.client_order_id, rule_id = order.rule_id, reason,
-                "REST 兜底：终态已收敛、规则 retired"
-            ),
-            Err(e) => tracing::warn!(
-                rule_id = order.rule_id, cid = %order.client_order_id, error = %e, reason,
-                "REST 兜底收敛后 retire 规则失败"
-            ),
+        // 归属校验与 WS 路径统一收口，防止 rule_id 复用误杀新规则。
+        crate::rules::retire_rule_for_order(&self.rules, order, reason);
+    }
+
+    /// 交易所已明确终态、但本地被 `apply_event` 降级为 PARTIAL 时强制收敛；
+    /// 已是终态原样返回。返回 None 表示强制收敛失败（下轮重试）。
+    fn converge_terminal(
+        &self,
+        order: &Order,
+        updated: Order,
+        exchange_status: OrderStatus,
+        account_name: &str,
+    ) -> Option<Order> {
+        if updated.status.is_terminal() {
+            return Some(updated);
+        }
+        match self
+            .orders
+            .force_terminal(&order.client_order_id, exchange_status)
+        {
+            Ok(forced) => {
+                tracing::warn!(
+                    cid = %order.client_order_id,
+                    rule_id = order.rule_id,
+                    account = account_name,
+                    local_status = ?updated.status,
+                    exchange_status = ?exchange_status,
+                    filled = %updated.filled_quantity,
+                    order_qty = %updated.order_quantity,
+                    "REST 兜底：交易所终态但本地被降级，强制收敛"
+                );
+                Some(forced)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    cid = %order.client_order_id,
+                    error = %e,
+                    "REST 兜底：强制收敛失败，下轮重试"
+                );
+                None
+            }
         }
     }
 
@@ -539,8 +600,13 @@ impl RuleEngine {
                         tracing::warn!(cid = %order.client_order_id, error = %e, "REST 兜底：查无收敛 REJECTED 失败");
                         continue;
                     }
+                    // retire 判定要求订单已终态：取收敛后的行，而非收敛前快照。
+                    let converged_order = self
+                        .orders
+                        .peek_by_cid(&order.client_order_id)
+                        .unwrap_or_else(|| order.clone());
                     self.retire_after_converged(
-                        &order,
+                        &converged_order,
                         &format!("查无且过宽限({age}ms)，收敛 REJECTED"),
                     );
                     converged += 1;
@@ -563,12 +629,23 @@ impl RuleEngine {
                     };
                     match self.orders.apply_event(&input) {
                         Ok(updated) => {
+                            // 交易所已明确终态，但 apply_event 可能因成交量差一个
+                            // 精度单位把 FILLED 降级为 PARTIAL；以交易所终态强制收敛，
+                            // 否则该单永远非终态、每分钟重试（HL 订单 2096 事故）。
+                            let Some(updated) = self.converge_terminal(
+                                &order,
+                                updated,
+                                state.status,
+                                &account.name,
+                            ) else {
+                                continue;
+                            };
                             // 成交通知（纯通知、fire-and-forget），与 WS 回报同一收口。
                             if let Some(notify) = &self.notify {
                                 notify.on_order_filled(&updated);
                             }
                             self.retire_after_converged(
-                                &order,
+                                &updated,
                                 &format!("查到终态 {:?}", state.status),
                             );
                             converged += 1;
@@ -601,7 +678,9 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use std::sync::Mutex;
-    use trading_exchange::api::OrderState;
+    use trading_exchange::api::{ExchangeApi, OrderState, PlaceDefer};
+    use trading_exchange::provider::VenueProvider;
+    use trading_exchange::registry::ExchangeRegistry;
     use trading_models::{
         Instrument, OrderStatus, OrderType, Side, WatchConditionKind, WatchRule, WatchRuleAction,
         WatchRuleStatus,
@@ -615,11 +694,60 @@ mod tests {
     struct FixedAccounts;
     impl RuleAccountLookup for FixedAccounts {
         fn account_by_id(&self, id: u64) -> Option<RuleAccount> {
-            (id == 7).then(|| RuleAccount {
-                name: "alice".to_string(),
+            // 7=alice、8=bob（P3a 跨账户测试需要一个"已知但不同"的账户）；
+            // 其余（如 999）视为未知账户，用于热加载场景。
+            let name = match id {
+                7 => "alice",
+                8 => "bob",
+                _ => return None,
+            };
+            Some(RuleAccount {
+                name: name.to_string(),
                 is_testnet: false,
                 position_mode: trading_models::PositionMode::OneWay,
             })
+        }
+    }
+
+    /// 仅提供合约静态规格的桩 provider（模拟各所 provider 的 contract_spec 钩子）。
+    ///
+    /// `exchange` 决定匹配的交易所名（CTP / Deribit）；`requires` 模拟 CTP
+    /// 的 fail-closed（Deribit 保持 false，缺规格回退乘数 1）。
+    struct SpecProvider {
+        exchange: &'static str,
+        multiplier: Option<Decimal>,
+        lot_step: Option<Decimal>,
+        requires: bool,
+    }
+
+    impl VenueProvider for SpecProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == self.exchange
+        }
+
+        fn contract_spec(
+            &self,
+            _exchange: &str,
+            _instrument: &str,
+        ) -> Option<trading_exchange::api::ContractSpec> {
+            self.multiplier
+                .map(|multiplier| trading_exchange::api::ContractSpec {
+                    multiplier,
+                    lot_step: self.lot_step,
+                })
+        }
+
+        fn requires_contract_multiplier(&self) -> bool {
+            self.requires
+        }
+
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            anyhow::bail!("规格桩不提供下单主体")
         }
     }
 
@@ -663,12 +791,16 @@ mod tests {
     }
 
     /// 测试用空注册表：无 provider → prepare_placement 对任意交易所透传（预检不变）。
-    fn empty_registry() -> Arc<trading_exchange::registry::ExchangeRegistry> {
-        Arc::new(trading_exchange::registry::ExchangeRegistry::from_providers(vec![]))
+    fn empty_registry() -> Arc<ExchangeRegistry> {
+        Arc::new(ExchangeRegistry::from_providers(vec![]))
     }
 
     impl Harness {
         fn new(reject: bool) -> Self {
+            Self::with_registry(reject, empty_registry())
+        }
+
+        fn with_registry(reject: bool, registry: Arc<ExchangeRegistry>) -> Self {
             let store = standalone();
             let orders = OrderRepo::new(store.table::<trading_models::Order>().unwrap());
             let positions = PositionRepo::new(store.table::<trading_models::Position>().unwrap());
@@ -686,7 +818,7 @@ mod tests {
                 Arc::clone(&quotes),
                 Arc::new(FixedAccounts),
                 placer.clone(),
-                empty_registry(),
+                registry,
             );
             Self {
                 engine,
@@ -728,6 +860,7 @@ mod tests {
                 dec(value),
                 WatchRuleAction::UseSelf,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -800,6 +933,7 @@ mod tests {
                     dec("90000"),
                     WatchRuleAction::UseSelf,
                     OrderType::Market,
+                    Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                     Decimal::ZERO,
                     Decimal::ONE,
                 );
@@ -819,6 +953,7 @@ mod tests {
                 dec("0.12"),
                 WatchRuleAction::ActivateRule { rule_id: target.id },
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -940,6 +1075,186 @@ mod tests {
         assert_eq!(order.rule_id, rule.id);
     }
 
+    /// 构造 CTP 现金口径 new 规则：市价买 rb2601、cash=30000、价格>=0 即命中。
+    fn ctp_cash_rule(h: &Harness) -> WatchRule {
+        h.rules
+            .insert({
+                let mut r = WatchRule::new_open(
+                    7,
+                    0,
+                    "ctp",
+                    "rb2601",
+                    InstrumentType::Futures,
+                    Side::Buy,
+                    OrderType::Market,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    1,
+                );
+                r.order_cash = dec("30000");
+                r.condition_kind = WatchConditionKind::Price;
+                r.condition_instrument = Some("rb2601".to_string());
+                r.operator = ">=".to_string();
+                r.value = Decimal::ZERO;
+                r
+            })
+            .unwrap()
+    }
+
+    /// 为 rb2601 写入 mark=3000 行情（市价买参考价）。
+    fn seed_rb_mark(h: &Harness) {
+        h.quotes.apply(
+            &Instrument::new(Venue::Ctp, MarketKind::Futures, "rb2601"),
+            trading_core::quote::QuoteUpdate {
+                mark: Some(dec("3000")),
+                ts_recv_ms: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// new 规则现金口径计入 provider 乘数：30000 ÷ (3000×10) = 1 手。
+    #[tokio::test]
+    async fn new_rule_with_order_cash_accounts_contract_multiplier() {
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            SpecProvider {
+                exchange: "ctp",
+                multiplier: Some(Decimal::from(10)),
+                lot_step: Some(Decimal::ONE),
+                requires: true,
+            },
+        )]));
+        let h = Harness::with_registry(false, registry);
+        let rule = ctp_cash_rule(&h);
+        seed_rb_mark(&h);
+        assert_eq!(h.engine.run_scan().await.fired, 1);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        assert_eq!(order.order_quantity, dec("1"));
+        assert_eq!(order.rule_id, rule.id);
+    }
+
+    /// provider 要求乘数但未预热：本轮跳过、不起单、规则保持 active 待下轮重试。
+    #[tokio::test]
+    async fn new_rule_cash_order_skips_when_multiplier_missing() {
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            SpecProvider {
+                exchange: "ctp",
+                multiplier: None,
+                lot_step: Some(Decimal::ONE),
+                requires: true,
+            },
+        )]));
+        let h = Harness::with_registry(false, registry);
+        let rule = ctp_cash_rule(&h);
+        seed_rb_mark(&h);
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.fired, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(h.sent().is_empty());
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active
+        );
+    }
+
+    const ETH_OPTION: &str = "ETH-27DEC26-3000-C";
+
+    /// 构造 Deribit 期权现金口径 new 规则：市价买、cash 由调用方指定、价格>=0 即命中。
+    fn deribit_option_cash_rule(h: &Harness, cash: &str) -> WatchRule {
+        h.rules
+            .insert({
+                let mut r = WatchRule::new_open(
+                    7,
+                    0,
+                    "deribit",
+                    ETH_OPTION,
+                    InstrumentType::Option,
+                    Side::Buy,
+                    OrderType::Market,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    1,
+                );
+                r.order_cash = dec(cash);
+                r.condition_kind = WatchConditionKind::Price;
+                r.condition_instrument = Some(ETH_OPTION.to_string());
+                r.operator = ">=".to_string();
+                r.value = Decimal::ZERO;
+                r
+            })
+            .unwrap()
+    }
+
+    /// 为 ETH 期权写入 mark 行情（市价买参考价；盘口缺失时回退估值价）。
+    fn seed_eth_option_mark(h: &Harness, price: &str) {
+        h.quotes.apply(
+            &Instrument::new(Venue::Deribit, MarketKind::Option, ETH_OPTION),
+            trading_core::quote::QuoteUpdate {
+                mark: Some(dec(price)),
+                ts_recv_ms: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// 以 Deribit 规格桩装配引擎：`multiplier=None` 模拟规则行未就绪。
+    /// Deribit 已改为**要求乘数**（requires=true）：缺规格 fail-closed，
+    /// 本轮跳过不建单（宁可等规格预热，不下发未对齐数量）。
+    /// 步长取 0.5（非真实）以区分“按 provider 步长取整”与“硬编码”。
+    fn harness_with_deribit_spec(multiplier: Option<Decimal>) -> Harness {
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            SpecProvider {
+                exchange: "deribit",
+                multiplier,
+                lot_step: Some(dec("0.5")),
+                requires: true,
+            },
+        )]));
+        Harness::with_registry(false, registry)
+    }
+
+    /// deribit 期权现金口径计入 provider 规格（contract_size 实测=1）：
+    /// 1 ÷ (0.05×1) = 20 张，再按 0.5 步长对齐（20 已是整步）。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_accounts_contract_multiplier() {
+        let h = harness_with_deribit_spec(Some(dec("1")));
+        let rule = deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.05");
+        assert_eq!(h.engine.run_scan().await.fired, 1);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        assert_eq!(order.order_quantity, dec("20"));
+        assert_eq!(order.rule_id, rule.id);
+    }
+
+    /// 引擎路径按 qty_step 向下取整：1 ÷ (0.12×1) = 8.333… → 0.5 步长 → 8.0 张。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_rounds_to_qty_step() {
+        let h = harness_with_deribit_spec(Some(dec("1")));
+        deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.12");
+        assert_eq!(h.engine.run_scan().await.fired, 1);
+        let cid = h.sent()[0].0.clone();
+        let order = h.orders.get_by_cid(&cid).unwrap();
+        // 无步长截断会得到 8.33333333；硬编码 0.1 会得到 8.3；按步长 0.5 取整为 8.0。
+        assert_eq!(order.order_quantity, dec("8"));
+    }
+
+    /// provider 未给规格且 deribit 要求乘数：fail-closed —— 本轮跳过不建单
+    /// （规格预热后下轮自动重试），绝不按乘数 1 放大手数。
+    #[tokio::test]
+    async fn new_rule_deribit_option_cash_skips_when_spec_missing() {
+        let h = harness_with_deribit_spec(None);
+        deribit_option_cash_rule(&h, "1");
+        seed_eth_option_mark(&h, "0.05");
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.fired, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(h.sent().is_empty(), "缺规格不得建单");
+        assert!(h.orders.list_active().is_empty());
+    }
+
     #[tokio::test]
     async fn risk_rule_whose_position_gone_is_retired() {
         let h = Harness::new(false);
@@ -969,6 +1284,7 @@ mod tests {
             dec("0.05"),
             WatchRuleAction::UseSelf,
             OrderType::Market,
+            Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
             Decimal::ZERO,
             Decimal::ONE,
         );
@@ -997,6 +1313,7 @@ mod tests {
             dec("0.05"),
             WatchRuleAction::UseSelf,
             OrderType::Market,
+            Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
             Decimal::ZERO,
             Decimal::ONE,
         );
@@ -1025,6 +1342,7 @@ mod tests {
                 dec("0.1"),
                 WatchRuleAction::UseSelf,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -1059,6 +1377,7 @@ mod tests {
                 dec(value),
                 WatchRuleAction::UseSelf,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 if quantity.is_empty() {
                     Decimal::ZERO
                 } else {
@@ -1074,7 +1393,8 @@ mod tests {
     }
 
     /// 插入指定杠杆的 BTC 多仓，并用真实重估（revalued）设置入场价/标记价，
-    /// 使 Position.roi 为保证金口径（价格涨幅×杠杆），回读落库行。
+    /// 使 Position 带成本口径保证金（margin=cost/lev），roi 经 revalued 成为
+    /// 保证金口径收益率（pnl/margin = 价格涨幅×杠杆），回读落库行。
     fn seed_lev_position(
         h: &Harness,
         instrument: &str,
@@ -1087,6 +1407,7 @@ mod tests {
         p.quantity = dec(qty);
         p.pos_price = dec(entry);
         p.leverage = leverage;
+        p.margin = (dec(entry) * dec(qty)) / Decimal::from(leverage.max(1));
         p = p.revalued(dec(mark));
         h.positions
             .apply_diffs(trading_models::diff_positions(vec![p], vec![], 1))
@@ -1156,45 +1477,43 @@ mod tests {
         );
     }
 
-    // —— 用例③：roi > 0.001 按「价格涨跌幅」口径（Position.roi 已乘杠杆，判定再除杠杆）——
+    // —— 用例③：roi 规则按「保证金收益率」口径（Position.roi=pnl/占用保证金）——
     #[tokio::test]
-    async fn case3_roi_threshold_uses_price_movement_not_margin_roi() {
-        // 场景 A（关键反例）：价格涨 0.05%（60000→60030），价格 roi=0.0005（≤0.001），
-        // 但 3x 保证金 roi=0.0015（>0.001）——若误用保证金口径会误触发，正确口径不触发。
+    async fn case3_roi_threshold_uses_margin_roi() {
+        // 3x：价格涨 0.05%（60000→60030）→ 保证金 roi=0.0015。阈值 0.002 不触发。
         let h = Harness::new(false);
         let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "60030", 3);
-        let rule = roi_rule(&h, pos.id, ">", "0.001");
+        let rule = roi_rule(&h, pos.id, ">", "0.002");
         assert_eq!(h.engine.run_scan().await.fired, 0);
         assert_eq!(
             h.rules.get(rule.id).unwrap().status,
             WatchRuleStatus::Active
         );
 
-        // 场景 B：价格涨 0.1667%（>0.001）→ 触发全平。
+        // 同阈值 0.002：价格涨 0.1%（60000→60060）→ 保证金 roi=0.003 > 0.002 → 触发。
         let h = Harness::new(false);
-        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "60100", 3);
-        let _rule = roi_rule(&h, pos.id, ">", "0.001");
+        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "60060", 3);
+        let _rule = roi_rule(&h, pos.id, ">", "0.002");
         assert_eq!(h.engine.run_scan().await.fired, 1);
     }
 
-    // —— 用例④：roi < -0.003 全部平仓（亏损方向，同样是价格口径）——
+    // —— 用例④：负向保证金收益率全部平仓 ——
     #[tokio::test]
-    async fn case4_negative_roi_uses_price_movement() {
-        // 关键反例：价格跌 0.15%（60000→59910），价格 roi=-0.0015（>-0.003），
-        // 但 3x 保证金 roi=-0.0045（<-0.003）——保证金口径会误平，价格口径不平。
+    async fn case4_negative_margin_roi_closes() {
+        // 3x：价格跌 0.1%（60000→59940）→ 保证金 roi=-0.003（>-0.005），不触发。
         let h = Harness::new(false);
-        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "59910", 3);
-        let rule = roi_rule(&h, pos.id, "<", "-0.003");
+        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "59940", 3);
+        let rule = roi_rule(&h, pos.id, "<", "-0.005");
         assert_eq!(h.engine.run_scan().await.fired, 0);
         assert_eq!(
             h.rules.get(rule.id).unwrap().status,
             WatchRuleStatus::Active
         );
 
-        // 价格跌 0.4%（<-0.003）→ 触发。
+        // 价格跌 0.2%（→保证金 roi=-0.006 < -0.005）→ 触发。
         let h = Harness::new(false);
-        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "59760", 3);
-        let _rule = roi_rule(&h, pos.id, "<", "-0.003");
+        let pos = seed_lev_position(&h, "BTCUSDT", "0.01", "60000", "59880", 3);
+        let _rule = roi_rule(&h, pos.id, "<", "-0.005");
         assert_eq!(h.engine.run_scan().await.fired, 1);
     }
 
@@ -1218,6 +1537,7 @@ mod tests {
                     dec("0.05"),
                     WatchRuleAction::UseSelf,
                     OrderType::Market,
+                    Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                     Decimal::ZERO,
                     Decimal::ONE,
                 );
@@ -1274,6 +1594,7 @@ mod tests {
                 dec(value),
                 action,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -1299,6 +1620,7 @@ mod tests {
                 Decimal::ZERO,
                 WatchRuleAction::UseSelf,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -1351,6 +1673,7 @@ mod tests {
                 Decimal::ZERO,
                 WatchRuleAction::UseSelf,
                 OrderType::Market,
+                Decimal::ZERO, // risk 平仓限价：测试夹具沿用旧硬编码 ZERO
                 Decimal::ZERO,
                 Decimal::ONE,
             ))
@@ -1654,5 +1977,374 @@ mod tests {
         let order = h.orders.peek_by_cid(cid).unwrap();
         assert_eq!(order.status, OrderStatus::Rejected);
         assert!(order.deleted);
+    }
+
+    // —— P1：订单终态 retire 的归属校验 ——
+
+    /// 构造一笔引用该规则、指定账户/交易所的订单；默认订单晚于规则创建。
+    fn order_for_rule(rule: &WatchRule, account_id: u64, exchange: &str) -> Order {
+        let mut o = Order::new(
+            account_id,
+            format!("0x{:032x}", rule.id),
+            exchange,
+            "BTCUSDT",
+            Side::Buy,
+        );
+        o.rule_id = rule.id;
+        // helper 统一要求"订单已终态且 rule_id != 0"。
+        o.status = OrderStatus::Filled;
+        o.created_at = rule.created_at + 1;
+        o
+    }
+
+    #[test]
+    fn retire_rule_for_order_skips_cross_account() {
+        let h = Harness::new(false);
+        let rule = roi_rule(&h, 1, ">=", "0.1");
+        let order = order_for_rule(&rule, 8, "binance");
+        crate::rules::retire_rule_for_order(&h.rules, &order, "test");
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active,
+            "跨账户订单不得 retire 本账户规则"
+        );
+    }
+
+    #[test]
+    fn retire_rule_for_order_skips_rule_created_after_order() {
+        let h = Harness::new(false);
+        let rule = roi_rule(&h, 1, ">=", "0.1");
+        let mut order = order_for_rule(&rule, 7, "binance");
+        // 订单早于规则：说明 rule_id 是回收后复用的，不能 retire。
+        order.created_at = rule.created_at.saturating_sub(1);
+        crate::rules::retire_rule_for_order(&h.rules, &order, "test");
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active
+        );
+    }
+
+    #[test]
+    fn retire_rule_for_order_skips_exchange_mismatch() {
+        let h = Harness::new(false);
+        // 非空 exchange（new 规则形态）；risk 规则通常为空，空则跳过该校验。
+        let mut rule = WatchRule::new_risk(
+            7,
+            1,
+            WatchConditionKind::Roi,
+            None,
+            ">=",
+            dec("0.1"),
+            WatchRuleAction::UseSelf,
+            OrderType::Market,
+            Decimal::ZERO,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
+        rule.exchange = "ctp".to_string();
+        let rule = h.rules.insert(rule).unwrap();
+        let order = order_for_rule(&rule, 7, "binance");
+        crate::rules::retire_rule_for_order(&h.rules, &order, "test");
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active
+        );
+    }
+
+    #[test]
+    fn retire_rule_for_order_retires_matching_owner() {
+        let h = Harness::new(false);
+        let rule = roi_rule(&h, 1, ">=", "0.1");
+        let order = order_for_rule(&rule, 7, "binance");
+        crate::rules::retire_rule_for_order(&h.rules, &order, "test");
+        assert!(h.rules.get(rule.id).is_none());
+        assert_eq!(
+            h.rules.get_including_deleted(rule.id).unwrap().status,
+            WatchRuleStatus::Retired
+        );
+    }
+
+    // —— P2：交易所已终态但成交量差一个精度单位 → 强制收敛 ——
+
+    /// REST 查单口：交易所明确 FILLED，但成交量比委托量少一个精度单位。
+    /// `apply_event` 会因此把终态降级为 PARTIAL，订单永远不收敛。
+    struct ShortFilledQuerier {
+        cid: String,
+    }
+    #[async_trait]
+    impl RuleOrderQuerier for ShortFilledQuerier {
+        async fn query(&self, order: &Order, _account_name: &str) -> OrderLookup {
+            if order.client_order_id != self.cid {
+                return OrderLookup::Unavailable;
+            }
+            OrderLookup::Found(OrderState {
+                client_order_id: Some(order.client_order_id.clone()),
+                exchange_order_id: Some("EX-SHORT".into()),
+                instrument: order.instrument.clone(),
+                status: OrderStatus::Filled,
+                filled_quantity: order.order_quantity - dec("0.000005"),
+                average_price: Some(dec("60700")),
+                position_side: trading_exchange::api::OrderPositionSide::Both,
+                venue_extra: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_reconcile_forces_terminal_when_exchange_filled_but_quantity_short() {
+        let h = Harness::new(false);
+        let pos = seed_lev_position(&h, "BTCUSDT", "1", "60000", "60700", 3);
+        let rule = roi_rule(&h, pos.id, ">=", "0");
+        h.engine.run_scan().await;
+        let cid = h.sent()[0].0.clone();
+
+        let engine = RuleEngine::new(
+            h.rules.clone(),
+            h.orders.clone(),
+            h.positions.clone(),
+            Arc::clone(&h.quotes),
+            Arc::new(FixedAccounts),
+            h.placer.clone(),
+            empty_registry(),
+        )
+        .with_order_querier(Arc::new(ShortFilledQuerier { cid: cid.clone() }));
+
+        assert_eq!(engine.reconcile_terminal_orders().await, 1);
+        let order = h.orders.peek_by_cid(&cid).unwrap();
+        assert_eq!(
+            order.status,
+            OrderStatus::Filled,
+            "交易所已明确终态，不能被成交量降级卡在 PARTIAL"
+        );
+        assert!(order.deleted, "终态必须软删，退出对账集合");
+        assert!(
+            order.filled_quantity < order.order_quantity,
+            "成交量必须保持交易所回报的真实值，不得补成委托量"
+        );
+        assert_eq!(
+            h.rules.get_including_deleted(rule.id).unwrap().status,
+            WatchRuleStatus::Retired
+        );
+        // 已收敛：下一轮不再重试。
+        assert_eq!(engine.reconcile_terminal_orders().await, 0);
+    }
+
+    // —— P3a：规则绑定到别的账户仓位 → 按绑定失效 retire ——
+
+    #[tokio::test]
+    async fn risk_rule_bound_to_other_account_position_is_retired_without_action() {
+        let h = Harness::new(false);
+        let pos = seed_long_position(&h); // account 7
+                                          // 规则声明属于 account 8，却绑定 account 7 的仓位。
+        let rule = h
+            .rules
+            .insert(WatchRule::new_risk(
+                8,
+                pos.id,
+                WatchConditionKind::Roi,
+                None,
+                ">=",
+                dec("0.1"),
+                WatchRuleAction::UseSelf,
+                OrderType::Market,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ONE,
+            ))
+            .unwrap();
+
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.fired, 0, "跨账户仓位不得被评估/下单");
+        assert!(h.sent().is_empty());
+        assert_eq!(
+            h.rules.get_including_deleted(rule.id).unwrap().status,
+            WatchRuleStatus::Retired,
+            "绑定仓位归属不匹配应按绑定失效 retire"
+        );
+    }
+
+    /// 预检桩：按剩余次数返回 Defer，耗尽后透传；build_api 不参与扫描。
+    struct DeferProvider {
+        exchange: &'static str,
+        remaining: Mutex<usize>,
+        defer: PlaceDefer,
+    }
+
+    impl VenueProvider for DeferProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == self.exchange
+        }
+
+        fn prepare_placement(
+            &self,
+            _venue: &str,
+            request: PlaceOrderRequest,
+        ) -> Result<PlaceOrderRequest, PlaceDefer> {
+            let mut remaining = self.remaining.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                Err(self.defer.clone())
+            } else {
+                Ok(request)
+            }
+        }
+
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            anyhow::bail!("预检测试不需要 build_api")
+        }
+    }
+
+    fn defer_registry_for(
+        exchange: &'static str,
+        defer: PlaceDefer,
+        times: usize,
+    ) -> Arc<ExchangeRegistry> {
+        Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            DeferProvider {
+                exchange,
+                remaining: Mutex::new(times),
+                defer,
+            },
+        )]))
+    }
+
+    fn defer_registry(defer: PlaceDefer, times: usize) -> Arc<ExchangeRegistry> {
+        defer_registry_for("binance", defer, times)
+    }
+
+    #[tokio::test]
+    async fn data_not_ready_defers_without_claiming() {
+        // Arrange：仓位与规则命中，但预检报行情/规格未就绪。
+        let h = Harness::with_registry(false, defer_registry(PlaceDefer::DataNotReady, usize::MAX));
+        let pos = seed_long_position(&h);
+        let rule = roi_rule(&h, pos.id, ">=", "0.12");
+
+        // Act
+        let report = h.engine.run_scan().await;
+
+        // Assert：只记 deferred，不 claim、不落单、规则保持 active。
+        assert_eq!(
+            report,
+            ScanReport {
+                chained: 0,
+                fired: 0,
+                skipped: 0,
+                deferred: 1
+            }
+        );
+        assert!(h.sent().is_empty(), "预检未过不得下单");
+        assert!(h.orders.list_active().is_empty(), "预检未过不得落内存订单");
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active,
+            "规则必须保持 active 等下轮"
+        );
+    }
+
+    #[tokio::test]
+    async fn spread_defer_keeps_rule_active_then_recovers_next_scan() {
+        // Arrange：首轮价差过宽，次轮恢复。
+        let h = Harness::with_registry(
+            false,
+            defer_registry(
+                PlaceDefer::SpreadTooWide {
+                    instrument: "BTCUSDT".into(),
+                    bid: dec("100"),
+                    ask: dec("101"),
+                    spread: dec("1"),
+                    threshold: dec("0.5"),
+                },
+                1,
+            ),
+        );
+        let pos = seed_long_position(&h);
+        let rule = roi_rule(&h, pos.id, ">=", "0.12");
+
+        // Act 1：价差过宽 → defer。
+        let first = h.engine.run_scan().await;
+        assert_eq!(first.deferred, 1);
+        assert!(h.sent().is_empty());
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active
+        );
+
+        // Act 2：下一轮价差恢复 → 正常 claim 下单。
+        let second = h.engine.run_scan().await;
+        assert_eq!(second.fired, 1);
+        assert_eq!(h.sent().len(), 1);
+        assert_eq!(h.rules.get(rule.id).unwrap().status, WatchRuleStatus::InUse);
+    }
+
+    #[tokio::test]
+    async fn new_rule_with_missing_cross_position_stays_active() {
+        // 条件引用一个不存在的仓位：本轮不触发，也不能误按 0 判定。
+        let h = Harness::new(false);
+        let rule = h
+            .rules
+            .insert({
+                let mut r = WatchRule::new_open(
+                    7,
+                    0,
+                    "binance",
+                    "BTCUSDT",
+                    InstrumentType::Futures,
+                    Side::Buy,
+                    OrderType::Market,
+                    Decimal::ZERO,
+                    dec("1"),
+                    1,
+                );
+                r.condition_kind = WatchConditionKind::Position;
+                r.condition_instrument = Some("ETHUSDT".to_string());
+                // new-2 口径：关联仓位数量 > 0 才开仓；仓位不存在等价于 0，不触发。
+                r.operator = ">".to_string();
+                r.value = Decimal::ZERO;
+                r
+            })
+            .unwrap();
+
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.fired, 0);
+        assert!(h.sent().is_empty());
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active,
+            "条件数据缺失时规则保持 active"
+        );
+    }
+
+    #[tokio::test]
+    async fn risk_precheck_routes_by_bound_position_exchange_when_rule_exchange_blank() {
+        // risk 规则 exchange 留空：预检必须按绑定仓位的交易所（deribit）路由。
+        let h = Harness::with_registry(
+            false,
+            defer_registry_for("deribit", PlaceDefer::DataNotReady, usize::MAX),
+        );
+        let mut p = Position::new(7, "deribit", "BTC-27DEC24-100000-C", Side::Buy);
+        p.instrument_type = InstrumentType::Option;
+        p.quantity = dec("1");
+        p.current_price = dec("0.05");
+        p.pos_price = dec("0.05");
+        p.roi = dec("0.2");
+        h.positions
+            .apply_diffs(trading_models::diff_positions(vec![p], vec![], 1))
+            .unwrap();
+        let pos = h.positions.list_active()[0].clone();
+        let rule = roi_rule(&h, pos.id, ">=", "0.12");
+        assert!(rule.exchange.is_empty(), "risk 规则 exchange 设计为留空");
+
+        let report = h.engine.run_scan().await;
+        assert_eq!(report.deferred, 1, "应按 deribit provider 命中预检");
+        assert!(h.sent().is_empty());
+        assert_eq!(
+            h.rules.get(rule.id).unwrap().status,
+            WatchRuleStatus::Active
+        );
     }
 }

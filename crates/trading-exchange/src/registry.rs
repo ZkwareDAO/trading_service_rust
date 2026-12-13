@@ -19,12 +19,28 @@ use crate::xili::provider::XiliProvider;
 /// 已登记交易所套件的注册表（纯路由）。
 pub struct ExchangeRegistry {
     providers: Vec<Arc<dyn VenueProvider>>,
+    /// CTP provider 的具体类型句柄（规格刷新等 CTP 专属运维入口需要具体类型，
+    /// `dyn VenueProvider` 不暴露之）。仅 `builtin` 在启用 ctp 时登记；自定义
+    /// 装配（[`Self::from_providers`]）为 None。
+    #[cfg(feature = "ctp")]
+    ctp: Option<Arc<crate::ctp::provider::CtpProvider>>,
 }
 
 impl ExchangeRegistry {
     /// 由一组 provider 构造（测试与自定义装配用；生产装配见 [`Self::builtin`]）。
+    /// 不登记具体 CTP 句柄（[`Self::ctp_provider`] 返回 None）。
     pub fn from_providers(providers: Vec<Arc<dyn VenueProvider>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            #[cfg(feature = "ctp")]
+            ctp: None,
+        }
+    }
+
+    /// CTP provider 具体句柄（管理 API 规格刷新用）；未启用 ctp / 自定义装配返回 None。
+    #[cfg(feature = "ctp")]
+    pub fn ctp_provider(&self) -> Option<Arc<crate::ctp::provider::CtpProvider>> {
+        self.ctp.clone()
     }
 
     /// 生产装配：登记内置交易所套件。
@@ -40,10 +56,36 @@ impl ExchangeRegistry {
             crate::hyperliquid::provider::HyperliquidProvider::new(deps.clone()),
         );
         let binance: Arc<dyn VenueProvider> =
-            Arc::new(crate::binance::provider::BinanceProvider::new(deps));
-        let xili: Arc<dyn VenueProvider> = Arc::new(XiliProvider::new(endpoints, http));
+            Arc::new(crate::binance::provider::BinanceProvider::new(deps.clone()));
+        let xili: Arc<dyn VenueProvider> = Arc::new(XiliProvider::new(
+            endpoints,
+            http,
+            deps.persist_bar_sink.clone(),
+        ));
         // xili 排在前：同名端点名时本地模拟所优先（便于教学/联调覆盖）。
-        Self::from_providers(vec![xili, deribit, hyperliquid, binance])
+        let providers: Vec<Arc<dyn VenueProvider>> = vec![xili, deribit, hyperliquid, binance];
+        // 仅 ctp feature 下会向列表 push，故 mut 按 cfg 重绑定（无 ctp 构建避免 unused_mut）。
+        #[cfg(feature = "ctp")]
+        let mut providers = providers;
+
+        // CTP（feature="ctp"）：同步阻塞特例，.so/生产模式开关经 CtpConfig 注入。
+        // 具体类型同时存入注册表的 ctp 字段（管理 API 规格刷新 downcast-free 使用），
+        // 同一个 Arc 再以 trait 对象追加到路由列表末尾。
+        #[cfg(feature = "ctp")]
+        let ctp = {
+            let concrete = Arc::new(crate::ctp::provider::CtpProvider::new(
+                deps.clone(),
+                deps.ctp.clone(),
+            ));
+            providers.push(Arc::clone(&concrete) as Arc<dyn VenueProvider>);
+            Some(concrete)
+        };
+
+        Self {
+            providers,
+            #[cfg(feature = "ctp")]
+            ctp,
+        }
     }
 
     /// 已登记 provider 列表（供复合连接器使用）。
@@ -95,6 +137,21 @@ impl ExchangeRegistry {
         }
     }
 
+    /// 该所的合约静态规格（provider 同步纯内存读取）；未注册所返回 None。
+    pub fn contract_spec(
+        &self,
+        exchange: &str,
+        instrument: &str,
+    ) -> Option<crate::api::ContractSpec> {
+        self.provider(exchange)?.contract_spec(exchange, instrument)
+    }
+
+    /// 该所现金下单是否必须要有合约乘数；未注册所按 false（维持旧口径）。
+    pub fn requires_contract_multiplier(&self, exchange: &str) -> bool {
+        self.provider(exchange)
+            .is_some_and(|p| p.requires_contract_multiplier())
+    }
+
     /// 构造某 (交易所, 产品, 账户) 的下单/查询主体；未注册的所返回错误。
     pub fn connect(
         &self,
@@ -106,6 +163,28 @@ impl ExchangeRegistry {
             Some(p) => p.build_api(exchange, instrument_type, account),
             None => anyhow::bail!("未知交易所 `{exchange}`：未注册对应 provider/端点"),
         }
+    }
+
+    /// 构造某 (交易所, 标的类别) 的交易所级行情流单例；与 [`Self::connect`] 对称。
+    /// 未注册或不支持统一行情流的所（如 xili）返回错误（Unsupported）。
+    pub fn market_stream(
+        &self,
+        exchange: &str,
+        instrument_type: Option<&str>,
+    ) -> anyhow::Result<Arc<dyn crate::market::MarketDataStream>> {
+        match self.provider(exchange) {
+            Some(p) => p.build_market_stream(exchange, instrument_type),
+            None => anyhow::bail!("未知交易所 `{exchange}`：未注册对应 provider/端点"),
+        }
+    }
+
+    /// 取某所的历史 K线回补能力；未注册或该所不支持（CTP/xili）返回 `None`。
+    /// 与 [`Self::market_stream`] 对称的纯路由。
+    pub fn market_history(
+        &self,
+        exchange: &str,
+    ) -> Option<Arc<dyn crate::market::HistoricalKlines>> {
+        self.provider(exchange)?.market_history()
     }
 
     /// 启动各所的交易所级共享任务（规则同步/公共行情），逐所 fan-out。
@@ -129,6 +208,7 @@ impl ExchangeRegistry {
         // per-account：supervisor 把期望目标集分派给支持的 provider。
         let supervisor = Supervisor::new();
         let connector = RegistryConnector::new(self.providers(), sink);
+        let stop_connector = connector.clone();
         let running = supervisor.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering;
@@ -138,23 +218,31 @@ impl ExchangeRegistry {
                 running.reconcile(&targets.active_targets(), &connector);
             }
         });
-        AccountEventsHandle { supervisor }
+        AccountEventsHandle {
+            supervisor,
+            connector: stop_connector,
+        }
     }
 }
 
 /// 账户事件侧句柄：优雅关闭时停掉全部按账户的长连接。
 pub struct AccountEventsHandle {
     supervisor: Supervisor,
+    /// 连接器（provider 停机钩子经它分发——CTP 会话线程必须靠停机标志退出）。
+    connector: RegistryConnector,
 }
 
 impl AccountEventsHandle {
     pub fn stop_all(&self) {
+        // 先置位阻塞线程的停机标志（abort 对 spawn_blocking 无效），再回收任务句柄。
+        self.connector.stop_account_streams();
         self.supervisor.stop_all();
     }
 }
 
 /// 把 supervisor 的 per-account 连接请求按名分派给支持的 provider；
 /// 无 provider 支持时返回占位任务（未知所），不影响其它所。
+#[derive(Clone)]
 struct RegistryConnector {
     providers: Vec<Arc<dyn VenueProvider>>,
     sink: Arc<dyn OrderEventSink>,
@@ -167,6 +255,12 @@ impl RegistryConnector {
 }
 
 impl VenueConnector for RegistryConnector {
+    fn stop_account_streams(&self) {
+        for p in &self.providers {
+            p.stop_account_streams();
+        }
+    }
+
     fn spawn(&self, exchange: &str, account: &str) -> JoinHandle<()> {
         for p in &self.providers {
             if p.matches(exchange) {
@@ -235,11 +329,27 @@ mod tests {
         async fn on_order_event(&self, _: &trading_core::protocol::OrderEvent, _: &str, _: &str) {}
     }
 
+    /// 最小历史 K线能力桩：只用于钉死 registry 的 market_history 路由（不联网）。
+    struct StubHistory;
+    #[async_trait::async_trait]
+    impl crate::market::HistoricalKlines for StubHistory {
+        async fn fetch_klines(
+            &self,
+            _symbol: &str,
+            _interval: crate::market::KlineInterval,
+            _start_ms: i64,
+            _end_ms: i64,
+        ) -> anyhow::Result<Vec<crate::market::Kline>> {
+            Ok(vec![])
+        }
+    }
+
     /// 可计数的假交易所 provider，用于钉死注册表的分派行为（开闭原则）。
     #[derive(Clone)]
     struct FakeProvider {
         names: Vec<&'static str>,
         support_account_stream: bool,
+        supports_history: bool,
         build_calls: Arc<AtomicUsize>,
         market_calls: Arc<AtomicUsize>,
         account_calls: Arc<AtomicUsize>,
@@ -250,6 +360,7 @@ mod tests {
             Self {
                 names: names.to_vec(),
                 support_account_stream: false,
+                supports_history: false,
                 build_calls: Arc::new(AtomicUsize::new(0)),
                 market_calls: Arc::new(AtomicUsize::new(0)),
                 account_calls: Arc::new(AtomicUsize::new(0)),
@@ -257,6 +368,10 @@ mod tests {
         }
         fn with_account_stream(mut self) -> Self {
             self.support_account_stream = true;
+            self
+        }
+        fn with_history(mut self) -> Self {
+            self.supports_history = true;
             self
         }
     }
@@ -293,6 +408,10 @@ mod tests {
                 self.market_calls.fetch_add(1, Ordering::Relaxed);
             }
         }
+        fn market_history(&self) -> Option<Arc<dyn crate::market::HistoricalKlines>> {
+            self.supports_history
+                .then(|| Arc::new(StubHistory) as Arc<_>)
+        }
     }
 
     fn registry_of(ps: Vec<Arc<dyn VenueProvider>>) -> ExchangeRegistry {
@@ -318,6 +437,29 @@ mod tests {
         let alpha = Arc::new(FakeProvider::new(&["alpha"]));
         let reg = registry_of(vec![alpha]);
         assert!(reg.connect("gamma", None, "acc").is_err());
+    }
+
+    #[test]
+    fn market_stream_unsupported_provider_is_error() {
+        // FakeProvider（如 xili）不覆盖 build_market_stream：默认返回 Unsupported 错误。
+        let xili_like = Arc::new(FakeProvider::new(&["xili"]));
+        let reg = registry_of(vec![xili_like]);
+        assert!(reg.market_stream("xili", Some("futures")).is_err());
+        // 未知所同样报错。
+        assert!(reg.market_stream("nope", None).is_err());
+    }
+
+    #[test]
+    fn market_history_routes_only_to_supporting_provider() {
+        // 支持历史回补的所 → 取到能力；不支持（xili 类）与未知所 → None。
+        let bin = Arc::new(FakeProvider::new(&["binance"]).with_history());
+        let xili = Arc::new(FakeProvider::new(&["xili"]));
+        let reg = registry_of(vec![xili, bin]);
+
+        assert!(reg.market_history("binance").is_some());
+        assert!(reg.market_history("xili").is_none());
+        assert!(reg.market_history("ctp").is_none());
+        assert!(reg.market_history("nope").is_none());
     }
 
     #[test]

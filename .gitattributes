@@ -1,0 +1,3 @@
+# 统一 LF：Windows 侧工具经挂载曾把整文件翻成 CRLF（WSL 侧呈现 3 万行幻影 diff），
+# 此规则令 clean/checkout 一律按 LF，text=auto 保留二进制文件原样。
+* text=auto eol=lf

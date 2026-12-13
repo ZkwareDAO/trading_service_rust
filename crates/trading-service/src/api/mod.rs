@@ -6,7 +6,7 @@
 //!   枚举出线上字符串、Decimal 出精确数字、不暴露 qty_unit/密钥等内部字段）；
 //! * `handlers`：薄 axum handler，只做解析 → 调 store/service → DTO 信封；
 //! * `filters`：列表查询的零 IO 谓词；
-//! * `rules_batch`：连锁规则批量创建的零 IO 纯模块（§9 两遍落库）。
+//! * `rules_batch`：连锁规则批量创建的零 IO 纯模块（两遍落库）。
 
 pub mod dto;
 pub mod envelope;
@@ -26,6 +26,7 @@ use crate::state::AppState;
 
 // 只读 handler 在模块树声明（见 handlers）。
 use crate::api::handlers::accounts::list_accounts;
+use crate::api::handlers::exchange_balance::query_exchange_balance;
 use crate::api::handlers::exchange_positions::query_exchange_positions;
 use crate::api::handlers::lists::{
     get_position, list_orders as query_orders, list_positions, list_rules,
@@ -80,6 +81,11 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/exchange/positions",
             axum::routing::post(query_exchange_positions),
+        )
+        // 实时查询交易所账户余额（与查仓同口径：产品缺省 futures）。
+        .route(
+            "/api/v1/exchange/balance",
+            axum::routing::post(query_exchange_balance),
         )
 }
 

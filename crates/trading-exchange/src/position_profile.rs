@@ -1,6 +1,6 @@
 //! 仓位流水线档案：一家交易所接入「仓位对账 / 行情重估」流水线的**静态自描述元数据**。
 //!
-//! 设计动机见 `.claude/plans/position-profile-abstraction.plan.md`：
+//! 设计动机：
 //! 此前服务侧的 PositionEngine 自己硬编码了三处「按交易所分派」
 //! （对账作用域产品集 / on_quote 入站键 / 快照无 mark 时的兜底估值标的），
 //! 每新增一家交易所都要回头改 engine 这一共有路径，且漏配不会被编译器发现。
@@ -62,6 +62,20 @@ impl PositionProfile {
             quote_venue: Venue::Hyperliquid,
             quote_kind: MarketKind::Futures,
             fallback_valuation: Some((Venue::Hyperliquid, MarketKind::Futures)),
+        }
+    }
+
+    /// CTP 国内期货档案：合约对账；入站/兜底均为 CTP 合约行情
+    /// （行情前置不可用时 market.rs 降级：QuoteTable 无该标的行时兜底
+    /// 自然取不到价，由宿主 fallback_valuation 语义处理，不阻断交易）。
+    #[cfg(feature = "ctp")]
+    pub const fn ctp() -> Self {
+        Self {
+            exchange: "ctp",
+            instrument_type: InstrumentType::Futures,
+            quote_venue: Venue::Ctp,
+            quote_kind: MarketKind::Futures,
+            fallback_valuation: Some((Venue::Ctp, MarketKind::Futures)),
         }
     }
 }

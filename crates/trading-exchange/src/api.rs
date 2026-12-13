@@ -1,4 +1,4 @@
-//! 真实交易所适配器统一契约（见 `docs/扩展交易所.md`）。
+//! 真实交易所适配器统一契约。
 //!
 //! REST 与 WebSocket 拆成两组能力；账户事件 WS 是**一条已认证连接、两类回调**
 //! （订单状态 + 账户仓位），因此它们同属 [`AccountEventStream`] 一个 trait，不能再拆，
@@ -7,8 +7,9 @@
 //! ## 两类主体
 //! * **用户主体**：一个「用户 × 交易所」一个对象、一套凭据，同时实现
 //!   [`ExchangeApi`] + [`AccountEventStream`]。
-//! * **交易所主体**：进程内每交易所一个无认证对象，实现 [`MarketDataStream`] 与
-//!   [`RuleFetcher`]（公开行情 + 公开交易规则），所有用户共享。规则不随用户重复拉取。
+//! * **交易所主体**：进程内每交易所一个无认证对象，实现公开行情
+//!   （`crate::market::MarketDataStream`）与 [`RuleFetcher`]（公开交易规则），
+//!   所有用户共享。规则不随用户重复拉取。
 //!
 //! ## 两套订单号
 //! * `client_order_id`：本系统 `0x`+32hex，下单即有、全局唯一、始终携带；
@@ -52,6 +53,20 @@ impl OrderRef {
     pub fn with_exchange(mut self, exchange_order_id: impl Into<String>) -> Self {
         self.exchange_order_id = Some(exchange_order_id.into());
         self
+    }
+
+    /// 从内存订单行统一构造撤单/查单引用：cid 必带；若订单已有受理后的
+    /// 交易所单号（重启后定位的真相源）则一并装入。
+    ///
+    /// 宿主只把已知的号都放进 [`OrderRef`]，**用哪个号路由由各适配器内部
+    /// 决定**（CTP 同会话走 OrderRef 三元组、重启后走 OrderSysID+ExchangeID；
+    /// Binance 首选 cid、eid 兜底），宿主不写任何 `if exchange == ...` 分支。
+    pub fn from_order(order: &trading_models::Order) -> Self {
+        let mut r#ref = Self::new(order.client_order_id.clone());
+        if let Some(eid) = order.exchange_order_id.clone() {
+            r#ref = r#ref.with_exchange(eid);
+        }
+        r#ref
     }
 }
 
@@ -101,9 +116,9 @@ pub struct OrderAck {
 /// venue 私有订单流的「原生委托要素」（仅特定 venue 的订单播报需要）。
 ///
 /// 现有 [`OrderState`] 通用字段不含订单方向 / reduce_only / 委托总量 / 委托价，
-/// 而 Deribit 订单事件播报（通知 A）要据此拼「开/减买仓/卖仓、委托价量」。
-/// 故把这些要素收口为本结构：**仅 Deribit 映射层填充**，其余 venue 恒为 [`None`]，
-/// 不污染 binance / hyperliquid 的通用映射。
+/// 而订单事件播报（通知 A）要据此拼「开/减买仓/卖仓、委托价量」。
+/// 故把这些要素收口为本结构：**Deribit 与 CTP 映射层填充**，其余 venue 恒为
+/// [`None`]，不污染 binance / hyperliquid 的通用映射。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VenueOrderExtra {
     /// 订单原生方向（buy/sell）；播报时 reduce_only 需再取反得仓位方向。
@@ -138,6 +153,19 @@ pub struct OrderState {
 // 持仓 / 行情
 // =====================================================================
 
+/// 交易所合约静态规格（同步、纯内存读取；下单现金换算用）。
+///
+/// 由 provider 从本地静态目录提供（如 CTP `InstrumentDir`），不发起网络请求；
+/// 未接入该能力、或静态规格未预热时返回 None，由调用方决定 fail-closed 还是按
+/// 乘数 1 回退。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractSpec {
+    /// 合约乘数：名义价值 = price × quantity × multiplier。
+    pub multiplier: Decimal,
+    /// 最小手数步长：`Some(s>0)` 向下取整到 s（CTP 整数手=1）；`None` 按小数精度截断。
+    pub lot_step: Option<Decimal>,
+}
+
 /// 持仓 REST 快照（一行一个持仓方向）。
 ///
 /// `signed_quantity` 带符号（正多负空），与交易所原始口径一致；hedge 模式下同标的
@@ -158,11 +186,39 @@ pub struct PositionInfo {
     /// 未实现盈亏（结算币种计）。
     pub unrealized_pnl: Option<Decimal>,
     pub leverage: Option<u64>,
+    /// 合约乘数（每手对应的标的数量）。CTP 期货填真实乘数（rb=10、IF=300…），
+    /// 使 `entry_price`/`mark_price` 保持「单位价」量纲；币安/期权等按单位/张
+    /// 交易的所填 None，宿主引擎按 1 处理。真实敞口 = quantity × multiplier。
+    pub multiplier: Option<Decimal>,
     /// 名义价值（交易所口径；部分所带符号，宿主侧取绝对值参与估值）。
     pub notional: Option<Decimal>,
     /// 占用保证金（仅交易所直接给出时填充；交叉保证金由宿主按 notional/leverage 自算）。
     pub margin: Option<Decimal>,
     /// 交易所侧最近更新时间（UTC 毫秒）。
+    pub update_ms: Option<i64>,
+}
+
+/// 账户余额快照（一行一个结算币种）。
+///
+/// 单币种所（Binance 永续 USDT、CTP 人民币、Hyperliquid USDC）恒返回一行；
+/// Deribit 按 BTC/ETH 等结算币种各返回一行。金额为交易所口径原值，不做换算。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceInfo {
+    /// 结算币种：USDT / BTC / ETH / CNY / USDC 等。
+    pub currency: String,
+    /// 账户权益（含未实现盈亏）：币安 `totalMarginBalance`、Deribit `equity`、
+    /// CTP `Balance`、Hyperliquid `accountValue`。
+    pub equity: Decimal,
+    /// 可用资金：币安 `availableBalance`、Deribit `available_funds`、
+    /// CTP `Available`、Hyperliquid `withdrawable`。
+    pub available: Decimal,
+    /// 占用保证金：币安 `totalInitialMargin`、Deribit `initial_margin`、
+    /// CTP `CurrMargin`、Hyperliquid `totalMarginUsed`；交易所未提供时为 None。
+    pub margin_used: Option<Decimal>,
+    /// 未实现盈亏：币安 `totalUnrealizedProfit`、Deribit `unrealized_pl`、
+    /// CTP `PositionProfit`；Hyperliquid 无独立字段时为 None。
+    pub unrealized_pnl: Option<Decimal>,
+    /// 交易所侧数据时间（UTC 毫秒）；无毫秒口径（CTP）时为 None。
     pub update_ms: Option<i64>,
 }
 
@@ -183,7 +239,7 @@ pub struct ReferencePrice {
 }
 
 // =====================================================================
-// 私有 / 公开数据流事件
+// 私有数据流事件
 // =====================================================================
 
 /// 账户级"脏信号"：只通知仓位可能变了，**真值一律再走 REST `get_positions` 拉取**，
@@ -202,17 +258,6 @@ pub enum AccountEvent {
     Order(OrderState),
     /// 账户/仓位变化脏信号（ACCOUNT_UPDATE / clearinghouseState / user.changes.*）。
     Account(AccountDirty),
-}
-
-/// 公开行情逐档/聚合价。
-#[derive(Debug, Clone)]
-pub struct PriceTick {
-    pub instrument: String,
-    /// 最新/中间/标记价（按订阅口径）。
-    pub price: Decimal,
-    pub best_bid: Option<Decimal>,
-    pub best_ask: Option<Decimal>,
-    pub event_ms: i64,
 }
 
 // =====================================================================
@@ -327,8 +372,26 @@ pub trait ExchangeApi: Send + Sync {
     /// 查询账户持仓（仅返回数量非零者）。
     async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>>;
 
+    /// 查询账户**当前**余额（即查即返，不缓存、不落盘）。
+    ///
+    /// 单币种所返回一行，Deribit 多结算币种返回多行；币种与字段口径见
+    /// [`BalanceInfo`]。默认实现显式报"不支持"（xili 等无余额接口的 venue）——
+    /// 调用方拿到的是错误，而不是被编造出来的零余额。
+    async fn get_balance(&self) -> anyhow::Result<Vec<BalanceInfo>> {
+        anyhow::bail!("{} 不支持账户余额查询", self.exchange())
+    }
+
     /// 设置杠杆；Deribit（仅期权）应返回 `不支持` 错误而非成功。
     async fn set_leverage(&self, instrument: &str, leverage: u32) -> anyhow::Result<()>;
+
+    /// 是否支持程序化设置杠杆。
+    ///
+    /// 绝大多数期货所（Binance 等）支持，默认 `true`；CTP 这类保证金率由柜台
+    /// 规定、无程序化杠杆接口的所覆盖为 `false`——调用方据此在开仓前**跳过**
+    /// set_leverage 直接下单，而不是把"不支持"当成致命拒单。
+    fn supports_programmatic_leverage(&self) -> bool {
+        true
+    }
 
     /// 取参考价（口径见各所：last / mid / mark）。
     async fn get_reference_price(&self, instrument: &str) -> anyhow::Result<ReferencePrice>;
@@ -346,7 +409,8 @@ pub trait ExchangeApi: Send + Sync {
 /// 交易规则抓取能力（REST、**公开数据、无认证**）。
 ///
 /// 规则不属于某个用户：进程内每个交易所一个无认证对象实现本 trait（可与
-/// [`MarketDataStream`] 同对象），在所有用户间共享，**全所只同步一次**，不随账户重复。
+/// 统一行情流 `crate::market::MarketDataStream` 同对象），在所有用户间共享，
+/// **全所只同步一次**，不随账户重复。
 #[async_trait]
 pub trait RuleFetcher: Send + Sync {
     fn exchange(&self) -> &str;
@@ -373,19 +437,35 @@ pub trait AccountEventStream: Send + Sync {
     async fn subscribe_account_events(&self) -> anyhow::Result<BoxStream<'static, AccountEvent>>;
 }
 
-/// 公开行情流：交易所主体、无认证、所有用户共享。
-#[async_trait]
-pub trait MarketDataStream: Send + Sync {
-    /// 订阅给定标的的价格/盘口；空列表表示订阅全市场（如币安 !miniTicker、HL allMids）。
-    async fn subscribe_prices(
-        &self,
-        instruments: &[String],
-    ) -> anyhow::Result<BoxStream<'static, PriceTick>>;
-}
+#[cfg(test)]
+mod order_ref_tests {
+    use super::OrderRef;
+    use trading_models::{Order, Side};
 
-/// 需要完整能力（交易 + 账户事件回报）处使用的组合约束。
-pub trait UserVenue: ExchangeApi + AccountEventStream {}
-impl<T: ExchangeApi + AccountEventStream> UserVenue for T {}
+    fn order_with(eid: Option<String>) -> Order {
+        let mut o = Order::new(1, "0xabc", "ctp", "rb2510", Side::Buy);
+        o.exchange_order_id = eid;
+        o
+    }
+
+    #[test]
+    fn from_order_carries_cid_always() {
+        // Arrange / Act：无交易所单号。
+        let r = OrderRef::from_order(&order_with(None));
+        // Assert：cid 必带，eid 缺省为 None。
+        assert_eq!(r.client_order_id, "0xabc");
+        assert_eq!(r.exchange_order_id, None);
+    }
+
+    #[test]
+    fn from_order_includes_exchange_id_when_present() {
+        // Arrange / Act：受理后已有交易所单号。
+        let r = OrderRef::from_order(&order_with(Some("20260101-7".into())));
+        // Assert：cid + eid 一并装入，供适配器内部单号路由。
+        assert_eq!(r.client_order_id, "0xabc");
+        assert_eq!(r.exchange_order_id.as_deref(), Some("20260101-7"));
+    }
+}
 
 #[cfg(test)]
 mod preflight_tests {
@@ -454,5 +534,47 @@ mod preflight_tests {
         assert_eq!(out.request.order_type, request.order_type);
         assert_eq!(out.request.price, request.price);
         assert_eq!(out.request.quantity, request.quantity);
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::*;
+
+    /// 最小 ExchangeApi 实现：只用于验证默认余额查询的行为。
+    struct NoBalanceVenue;
+
+    #[async_trait]
+    impl ExchangeApi for NoBalanceVenue {
+        fn exchange(&self) -> &str {
+            "no-balance"
+        }
+        async fn place_order(&self, _: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[tokio::test]
+    async fn default_get_balance_reports_unsupported() {
+        // 未实现余额查询的 venue（xili/测试桩）必须显式报错，绝不编造零余额。
+        let err = NoBalanceVenue.get_balance().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no-balance"), "错误信息应含交易所名：{msg}");
+        assert!(msg.contains("不支持"), "错误信息应明示不支持：{msg}");
     }
 }
