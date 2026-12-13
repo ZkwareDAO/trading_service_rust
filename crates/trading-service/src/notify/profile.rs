@@ -123,6 +123,21 @@ impl NotifyProfiles {
             ("ctp", ctp_profile(Some(ctp_roi))),
             // 一单两腿（SHFE 平今/平昨）的物理腿通知专用来源；不参与告警。
             ("ctp-leg", ctp_profile(None)),
+            // Polymarket 预测市场：份额现货口径（leverage=1，ROI 即 USDC 成本收益率，
+            // -20% 阈值直接成立）；告警阈值沿用 deribit CLI 值（原实现即两所共用
+            // 同一 --roi-alert-threshold-pct），播报走交易所快照（products=spot）。
+            (
+                "polymarket",
+                VenueNotifyProfile {
+                    exchange: "polymarket",
+                    close_roi: CloseRoiBasis::Cost,
+                    alert_threshold: Some(deribit_roi),
+                    report_source: ReportSource::ExchangeSnapshot,
+                    report_leverage: ReportLeverageLine::ExchangeMultiple,
+                    order_events: None,
+                    dedup_order_events: false,
+                },
+            ),
         ]);
         Self { by_source }
     }
@@ -195,6 +210,22 @@ mod tests {
         assert_eq!(leg.order_events, p.order_events);
         assert!(leg.dedup_order_events);
         assert_eq!(leg.alert_threshold, None);
+    }
+
+    #[test]
+    fn registry_polymarket_profile_alerts_with_snapshot_source() {
+        // Polymarket 档案：成本口径 ROI、deribit CLI 阈值（两所共用）、交易所快照
+        // 播报、杠杆倍数行、不播订单事件（成交走通用 deliver 文案）。
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"));
+        let p = profiles.get("polymarket");
+
+        assert_eq!(p.exchange, "polymarket");
+        assert_eq!(p.close_roi, CloseRoiBasis::Cost);
+        assert_eq!(p.alert_threshold, Some(dec("-0.20")));
+        assert_eq!(p.report_source, ReportSource::ExchangeSnapshot);
+        assert_eq!(p.report_leverage, ReportLeverageLine::ExchangeMultiple);
+        assert_eq!(p.order_events, None);
+        assert!(!p.dedup_order_events);
     }
 
     #[test]

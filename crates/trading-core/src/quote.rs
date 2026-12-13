@@ -161,11 +161,12 @@ fn kind_rank(kind: MarketKind) -> u8 {
 /// venue 的固定次序（仅用于同 kind 多报价时打破平局，保持确定性）。
 fn venue_rank(venue: Venue) -> u8 {
     match venue {
-        Venue::BinanceFutures => 3,
-        Venue::BinanceSpot => 2,
-        Venue::Deribit => 1,
-        Venue::Hyperliquid => 0,
-        Venue::Ctp => 4,
+        Venue::Ctp => 5,
+        Venue::BinanceFutures => 4,
+        Venue::BinanceSpot => 3,
+        Venue::Deribit => 2,
+        Venue::Hyperliquid => 1,
+        Venue::Polymarket => 0,
     }
 }
 

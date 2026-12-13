@@ -1245,6 +1245,7 @@ mod tests {
     };
     use rust_decimal::Decimal;
     use std::str::FromStr;
+    use std::sync::Arc;
     use trading_exchange::market::DesiredSource;
     use trading_models::{InstrumentType, Order, OrderStatus, OrderType, Side, TimeInForce};
 
@@ -2179,7 +2180,6 @@ mod tests {
 
     // ---- 手动撤单成功 → 关联规则语义退休（真机 rule7 卡 in_use 回归）----
 
-    use std::sync::Arc;
     use std::time::Duration;
 
     use trading_exchange::api::{
@@ -2538,5 +2538,301 @@ mod tests {
             .source_for("ctp", InstrumentType::Futures)
             .symbols()
             .is_empty());
+    }
+
+    // ---- W7（实现plan §5 裁定 v1.1）：Polymarket 既有机制零特判回归 ----
+    // 热加载 / 重启恢复 / 跨日落盘 / 手动下单同入口——全部复用与既有所相同的
+    // 通用代码路径，此处按 polymarket 行数据回归证明无特判需求。
+
+    /// polymarket 账户行（credentials JSON：api_key 空回退私钥推导地址；
+    /// api_secret 为官方公共测试私钥，与 W7 本地 mock 联调专用）。
+    const PM_CSV: &str = "0,pm1,polymarket,\"{\"\"api_key\"\":\"\"\"\",\"\"api_secret\"\":\"\"e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e\"\"}\",0,0,0\n";
+
+    /// 同目录二次 bootstrap（模拟重启）。
+    async fn reopen(app: &crate::api::test_support::TestApp) -> trading_store::init::Initialized {
+        trading_store::init::Initialized::bootstrap(trading_store::init::InitParams {
+            data_dir: app.dir.to_str().unwrap(),
+            clock: Arc::new(store_core::MockClock::new(1_700_000_000_000)),
+            flush_interval: None,
+            account_file: app.account_csv.clone(),
+            account_key_file: app.account_key.clone(),
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pm_hot_reload_generic_ports_no_special_case() {
+        // 空表启动 → 追加 polymarket 行 → reload：目标供给/精确匹配/connect/
+        // build_api 全部走既有通用端口，服务层零新代码。
+        let app = crate::api::test_support::app_with_accounts("").await;
+        assert!(
+            trading_exchange::port::AccountTargets::active_targets(&app.state.accounts)
+                .iter()
+                .all(|t| t.exchange != "polymarket")
+        );
+
+        std::fs::write(
+            &app.account_csv,
+            format!("{}{}", crate::api::test_support::ACCOUNT_HEADER, PM_CSV),
+        )
+        .unwrap();
+        app.state.accounts.reload().unwrap();
+
+        let targets = trading_exchange::port::AccountTargets::active_targets(&app.state.accounts);
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.exchange == "polymarket" && t.account == "pm1"),
+            "热加载后目标集应含 polymarket：{targets:?}"
+        );
+        assert!(app.state.exchanges.is_supported("polymarket"));
+        // resolve（凭证解密）与 connect（provider 路由）零特判命中。
+        let resolved = app
+            .state
+            .resolve_trading_account("polymarket", "pm1")
+            .unwrap();
+        assert_eq!(resolved.name, "pm1");
+        let api = app
+            .state
+            .exchanges
+            .connect("polymarket", Some("spot"), "pm1")
+            .unwrap();
+        assert_eq!(api.exchange(), "polymarket");
+        // 上层按账户表去重出的交易所名包含 polymarket（market services 门控同源）。
+        assert!(app
+            .state
+            .accounts
+            .distinct_exchanges()
+            .contains(&"polymarket".to_string()));
+    }
+
+    #[tokio::test]
+    async fn pm_restart_recovery_reads_back_order_and_position() {
+        // 落 polymarket 订单/仓位 → flush → 二次 bootstrap 回读（机制跨所一致）。
+        let app = crate::api::test_support::app_with_accounts(PM_CSV).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("polymarket", "pm1")
+            .unwrap()
+            .id;
+        let mut order = Order::new(acct_id, "0xfeedface", "polymarket", "1075", Side::Buy);
+        order.instrument_type = InstrumentType::Spot;
+        order.status = OrderStatus::Filled;
+        order.filled_price = Decimal::from_str("0.42").unwrap();
+        order.filled_quantity = Decimal::from_str("100").unwrap();
+        order.exchange_order_id = Some("0xserveroid".into());
+        app.state.store.orders().unwrap().insert(order).unwrap();
+        insert_position(
+            &app.state,
+            acct_id,
+            "polymarket",
+            "1075",
+            Side::Buy,
+            InstrumentType::Spot,
+        );
+        app.state.store.flush().unwrap();
+
+        let reopened = reopen(&app).await;
+        let orders = reopened.store.orders().unwrap();
+        let back = orders
+            .list_including_deleted()
+            .into_iter()
+            .find(|o| o.client_order_id == "0xfeedface")
+            .expect("重启后 polymarket 订单应回读");
+        assert_eq!(back.exchange, "polymarket");
+        assert_eq!(back.status, OrderStatus::Filled);
+        assert_eq!(back.exchange_order_id.as_deref(), Some("0xserveroid"));
+        let positions = reopened.store.position_repo().unwrap().list_active();
+        assert!(positions.iter().any(|p| {
+            p.exchange == "polymarket"
+                && p.instrument == "1075"
+                && p.instrument_type == InstrumentType::Spot
+        }));
+    }
+
+    #[tokio::test]
+    async fn pm_cross_day_flush_and_reopen_keeps_rows() {
+        // 当日落盘 → 时钟跨 UTC 日界 → run_tick 滚动 → 新日重启回读。
+        let app = crate::api::test_support::app_with_accounts(PM_CSV).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("polymarket", "pm1")
+            .unwrap()
+            .id;
+        let mut order = Order::new(acct_id, "0xcrossday", "polymarket", "1075", Side::Buy);
+        order.instrument_type = InstrumentType::Spot;
+        order.status = OrderStatus::Filled;
+        app.state.store.orders().unwrap().insert(order).unwrap();
+        app.state.store.flush().unwrap();
+
+        // 跨日 tick（与 trading-store rollover 同一驱动收口，交易所无关）：
+        // 首次仅落当日；推过 UTC 日界后二次 tick 触发日切并写新日目录。
+        let mut last_day: Option<String> = None;
+        store_core::run_tick(
+            app.state.store.core().as_ref(),
+            app.state.store.root(),
+            &mut last_day,
+        )
+        .unwrap();
+        app.clock.set(1_700_000_000_000 + 86_400_000 + 1_000);
+        let outcome = store_core::run_tick(
+            app.state.store.core().as_ref(),
+            app.state.store.root(),
+            &mut last_day,
+        )
+        .unwrap();
+        assert!(outcome.rolled_over, "应发生日切");
+        assert_eq!(
+            store_core::day_key(1_700_000_000_000 + 86_400_000),
+            outcome.day
+        );
+
+        // 新日重开（重启恢复路径取最新日目录）：polymarket 行仍在。
+        let reopened =
+            trading_store::init::Initialized::bootstrap(trading_store::init::InitParams {
+                data_dir: app.dir.to_str().unwrap(),
+                clock: Arc::new(store_core::MockClock::new(
+                    1_700_000_000_000 + 86_400_000 + 2_000,
+                )),
+                flush_interval: None,
+                account_file: app.account_csv.clone(),
+                account_key_file: app.account_key.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(reopened
+            .store
+            .orders()
+            .unwrap()
+            .list_including_deleted()
+            .iter()
+            .any(|o| o.client_order_id == "0xcrossday" && o.exchange == "polymarket"));
+    }
+
+    #[tokio::test]
+    async fn pm_manual_order_same_entry_cash_and_new() {
+        // 手动下单与规则链共用 submit_order_core 入口：order_cash 经 cashqty
+        // 通用换算 → 步长对齐 → 既有注册表 connect → 本地 mock CLOB 受理 NEW。
+        // venue 端点经 [polymarket] 覆盖指向 127.0.0.1，全程零外联、零真实订单。
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = Arc::clone(&seen);
+        let mock = axum::Router::new()
+            .route(
+                "/auth/derive-api-key",
+                axum::routing::get(|| async {
+                    r#"{"apiKey":"k1","secret":"c2VjcmV0","passphrase":"p1"}"#
+                }),
+            )
+            .route(
+                "/order",
+                axum::routing::post(move |body: String| {
+                    let seen = Arc::clone(&seen2);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        r#"{"success":true,"errorMsg":"","orderID":"0xmockoid","status":"live"}"#
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut venue = crate::venue_config::default_configs();
+        venue.polymarket = trading_exchange::polymarket::provider::PolymarketConfig {
+            rest_base_url: base.clone(),
+            data_base_url: base,
+            ws_base_url: "ws://127.0.0.1:1".into(),
+        };
+        let app = crate::api::test_support::app_with_accounts_and_venue(PM_CSV, venue).await;
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+
+        // 预热规则行（tick 0.01 / step 0.01 / min 1）与盘口（买吃 ask 0.53）。
+        let mut row = trading_models::OrderRule::new(
+            "polymarket",
+            "1075",
+            InstrumentType::Spot,
+            trading_models::QtyUnit::Base,
+            Decimal::ONE,
+            "USDC",
+            "USDC",
+            d("0.01"),
+            "test",
+            0,
+        );
+        row.price_tick = Some(d("0.01"));
+        row.qty_min = Some(d("1"));
+        row.extra.insert(
+            "exchange_address".into(),
+            "0xE111180000d2663C0091e4f400237545B87B996B".into(),
+        );
+        row.extra.insert("domain_version".into(), "2".into());
+        app.state.store.order_rules().put(row);
+        app.state.store.quotes().put(
+            &trading_models::Instrument::new(
+                trading_models::Venue::Polymarket,
+                trading_models::MarketKind::Spot,
+                "1075",
+            ),
+            trading_models::Quote {
+                last: None,
+                mark: None,
+                mid: Some(d("0.52")),
+                book: Some(trading_models::TopOfBook::new(
+                    Some(d("0.51")),
+                    Some(d("0.53")),
+                )),
+                ts_exchange_ms: 1,
+                ts_recv_ms: 1,
+            },
+        );
+
+        let input = PlaceOrderInput {
+            exchange: "polymarket".into(),
+            account: "pm1".into(),
+            instrument: "1075".into(),
+            instrument_type: InstrumentType::Spot,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Gtc,
+            price: Decimal::ZERO,
+            quantity: Decimal::ZERO,
+            order_cash: d("10.5"),
+            reduce_only: false,
+            set_leverage_explicit: false,
+            leverage: 1,
+            strategy_name: None,
+            signal_id: None,
+            client_order_id: new_client_id(),
+        };
+        let created = submit_order_core(app.state.clone(), input, Callback::Ignore)
+            .await
+            .unwrap();
+        // 现金换算（10.5÷0.53 截断 8 位）后按步长对齐 19.81（通用 cashqty+rule 路径）。
+        assert_eq!(created.order_quantity, d("19.81"));
+        assert_eq!(created.status, OrderStatus::Placing);
+
+        // spawn 的 REST 下单异步收敛到 NEW（mock 受理）。
+        let orders = app.state.store.order_repo().unwrap();
+        let mut final_status = created.status;
+        for _ in 0..200 {
+            let o = orders.get_by_cid(&created.client_order_id).unwrap();
+            final_status = o.status;
+            if matches!(o.status, OrderStatus::New) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_status, OrderStatus::New, "mock 受理应收敛 NEW");
+
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "mock 应恰收到一笔 POST /order");
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(body["orderType"], "FAK", "市价→FAK 转换在适配器内完成");
+        assert_eq!(body["order"]["side"], "BUY");
+        // 委托量 ×1e6：19.81 份 = 19810000。
+        assert_eq!(body["order"]["takerAmount"], "19810000");
     }
 }

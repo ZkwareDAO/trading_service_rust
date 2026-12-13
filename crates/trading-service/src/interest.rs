@@ -38,6 +38,8 @@ fn venue_of(exchange: &str, itype: InstrumentType) -> Option<(Venue, MarketKind)
         ("binance", InstrumentType::Spot) => Some((Venue::BinanceSpot, MarketKind::Spot)),
         ("hyperliquid", InstrumentType::Futures) => Some((Venue::Hyperliquid, MarketKind::Futures)),
         ("ctp", InstrumentType::Futures) => Some((Venue::Ctp, MarketKind::Futures)),
+        // Polymarket 份额=现货形状（与 cashqty::market_key 同口径登记行）。
+        ("polymarket", InstrumentType::Spot) => Some((Venue::Polymarket, MarketKind::Spot)),
         _ => None,
     }
 }

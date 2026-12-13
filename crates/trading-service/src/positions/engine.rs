@@ -435,12 +435,13 @@ mod tests {
         (engine, repo)
     }
 
-    /// binance/deribit/hyperliquid 三家完整档案（与生产 registry.position_profiles() 同形）。
+    /// binance/deribit/hyperliquid/polymarket 四家完整档案（与生产 registry.position_profiles() 同形）。
     fn all_profiles() -> Vec<PositionProfile> {
         vec![
             PositionProfile::binance(),
             PositionProfile::deribit(),
             PositionProfile::hyperliquid(),
+            PositionProfile::polymarket(),
         ]
     }
 
@@ -1065,6 +1066,148 @@ mod tests {
         assert_eq!(row.current_price, dec("84000"));
         // 多仓按 0 价会得 roi=−3（=−杠杆）；兜底取价后 roi=0.15 为合理值。
         assert_eq!(row.roi, dec("0.15"));
+    }
+
+    // ---- Polymarket：份额对账 / tick 重估 / 成本口径 ROI 与回落（新增行为，RED→GREEN）----
+
+    /// 一条 polymarket 份额 PositionInfo（token id、现货形状、USDC 价格口径）。
+    fn pm_info(token: &str, size: &str, entry: &str, mark: Option<&str>) -> PositionInfo {
+        PositionInfo {
+            instrument: token.into(),
+            instrument_type: InstrumentType::Spot,
+            position_side: OrderPositionSide::Both,
+            // 份额只多不空（空头敞口=持有对立 token），signed 恒正。
+            signed_quantity: dec(size),
+            entry_price: dec(entry),
+            mark_price: mark.map(dec),
+            unrealized_pnl: None,
+            leverage: Some(1),
+            // 份额无合约乘数（与现货三家同口径 None）。
+            multiplier: None,
+            notional: None,
+            margin: Some(dec(entry) * dec(size)),
+            update_ms: Some(1_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn pm_reconcile_creates_spot_position() {
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("pm", 11)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+
+        // 首次快照：持有 YES token 100 份、均价 0.42、现价 0.49（data-api 口径）。
+        engine
+            .on_position_snapshot(
+                "polymarket",
+                "pm",
+                &[pm_info("1075058", "100", "0.42", Some("0.49"))],
+            )
+            .await;
+
+        let rows = repo.list_active();
+        assert_eq!(rows.len(), 1);
+        let p = &rows[0];
+        assert_eq!(p.exchange, "polymarket");
+        assert_eq!(p.instrument_type, InstrumentType::Spot);
+        assert_eq!(p.side, Side::Buy);
+        assert_eq!(p.quantity, dec("100"));
+        assert_eq!(p.pos_price, dec("0.42"));
+        // 成本口径（leverage=1）：cost=42、pnl=(0.49−0.42)×100=7、roi=7/42。
+        assert_eq!(p.pnl_value, dec("7"));
+        assert_eq!(p.roi, dec("0.166667"));
+        assert_eq!(p.max_roi, dec("0.166667"));
+    }
+
+    #[tokio::test]
+    async fn pm_quote_tick_revalues_and_tracks_drawdown() {
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("pm", 11)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+        engine
+            .on_position_snapshot(
+                "polymarket",
+                "pm",
+                &[pm_info("t1", "100", "0.42", Some("0.60"))],
+            )
+            .await;
+        let first = &repo.list_active()[0];
+        // 峰值 roi=(0.60−0.42)/0.42≈0.428571（ROI_SCALE 6 位）。
+        let peak = first.roi;
+        assert!(peak > dec("0.42"));
+
+        // 行情 tick：份额价跌到 0.50 → roi 回落，max_roi 保持峰值、drawdown 计回落点。
+        engine.on_quote(Venue::Polymarket, MarketKind::Spot, "t1", dec("0.50"));
+        let row = &repo.list_active()[0];
+        assert_eq!(row.current_price, dec("0.50"));
+        assert_eq!(row.roi, dec("0.190476"));
+        assert_eq!(row.max_roi, peak, "峰值只增不减");
+        assert_eq!(row.profit_drawdown, peak - dec("0.190476"));
+    }
+
+    #[tokio::test]
+    async fn pm_roi_negative_drives_alert_caliber() {
+        // 深跌到 0.30：roi=(0.30−0.42)/0.42=−0.285714 < −0.20 阈值——
+        // 引擎产出的 roi 即告警判定输入（report.rs 直接读 position.roi）。
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("pm", 11)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+        engine
+            .on_position_snapshot(
+                "polymarket",
+                "pm",
+                &[pm_info("t1", "100", "0.42", Some("0.30"))],
+            )
+            .await;
+        let row = &repo.list_active()[0];
+        assert_eq!(row.roi, dec("-0.285714"));
+        assert!(row.roi < dec("-0.2"), "低于默认 ROI 告警阈值");
+        assert_eq!(row.max_roi, Decimal::ZERO, "从未盈利峰值为 0");
+    }
+
+    #[tokio::test]
+    async fn pm_fallback_valuation_uses_pm_quote() {
+        // 快照无 mark（data-api 偶发缺价）：兜底走 (Polymarket, Spot) 行情键。
+        let accounts = FakeAccounts::with(&[("pm", 11)]);
+        let store = store_core::Store::new(Arc::new(store_core::SystemClock));
+        let table = store.register::<Position>().unwrap();
+        let repo = PositionRepo::new(table);
+        let quotes = Arc::new(QuoteTable::new());
+        let engine = PositionEngine::new(
+            repo.clone(),
+            Arc::clone(&quotes),
+            accounts,
+            LeverageRepo::new(),
+        );
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+
+        put_mark(&quotes, Venue::Polymarket, MarketKind::Spot, "t1", "0.50");
+        engine
+            .on_position_snapshot("polymarket", "pm", &[pm_info("t1", "100", "0.42", None)])
+            .await;
+
+        let row = &repo.list_active()[0];
+        assert_eq!(row.current_price, dec("0.50"));
+        assert_eq!(row.roi, dec("0.190476"));
+    }
+
+    #[tokio::test]
+    async fn pm_full_close_snapshot_soft_deletes() {
+        // 交易所侧清仓（空快照）→ 作用域内 polymarket Spot 仓位软删（全所同机制）。
+        let (engine, repo) = engine_with(FakeAccounts::with(&[("pm", 11)]));
+        engine.load_and_verify(&all_profiles()).expect("档案装配");
+        engine
+            .on_position_snapshot(
+                "polymarket",
+                "pm",
+                &[pm_info("t1", "100", "0.42", Some("0.42"))],
+            )
+            .await;
+        assert_eq!(repo.list_active().len(), 1);
+        engine.on_position_snapshot("polymarket", "pm", &[]).await;
+        assert!(
+            repo.list_active().is_empty(),
+            "空快照须把作用域内活跃仓位清零"
+        );
+        // 其它所仓位不受误伤。
+        engine.on_position_snapshot("hyperliquid", "pm", &[]).await;
     }
 
     // ---- load_and_verify 启动自检（fail-fast）----

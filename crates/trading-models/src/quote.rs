@@ -28,6 +28,8 @@ pub enum Venue {
     Deribit,
     /// 国内期货 CTP。
     Ctp,
+    /// Polymarket 预测市场（二元结果份额，报价 0~1、结算 pUSD/USDC）。
+    Polymarket,
 }
 
 /// 市场形态（现货 / 期货类 / 期权），行情订阅的三分类。

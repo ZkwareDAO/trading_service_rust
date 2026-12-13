@@ -213,6 +213,7 @@ impl AppState {
             endpoints,
             venue: venue.deribit,
             hyperliquid: venue.hyperliquid,
+            polymarket: venue.polymarket,
             market_interest: Some(Arc::clone(&market_interest)),
             quote_demand,
             // CTP 运行参数：venue.toml [ctp] 段（venue_config 已回退 vendored 缺省）。
