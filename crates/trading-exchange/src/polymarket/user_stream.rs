@@ -6,6 +6,7 @@
 //! 帧口径（官方文档 realtime-order-updates，2026-12-13）：
 //! * `event_type:"order"`：订单状态变化 → [`AccountEvent::Order`]，
 //!   `client_order_id` 用 [`super::venue::IdMap`] 按服务端 id 反查补全；
+//!   终态帧同时成对清理映射条目（审查 N1 有界策略的事件驱动入口）；
 //! * `event_type:"trade"`：成交推进结算 → 视作仓位脏信号
 //!   [`AccountEvent::Account`]（真值仍走 REST `/v2/positions`，统一对账口径）；
 //! * `PONG`/订阅应答/未知帧：忽略。
@@ -55,7 +56,14 @@ pub(crate) fn parse_message(raw: &str, ids: &IdMap) -> Option<Vec<AccountEvent>>
         Some("order") => {
             let oid = v.get("id").and_then(|x| x.as_str()).unwrap_or_default();
             let cloid = ids.cloid_of(oid);
-            Some(vec![AccountEvent::Order(mapping::map_order(&v, "", cloid))])
+            let state = mapping::map_order(&v, "", cloid);
+            // 终态帧：成对清理映射（N1 有界策略的事件驱动入口）。清理后若还有
+            // 重复终态帧晚到，事件照发（cid 缺省由宿主按落库 oid 回查），
+            // 结果与重启语义一致。
+            if !oid.is_empty() && state.status.is_terminal() {
+                ids.remove(oid);
+            }
+            Some(vec![AccountEvent::Order(state)])
         }
         Some("trade") => {
             let instrument = v
@@ -277,6 +285,46 @@ mod tests {
             AccountEvent::Order(o) => assert_eq!(o.status, OrderStatus::Canceled),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn terminal_frame_prunes_mapping() {
+        // N1：满量成交（MATCHED 且 size_matched=original_size → Filled 终态）
+        // 帧到达即成对清理，防映射无界增长。
+        let raw = r#"{"event_type":"order","id":"0xoid1","asset_id":"9","type":"UPDATE",
+            "size_matched":"10","original_size":"10","price":"0.4","status":"MATCHED"}"#;
+        let ids = ids_with("0xoid1", "0xcid1");
+        let evs = parse_message(raw, &ids).unwrap();
+        match &evs[0] {
+            AccountEvent::Order(o) => assert_eq!(o.status, OrderStatus::Filled),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ids.cloid_of("0xoid1"), None);
+        assert_eq!(ids.oid_of("0xcid1"), None);
+    }
+
+    #[test]
+    fn partial_frame_keeps_mapping() {
+        // 在途（部分成交）帧不得清理映射——后续终态帧仍需 cloid 反查补全。
+        let raw = r#"{"event_type":"order","id":"0xoid1","asset_id":"9","type":"UPDATE",
+            "size_matched":"4","original_size":"10","price":"0.4","status":"MATCHED"}"#;
+        let ids = ids_with("0xoid1", "0xcid1");
+        let evs = parse_message(raw, &ids).unwrap();
+        match &evs[0] {
+            AccountEvent::Order(o) => assert_eq!(o.status, OrderStatus::Partial),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ids.cloid_of("0xoid1").as_deref(), Some("0xcid1"));
+    }
+
+    #[test]
+    fn cancellation_frame_prunes_mapping() {
+        let raw = r#"{"event_type":"order","id":"0xoid1","asset_id":"9","type":"CANCELLATION",
+            "size_matched":"0","price":"0.4"}"#;
+        let ids = ids_with("0xoid1", "0xcid1");
+        let _ = parse_message(raw, &ids).unwrap();
+        assert_eq!(ids.cloid_of("0xoid1"), None);
+        assert_eq!(ids.oid_of("0xcid1"), None);
     }
 
     #[test]

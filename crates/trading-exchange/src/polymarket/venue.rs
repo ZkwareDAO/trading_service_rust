@@ -65,23 +65,79 @@ impl std::fmt::Debug for L2Creds {
 }
 
 /// 交易所订单 id ↔ 本系统客户单号双向内存映射（重启即空，见模块头）。
+///
+/// 有界策略（审查 N1）：条目值带登记序号，容量硬上限 [`ID_MAP_CAP`]，超限
+/// 按最旧先淘；回报通道（用户流终态帧/撤单 ack/查单终态）命中终态时成对删除。
+/// 被淘汰/删除的条目与重启丢表同语义——宿主按落库 exchange_order_id REST
+/// 查单 + 仓位对账收敛（实现plan §5 裁定②），回报晚到的孤儿帧只缺 cloid 补全，
+/// 不改变订单收敛结果。
 #[derive(Debug, Default)]
 pub(crate) struct IdMap {
-    oid_to_cloid: DashMap<String, String>,
-    cloid_to_oid: DashMap<String, String>,
+    oid_to_cloid: DashMap<String, (String, u64)>,
+    cloid_to_oid: DashMap<String, (String, u64)>,
+    /// 登记序号（淘旧依据；单表分配，双表存同值）。
+    seq: AtomicU64,
 }
+
+/// IdMap 容量硬上限：远超单进程合理在途订单量，正常靠终态清理不触顶；
+/// 触顶说明回报通道长期异常，此时淘旧兜底防无界增长。
+const ID_MAP_CAP: usize = 10_000;
 
 impl IdMap {
     pub(crate) fn put(&self, oid: impl Into<String>, cloid: impl Into<String>) {
         let (o, c) = (oid.into(), cloid.into());
-        self.oid_to_cloid.insert(o.clone(), c.clone());
-        self.cloid_to_oid.insert(c, o);
+        let s = self.seq.fetch_add(1, Ordering::Relaxed);
+        self.oid_to_cloid.insert(o.clone(), (c.clone(), s));
+        self.cloid_to_oid.insert(c, (o, s));
+        self.evict_over_cap();
     }
+
+    /// 超容淘汰：反复找最小序号条目成对删除直至回到上限内。
+    /// 仅在触顶后每 put 一次扫一遍 O(n)，n 有界（ID_MAP_CAP）。
+    fn evict_over_cap(&self) {
+        while self.oid_to_cloid.len() > ID_MAP_CAP {
+            // 迭代期间不得再取同一分片锁：先取出目标再删。
+            let victim = self
+                .oid_to_cloid
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| (e.key().clone(), e.value().clone()));
+            let Some((oid, (cloid, s))) = victim else { break };
+            tracing::warn!(oid = %oid, cloid = %cloid, "IdMap 触顶淘汰最旧映射，按重启语义收敛");
+            self.remove_pair(&oid, &cloid, s);
+        }
+    }
+
+    /// 成对删除（双向值一致才删，防并发重登误删新条目）。
+    fn remove_pair(&self, oid: &str, cloid: &str, s: u64) {
+        let hit = self
+            .oid_to_cloid
+            .remove_if(oid, |_, v| v.0 == cloid && v.1 == s)
+            .is_some();
+        if hit {
+            self.cloid_to_oid
+                .remove_if(cloid, |_, v| v.0 == oid && v.1 == s);
+        }
+    }
+
+    /// 终态清理入口（用户流终态帧 / 撤单成功 ack / 查单终态）：成对删除。
+    pub(crate) fn remove(&self, oid: &str) {
+        if let Some((_, (cloid, s))) = self.oid_to_cloid.remove(oid) {
+            self.cloid_to_oid
+                .remove_if(&cloid, |_, v| v.0 == oid && v.1 == s);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.oid_to_cloid.len()
+    }
+
     pub(crate) fn oid_of(&self, cloid: &str) -> Option<String> {
-        self.cloid_to_oid.get(cloid).map(|x| x.clone())
+        self.cloid_to_oid.get(cloid).map(|x| x.0.clone())
     }
     pub(crate) fn cloid_of(&self, oid: &str) -> Option<String> {
-        self.oid_to_cloid.get(oid).map(|x| x.clone())
+        self.oid_to_cloid.get(oid).map(|x| x.0.clone())
     }
 }
 
@@ -599,6 +655,8 @@ impl ExchangeApi for PolymarketUser {
                 .unwrap_or("未列入 canceled");
             anyhow::bail!("polymarket 拒绝撤单：{reason}");
         }
+        // 撤单成功即终态：清理映射（N1 有界策略的事件驱动入口之一）。
+        self.ids.remove(&oid);
         Ok(OrderAck {
             accepted: true,
             client_order_id: order.client_order_id.clone(),
@@ -623,9 +681,15 @@ impl ExchangeApi for PolymarketUser {
         };
         let path = format!("/data/order/{oid}");
         match self.signed(reqwest::Method::GET, &path, &[], None).await {
-            Ok(v) if !v.is_null() && v.get("id").is_some() => OrderLookup::Found(
-                mapping::map_order(&v, instrument, Some(order.client_order_id.clone())),
-            ),
+            Ok(v) if !v.is_null() && v.get("id").is_some() => {
+                let state =
+                    mapping::map_order(&v, instrument, Some(order.client_order_id.clone()));
+                // 查单见终态同样清理映射（N1；回报已收敛或即将收敛）。
+                if state.status.is_terminal() {
+                    self.ids.remove(&oid);
+                }
+                OrderLookup::Found(state)
+            }
             // 空应答 = 交易所确认查无。
             Ok(_) => OrderLookup::NotExists,
             Err(e) => {
@@ -705,6 +769,56 @@ mod idmap_tests {
         assert_eq!(m.oid_of("0xcloid").as_deref(), Some("0xoid"));
         assert_eq!(m.cloid_of("0xoid").as_deref(), Some("0xcloid"));
         assert_eq!(m.oid_of("nope"), None);
+    }
+
+    #[test]
+    fn id_map_bounded_by_cap() {
+        // N1：持续登记远超上限的映射，len 必须钉死在 CAP（无界增长修复）。
+        let m = IdMap::default();
+        for i in 0..ID_MAP_CAP + 500 {
+            m.put(format!("0xo{i}"), format!("0xc{i}"));
+            if i % 97 == 0 {
+                assert!(m.len() <= ID_MAP_CAP, "put 后长度必须 ≤ CAP，实际 {}", m.len());
+            }
+        }
+        assert_eq!(m.len(), ID_MAP_CAP);
+    }
+
+    #[test]
+    fn id_map_evicts_oldest_and_keeps_inflight() {
+        // 触顶淘汰按登记序号最旧优先；后登记的在途映射不受影响，
+        // 且被淘条目的双向索引同时消失（无残链）。
+        let m = IdMap::default();
+        for i in 0..ID_MAP_CAP {
+            m.put(format!("0xo{i}"), format!("0xc{i}"));
+        }
+        assert_eq!(m.len(), ID_MAP_CAP);
+        m.put("0xfresh-oid", "0xfresh-cloid");
+        assert_eq!(m.len(), ID_MAP_CAP, "触顶后净增 0");
+        assert!(m.cloid_of("0xfresh-oid").is_some(), "最新在途映射不得被淘");
+        assert!(m.oid_of("0xfresh-cloid").is_some());
+        assert_eq!(m.cloid_of("0xo0"), None, "最旧条目应被淘");
+        assert_eq!(m.oid_of("0xc0"), None, "反向索引不得残留");
+        assert!(m.cloid_of(&format!("0xo{}", ID_MAP_CAP - 1)).is_some());
+    }
+
+    #[test]
+    fn id_map_remove_clears_pair_and_spares_others() {
+        // 终态清理只删目标对；其余在途映射不受影响（不误删）。
+        let m = IdMap::default();
+        m.put("0xa", "0xca");
+        m.put("0xb", "0xcb");
+        m.put("0xc", "0xcc");
+        m.remove("0xb");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.cloid_of("0xb"), None);
+        assert_eq!(m.oid_of("0xcb"), None);
+        assert_eq!(m.cloid_of("0xa").as_deref(), Some("0xca"));
+        assert_eq!(m.cloid_of("0xc").as_deref(), Some("0xcc"));
+        // 幂等：重复 remove / 未知 oid 不炸不吞。
+        m.remove("0xb");
+        m.remove("0xnever");
+        assert_eq!(m.len(), 2);
     }
 
     fn user_with(maker: &str) -> PolymarketUser {
@@ -1249,11 +1363,15 @@ mod rest_tests {
         ])
         .await;
         let u = user_at(&base).await;
+        // 预登映射：撤单成功属终态，须成对清理（N1 有界策略入口）。
+        u.ids().put("0xff354cd7", "0xc");
         let ack = u
             .cancel_order("1075", &OrderRef::new("0xc").with_exchange("0xff354cd7"))
             .await
             .expect("canceled");
         assert_eq!(ack.status, OrderStatus::Canceled);
+        assert_eq!(u.ids().cloid_of("0xff354cd7"), None, "终态后映射应清除");
+        assert_eq!(u.ids().oid_of("0xc"), None);
         let del = seen.lock().unwrap().pop().unwrap();
         let body: Value = serde_json::from_str(&del.body).unwrap();
         assert_eq!(body["order_id"], "0xff354cd7");
