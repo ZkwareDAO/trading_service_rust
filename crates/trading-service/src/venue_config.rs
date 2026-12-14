@@ -664,7 +664,10 @@ mod tests {
             rest_base_url: "http://127.0.0.1:9300".into(),
             ..Default::default()
         };
-        assert_eq!(part.endpoints().data_rest, "https://data-api.polymarket.com");
+        assert_eq!(
+            part.endpoints().data_rest,
+            "https://data-api.polymarket.com"
+        );
     }
 
     #[test]

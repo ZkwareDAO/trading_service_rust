@@ -408,16 +408,18 @@ mod tests {
         let bf_calls = Arc::clone(&calls);
         let backfill: BackfillFn = Arc::new(move || {
             bf_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::ready(vec![AccountEvent::Order(crate::api::OrderState {
-                client_order_id: Some("0xcbfid".into()),
-                exchange_order_id: Some("0xbfid".into()),
-                instrument: "999".into(),
-                status: OrderStatus::New,
-                filled_quantity: rust_decimal::Decimal::ZERO,
-                average_price: None,
-                position_side: OrderPositionSide::Both,
-                venue_extra: None,
-            })]))
+            Box::pin(std::future::ready(vec![AccountEvent::Order(
+                crate::api::OrderState {
+                    client_order_id: Some("0xcbfid".into()),
+                    exchange_order_id: Some("0xbfid".into()),
+                    instrument: "999".into(),
+                    status: OrderStatus::New,
+                    filled_quantity: rust_decimal::Decimal::ZERO,
+                    average_price: None,
+                    position_side: OrderPositionSide::Both,
+                    venue_extra: None,
+                },
+            )]))
         });
         let mut stream =
             connect_paced(format!("ws://{addr}/user"), creds, ids, backfill, true).unwrap();

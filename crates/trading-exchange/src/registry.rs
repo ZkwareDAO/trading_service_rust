@@ -62,8 +62,9 @@ impl ExchangeRegistry {
             http,
             deps.persist_bar_sink.clone(),
         ));
-        let polymarket: Arc<dyn VenueProvider> =
-            Arc::new(crate::polymarket::provider::PolymarketProvider::new(deps.clone()));
+        let polymarket: Arc<dyn VenueProvider> = Arc::new(
+            crate::polymarket::provider::PolymarketProvider::new(deps.clone()),
+        );
         // xili 排在前：同名端点名时本地模拟所优先（便于教学/联调覆盖）。
         let providers: Vec<Arc<dyn VenueProvider>> =
             vec![xili, deribit, hyperliquid, binance, polymarket];

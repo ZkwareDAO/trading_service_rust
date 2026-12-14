@@ -102,7 +102,9 @@ impl IdMap {
                 .iter()
                 .min_by_key(|e| e.value().1)
                 .map(|e| (e.key().clone(), e.value().clone()));
-            let Some((oid, (cloid, s))) = victim else { break };
+            let Some((oid, (cloid, s))) = victim else {
+                break;
+            };
             tracing::warn!(oid = %oid, cloid = %cloid, "IdMap 触顶淘汰最旧映射，按重启语义收敛");
             self.remove_pair(&oid, &cloid, s);
         }
@@ -887,7 +889,11 @@ mod idmap_tests {
         for i in 0..ID_MAP_CAP + 500 {
             m.put(format!("0xo{i}"), format!("0xc{i}"));
             if i % 97 == 0 {
-                assert!(m.len() <= ID_MAP_CAP, "put 后长度必须 ≤ CAP，实际 {}", m.len());
+                assert!(
+                    m.len() <= ID_MAP_CAP,
+                    "put 后长度必须 ≤ CAP，实际 {}",
+                    m.len()
+                );
             }
         }
         assert_eq!(m.len(), ID_MAP_CAP);
@@ -1706,7 +1712,11 @@ mod rest_tests {
                 crate::api::AccountEvent::Order(b),
                 crate::api::AccountEvent::Order(c),
             ) => {
-                assert_eq!(a.client_order_id.as_deref(), Some("0xc1"), "命中映射补 cloid");
+                assert_eq!(
+                    a.client_order_id.as_deref(),
+                    Some("0xc1"),
+                    "命中映射补 cloid"
+                );
                 assert_eq!(a.exchange_order_id.as_deref(), Some("0xoid1"));
                 assert_eq!(a.instrument, "1075");
                 assert_eq!(a.status, OrderStatus::New);
@@ -1722,7 +1732,9 @@ mod rest_tests {
             .filter(|r| r.method == "GET" && r.path.starts_with("/data/orders"))
             .collect();
         assert_eq!(order_reqs.len(), 2, "应按游标翻页两次");
-        assert!(order_reqs[1].path.starts_with("/data/orders?next_cursor=Mg%3D%3D"));
+        assert!(order_reqs[1]
+            .path
+            .starts_with("/data/orders?next_cursor=Mg%3D%3D"));
         // L2 五头齐备（回填走签名而非匿名口）。
         let h = &order_reqs[0];
         assert_eq!(h.header("POLY_API_KEY"), Some(L2_API_KEY));
@@ -1736,7 +1748,12 @@ mod rest_tests {
     async fn backfill_degrades_on_error_and_accepts_bare_array() {
         let (base, _) = mock_server(vec![
             ("GET", "/auth/derive-api-key", 200, derive_ok()),
-            ("GET", "/data/orders", 500, "{\"error\":\"boom\"}".to_string()),
+            (
+                "GET",
+                "/data/orders",
+                500,
+                "{\"error\":\"boom\"}".to_string(),
+            ),
         ])
         .await;
         let u = user_at(&base).await;
