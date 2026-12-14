@@ -412,10 +412,17 @@ pub async fn batch_create_rules(
         .collect();
     crate::api::rules_batch::validate_entries(ref_entries).map_err(ApiError::bad_request)?;
 
-    // —— 第一遍：逐条构造并 insert（占位 action 原样存）——
+    // —— 第一遍：逐条构造并按链语义落库（占位 action 原样存）——
+    // 普通条目维持全局身份 find-or-update（重发复用同 id，不翻倍）。后继条目
+    // （被同批其它 entry 的 `rule:<ref>` 引用）**不再走全局身份去重**：链彼此
+    // 独立，两轮回落止盈的同口径后继必须是各自的行，否则前一轮终态后，后一轮
+    // 配置永远指向已终态行、再也无法触发。后继仅当全部前驱都复用了存量规则、
+    // 且其库存 action 已一致指向同一未删除同身份行 X 时才复用 X（保住同构重发
+    // 的幂等语义）；否则新建，由第二遍回填把前驱改指新行（含指向已终态行的
+    // 存量坏指针被动自修复）。
     let positions = state.store.position_repo().expect("position repo");
     let rules = state.store.rule_repo().expect("rule repo");
-    let mut inserted: Vec<WatchRule> = Vec::new();
+    let mut built: Vec<WatchRule> = Vec::with_capacity(req.rules.len());
     for rule_req in req.rules.iter() {
         let venue = rule_req
             .exchange
@@ -427,15 +434,79 @@ pub async fn batch_create_rules(
         let input = build_create_input(&state, resolved.id, rule_req)?;
         let rule =
             build_rule(&input, &positions).map_err(|e| ApiError::bad_request(e.to_string()))?;
-        // find-or-update：库存中已有同身份（未删）规则时复用，不新增，避免重发翻倍。
-        let stored = match rules.find_active_by_identity(&rule.identity()) {
-            Some(existing) => existing,
-            None => rules
-                .insert(rule)
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-        };
-        inserted.push(stored);
+        built.push(rule);
     }
+
+    // 按引用图拓扑决策：后继等全部前驱决策完毕再落库；若整轮无进展则为互引
+    // 成环（validate 不禁止环），剩余条目降级为普通条目维持现状口径。
+    let preds = crate::api::rules_batch::predecessor_index_map(
+        entries
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect(),
+    );
+    let mut stored: Vec<Option<WatchRule>> = vec![None; built.len()];
+    let mut reused_existing = vec![false; built.len()];
+    let mut waiting: Vec<usize> = (0..built.len()).collect();
+    let mut degraded = false;
+    loop {
+        let mut progressed = false;
+        let mut next_waiting = Vec::new();
+        for &i in &waiting {
+            if !degraded && preds[i].iter().any(|&p| stored[p].is_none()) {
+                next_waiting.push(i);
+                continue;
+            }
+            let rule = built[i].clone();
+            let row = if preds[i].is_empty() || degraded {
+                match rules.find_active_by_identity(&rule.identity()) {
+                    Some(existing) => {
+                        reused_existing[i] = true;
+                        existing
+                    }
+                    None => rules
+                        .insert(rule)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                }
+            } else {
+                let pred_facts = preds[i]
+                    .iter()
+                    .map(|&p| {
+                        let pred_row = stored[p].as_ref().expect("前驱条目必已先行决策");
+                        (
+                            reused_existing[p],
+                            crate::api::rules_batch::action_target_id(&pred_row.action),
+                        )
+                    })
+                    .collect();
+                let reusable = crate::api::rules_batch::shared_existing_target(pred_facts)
+                    .and_then(|id| rules.get(id))
+                    .filter(|x| x.identity() == rule.identity());
+                match reusable {
+                    Some(x) => {
+                        reused_existing[i] = true;
+                        x
+                    }
+                    None => rules
+                        .insert(rule)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                }
+            };
+            stored[i] = Some(row);
+            progressed = true;
+        }
+        if next_waiting.is_empty() {
+            break;
+        }
+        if !progressed {
+            degraded = true;
+        }
+        waiting = next_waiting;
+    }
+    let inserted: Vec<WatchRule> = stored
+        .into_iter()
+        .map(|r| r.expect("第一遍必须完成每条的决策"))
+        .collect();
 
     // —— 第二遍：客户端 ref→真实 id 映射，update 回填 action ——
     let mut id_map = crate::api::rules_batch::RefIdMap::new();
@@ -1126,6 +1197,143 @@ mod tests {
             "value 相同且身份一致必须复用同 id"
         );
         assert_eq!(app.state.store.rule_repo().unwrap().list_active().len(), 1);
+    }
+
+    /// 回落止盈批量条目：roi 前驱（action=rule:dd）+ profit_drawdown 后继（pending）。
+    /// 客户端每轮配置仅 roi value 不同，后继口径完全一致。
+    fn dd_batch(pos_id: u64, roi_value: &str, close_pct: &str) -> String {
+        format!(
+            r#"{{"rules":[
+                {{"account":"test_binance","rule_type":"risk","position_id":{pos_id},
+                 "condition_kind":"roi","operator":">=","value":{roi_value},"action":"rule:dd"}},
+                {{"ref":"dd","account":"test_binance","rule_type":"risk",
+                 "position_id":{pos_id},"condition_kind":"profit_drawdown",
+                 "operator":">=","value":0.05,"quantity_pct":{close_pct},
+                 "pending":true,"action":"self"}}
+            ]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn two_round_batches_get_independent_drawdown_rules() {
+        // 缺陷核心回归：第二轮 roi 0.6 的同身份回落规则不得复用第一轮的行，
+        // 两条链各自独立成行，否则第一轮终态后第二轮永远指向已终态规则。
+        let (router, pos_id, state) = app_with_long_position().await;
+
+        let (s1, v1) = post(
+            &router,
+            "/api/v1/rules/batch",
+            &dd_batch(pos_id, "0.5", "0.5"),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let roi1 = v1["data"]["list"][0]["id"].as_u64().unwrap();
+        let dd1 = v1["data"]["list"][1]["id"].as_u64().unwrap();
+        assert_eq!(v1["data"]["list"][0]["action"], format!("rule:{dd1}"));
+        assert_eq!(v1["data"]["list"][1]["status"], "pending");
+
+        let (s2, v2) = post(
+            &router,
+            "/api/v1/rules/batch",
+            &dd_batch(pos_id, "0.6", "1"),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK);
+        let roi2 = v2["data"]["list"][0]["id"].as_u64().unwrap();
+        let dd2 = v2["data"]["list"][1]["id"].as_u64().unwrap();
+
+        assert_ne!(roi2, roi1, "roi 阈值不同本就各自成行");
+        assert_ne!(dd2, dd1, "第二轮回落规则必须新建，不得跨链复用");
+        assert_eq!(
+            v2["data"]["list"][0]["action"],
+            format!("rule:{dd2}"),
+            "roi 0.6 必须指向自己的新回落行"
+        );
+        let repo = state.store.rule_repo().unwrap();
+        assert_eq!(repo.get(roi1).unwrap().action, format!("rule:{dd1}"));
+        assert_eq!(
+            repo.get(dd1).unwrap().status,
+            trading_models::WatchRuleStatus::Pending
+        );
+        assert_eq!(
+            repo.get(dd2).unwrap().status,
+            trading_models::WatchRuleStatus::Pending
+        );
+        assert_eq!(repo.list_non_retired().len(), 4, "两条链共 4 条规则并存");
+    }
+
+    #[tokio::test]
+    async fn same_batch_resubmit_reuses_ids() {
+        // 同构重发幂等：前驱复用存量且其 action 已指向同身份后继 → 后继同样复用，
+        // 两轮返回的 id 集合不变（保住既有重发不翻倍语义）。
+        let (router, pos_id, state) = app_with_long_position().await;
+        let body = dd_batch(pos_id, "0.5", "0.5");
+
+        let (s1, v1) = post(&router, "/api/v1/rules/batch", &body).await;
+        assert_eq!(s1, StatusCode::OK);
+        let first: Vec<u64> = v1["data"]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect();
+
+        let (s2, v2) = post(&router, "/api/v1/rules/batch", &body).await;
+        assert_eq!(s2, StatusCode::OK);
+        let second: Vec<u64> = v2["data"]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(second, first, "原样重发不得新增行");
+        assert_eq!(
+            v2["data"]["list"][0]["action"],
+            format!("rule:{}", first[1])
+        );
+        assert_eq!(state.store.rule_repo().unwrap().list_non_retired().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resubmit_heals_pointer_to_retired() {
+        // 存量坏指针被动自修复：前驱仍 active 但其指向的后继已终态
+        // （deleted=1）→ 重发同轮配置时新建后继行并把前驱改指新行。
+        let (router, pos_id, state) = app_with_long_position().await;
+        let body = dd_batch(pos_id, "0.5", "0.5");
+
+        let (s1, v1) = post(&router, "/api/v1/rules/batch", &body).await;
+        assert_eq!(s1, StatusCode::OK);
+        let roi1 = v1["data"]["list"][0]["id"].as_u64().unwrap();
+        let dd1 = v1["data"]["list"][1]["id"].as_u64().unwrap();
+
+        // 模拟链一触发后的存量坏数据：后继行终态（retire 与 chain_fire 同为
+        // status=Retired+deleted=1）。
+        let (s, _) = post(
+            &router,
+            "/api/v1/rules/status",
+            &format!(r#"{{"ids":[{dd1}],"status":"retired"}}"#),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s2, v2) = post(&router, "/api/v1/rules/batch", &body).await;
+        assert_eq!(s2, StatusCode::OK);
+        let roi2 = v2["data"]["list"][0]["id"].as_u64().unwrap();
+        let dd2 = v2["data"]["list"][1]["id"].as_u64().unwrap();
+
+        assert_eq!(roi2, roi1, "前驱未终态仍应复用原行");
+        assert_ne!(dd2, dd1, "前驱指向终态行时必须新建后继");
+        assert_eq!(
+            v2["data"]["list"][0]["action"],
+            format!("rule:{dd2}"),
+            "前驱必须被改指新的非终态行"
+        );
+        let repo = state.store.rule_repo().unwrap();
+        assert!(repo.get(dd1).is_none(), "旧终态行保持 deleted，不复活");
+        assert_eq!(
+            repo.get(dd2).unwrap().status,
+            trading_models::WatchRuleStatus::Pending
+        );
     }
 
     #[tokio::test]

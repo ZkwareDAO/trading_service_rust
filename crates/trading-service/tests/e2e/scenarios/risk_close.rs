@@ -467,3 +467,82 @@ async fn r10_price_breakout_full_close() {
     assert_eq!(closes[0].status, trading_models::OrderStatus::Filled);
     assert_eq!(app.ledger.position(DEFAULT_INSTRUMENT), None);
 }
+
+#[tokio::test]
+async fn r11_two_round_drawdown_batches_fire_independently() {
+    // 回归场景（实现plan 2026-12-11 W2）：两轮 REST batch 添加回落止盈，第二轮
+    // （roi>=0.6）与第一轮回落规则身份完全同口径。修复前批量去重会把第二轮并入
+    // 第一轮的行，链一终态后 roi 0.6 的链式动作永远激活失败、余仓不平。
+    let app = common::start_sim().await;
+    let position = open_long(&app, "100", "2").await;
+
+    // 两轮批次：仅 roi 阈值不同；回落条件同为 profit_drawdown>=0.05（pending 后继），
+    // 第一轮平半仓保仓位，第二轮平掉剩余全部。
+    let batch = |roi: &str, pct: &str| {
+        serde_json::json!({ "rules": [
+            {"account": common::SIM_ACCOUNT, "exchange": common::SIM_EXCHANGE,
+             "rule_type": "risk", "position_id": position.id, "condition_kind": "roi",
+             "operator": ">=", "value": roi, "action": "rule:dd"},
+            {"ref": "dd", "account": common::SIM_ACCOUNT, "exchange": common::SIM_EXCHANGE,
+             "rule_type": "risk", "position_id": position.id,
+             "condition_kind": "profit_drawdown", "operator": ">=", "value": "0.05",
+             "quantity_pct": pct, "pending": true, "action": "self"}
+        ]})
+    };
+    let (status, v1) = app
+        .post_json("/api/v1/rules/batch", batch("0.5", "0.5"))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "第一轮 batch：{v1}");
+    let roi1 = v1["data"]["list"][0]["id"].as_u64().unwrap();
+    let dd1 = v1["data"]["list"][1]["id"].as_u64().unwrap();
+    let (status, v2) = app
+        .post_json("/api/v1/rules/batch", batch("0.6", "1"))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "第二轮 batch：{v2}");
+    let roi2 = v2["data"]["list"][0]["id"].as_u64().unwrap();
+    let dd2 = v2["data"]["list"][1]["id"].as_u64().unwrap();
+    assert_ne!(dd2, dd1, "第二轮回落规则必须独立成行，不得跨链复用");
+
+    // 链一：峰值 105（roi 0.5）命中 roi 规则并激活回落后继；104.5 → 回落 0.05
+    // → 平半仓，链一两规则双双终态。
+    common::set_mark(&app, "105");
+    app.scan().await;
+    app.wait_for("链一激活回落后继", |a| {
+        a.rule(dd1).unwrap().status == WatchRuleStatus::Active
+    })
+    .await;
+    common::set_mark(&app, "104.5");
+    app.scan().await;
+    app.wait_for("链一半平且双双终态", |a| {
+        a.positions()
+            .first()
+            .is_some_and(|p| p.quantity == dec("1"))
+            && a.rule(roi1).unwrap().status == WatchRuleStatus::Retired
+            && a.rule(dd1).unwrap().status == WatchRuleStatus::Retired
+    })
+    .await;
+
+    // 链二：峰值 106（余 1 手，roi 0.6）命中；105.5 → 自峰值回落 0.05 → 平掉余仓。
+    common::set_mark(&app, "106");
+    app.scan().await;
+    app.wait_for("链二激活回落后继", |a| {
+        a.rule(dd2).unwrap().status == WatchRuleStatus::Active
+    })
+    .await;
+    common::set_mark(&app, "105.5");
+    app.scan().await;
+
+    // Assert：仓位清空；两条回落规则各自 Retired；两条 roi 规则完成；两笔 reduce_only。
+    app.wait_for("链二平掉余仓", |a| a.positions().is_empty())
+        .await;
+    app.wait_for("链二双双终态", |a| {
+        a.rule(roi2).unwrap().status == WatchRuleStatus::Retired
+            && a.rule(dd2).unwrap().status == WatchRuleStatus::Retired
+    })
+    .await;
+    let closes = reduce_only_orders(&app);
+    assert_eq!(closes.len(), 2, "两条链各一笔减平仓单");
+    assert_eq!(closes[0].quantity, dec("1"));
+    assert_eq!(closes[1].quantity, dec("1"));
+    assert_eq!(app.ledger.position(DEFAULT_INSTRUMENT), None);
+}
