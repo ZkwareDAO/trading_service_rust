@@ -141,6 +141,98 @@ impl IdMap {
     }
 }
 
+/// `/data/orders` 分页上限（防御坏游标死循环，与持仓分页同款）。
+const OPEN_ORDERS_MAX_PAGES: usize = 20;
+/// keyset 游标起止（py-clob-client 同值：base64 "MA=="=0、"LTE="=-1=结束）。
+const OPEN_ORDERS_FIRST_CURSOR: &str = "MA==";
+const OPEN_ORDERS_END_CURSOR: &str = "LTE=";
+
+/// 拉取开放订单（L2 签名 GET `/data/orders`，游标分页）→ 订单行列表。
+/// 信封 `{data,next_cursor}` 与裸数组两种形态兼容；失败上抛（调用方 warn 兜底）。
+pub(crate) async fn fetch_open_orders(
+    http: &Client,
+    rest: &str,
+    signer: &str,
+    creds: &L2Creds,
+) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut cursor = OPEN_ORDERS_FIRST_CURSOR.to_string();
+    for _ in 0..OPEN_ORDERS_MAX_PAGES {
+        let ts = chrono::Utc::now().timestamp() as u64;
+        let msg = auth::l2_message(ts, "GET", "/data/orders", None);
+        let sig = auth::l2_signature(&creds.secret_b64, &msg)?;
+        let v = http
+            .get(format!("{rest}/data/orders"))
+            .query(&[("next_cursor", cursor.as_str())])
+            .header("POLY_ADDRESS", signer)
+            .header("POLY_SIGNATURE", sig)
+            .header("POLY_TIMESTAMP", ts.to_string())
+            .header("POLY_API_KEY", &creds.api_key)
+            .header("POLY_PASSPHRASE", &creds.passphrase)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let rows = match &v {
+            Value::Array(a) => {
+                out.extend(a.iter().cloned());
+                break;
+            }
+            obj => obj
+                .get("data")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        out.extend(rows);
+        let Some(next) = v.get("next_cursor").and_then(|x| x.as_str()) else {
+            break;
+        };
+        if next.is_empty() || next == OPEN_ORDERS_END_CURSOR || next == cursor {
+            break;
+        }
+        cursor = next.to_string();
+    }
+    Ok(out)
+}
+
+/// 一条（重）连接后的在途单状态回填事件（审查 N2）：`/data/orders` 行 →
+/// [`OrderState`]，命中 IdMap 则补 cloid；未命中（重启后表空）留空 cid 由
+/// 宿主按落库 exchange_order_id 反查改写（event.rs 通用回查路径）。
+/// 任何失败只 warn 返回空——WS 帧与仓位对账是既有兜底，回填是增强非依赖。
+pub(crate) async fn backfill_open_orders(
+    http: Client,
+    rest: String,
+    signer: String,
+    creds: L2Creds,
+    ids: Arc<IdMap>,
+) -> Vec<crate::api::AccountEvent> {
+    let rows = match fetch_open_orders(&http, &rest, &signer, &creds).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "polymarket 在途单回填失败（WS/对账兜底不受影响）");
+            return Vec::new();
+        }
+    };
+    let mut evs = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let oid = row.get("id").and_then(|x| x.as_str()).unwrap_or_default();
+        let cloid = if oid.is_empty() {
+            None
+        } else {
+            ids.cloid_of(oid)
+        };
+        evs.push(crate::api::AccountEvent::Order(mapping::map_order(
+            row, "", cloid,
+        )));
+    }
+    if !evs.is_empty() {
+        tracing::info!(count = evs.len(), "polymarket 在途单状态回填完成");
+    }
+    evs
+}
+
 // =====================================================================
 // 用户主体
 // =====================================================================
@@ -682,8 +774,7 @@ impl ExchangeApi for PolymarketUser {
         let path = format!("/data/order/{oid}");
         match self.signed(reqwest::Method::GET, &path, &[], None).await {
             Ok(v) if !v.is_null() && v.get("id").is_some() => {
-                let state =
-                    mapping::map_order(&v, instrument, Some(order.client_order_id.clone()));
+                let state = mapping::map_order(&v, instrument, Some(order.client_order_id.clone()));
                 // 查单见终态同样清理映射（N1；回报已收敛或即将收敛）。
                 if state.status.is_terminal() {
                     self.ids.remove(&oid);
@@ -747,10 +838,28 @@ impl AccountEventStream for PolymarketUser {
         &self,
     ) -> Result<BoxStream<'static, crate::api::AccountEvent>> {
         let creds = self.creds(false).await?;
+        // 每次（重）连接成功后经 GET /data/orders 回填在途单状态（N2）；
+        // 闭包只捕获廉价 clone 句柄，失败在闭包内 warn 消化。
+        let http = self.http.clone();
+        let rest = self.endpoints.rest.clone();
+        let signer = self.signer.clone();
+        let bcreds = creds.clone();
+        let bids = Arc::clone(&self.ids);
+        let backfill: crate::polymarket::user_stream::BackfillFn = Arc::new(move || {
+            let (http, rest, signer, creds, ids) = (
+                http.clone(),
+                rest.clone(),
+                signer.clone(),
+                bcreds.clone(),
+                Arc::clone(&bids),
+            );
+            Box::pin(async move { backfill_open_orders(http, rest, signer, creds, ids).await })
+        });
         crate::polymarket::user_stream::connect(
             self.endpoints.user_ws(),
             creds,
             Arc::clone(&self.ids),
+            backfill,
         )
     }
 }
@@ -804,7 +913,7 @@ mod idmap_tests {
 
     #[test]
     fn id_map_remove_clears_pair_and_spares_others() {
-        // 终态清理只删目标对；其余在途映射不受影响（不误删）。
+        // 终态清理只删目标对；其余在途映射（含同 cloid 前缀/同 seq 邻居）不受影响。
         let m = IdMap::default();
         m.put("0xa", "0xca");
         m.put("0xb", "0xcb");
@@ -815,7 +924,7 @@ mod idmap_tests {
         assert_eq!(m.oid_of("0xcb"), None);
         assert_eq!(m.cloid_of("0xa").as_deref(), Some("0xca"));
         assert_eq!(m.cloid_of("0xc").as_deref(), Some("0xcc"));
-        // 幂等：重复 remove / 未知 oid 不炸不吞。
+        // 幂等：重复 remove 不炸不吞。
         m.remove("0xb");
         m.remove("0xnever");
         assert_eq!(m.len(), 2);
@@ -1551,6 +1660,116 @@ mod rest_tests {
         let u = user_at("http://127.0.0.1:1").await;
         let e = u.set_leverage("1075", 3).await.unwrap_err();
         assert!(e.to_string().contains("不支持"), "报错原文：{e}");
+    }
+
+    /// N2：（重）连后 GET /data/orders 回填——两页游标拼接、命中 IdMap 补 cloid、
+    /// 未命中行留空 cid（宿主按落库 oid 回查）、请求带 L2 五头。
+    #[tokio::test]
+    async fn backfill_open_orders_pages_and_maps_cloid() {
+        let page1 = serde_json::json!({
+            "data": [
+                {"id":"0xoid1","asset_id":"1075","side":"BUY","price":"0.52",
+                 "size_matched":"3","original_size":"10","status":"LIVE","order_type":"GTC"},
+                {"id":"0xoid2","asset_id":"1076","side":"SELL","price":"0.61",
+                 "size_matched":"0","original_size":"5","status":"LIVE","order_type":"GTC"}
+            ],
+            "next_cursor": "Mg=="
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [{"id":"0xoid3","asset_id":"1077","side":"BUY","price":"0.30",
+                      "size_matched":"0","original_size":"20","status":"LIVE","order_type":"GTC"}],
+            "next_cursor": "LTE="
+        })
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/data/orders?next_cursor=MA%3D%3D", 200, page1),
+            ("GET", "/data/orders?next_cursor=Mg%3D%3D", 200, page2),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        u.ids().put("0xoid1", "0xc1");
+        let creds = u.creds(false).await.expect("l2");
+        let evs = backfill_open_orders(
+            u.http.clone(),
+            u.endpoints.rest.clone(),
+            u.signer.clone(),
+            creds.clone(),
+            Arc::clone(&u.ids),
+        )
+        .await;
+        assert_eq!(evs.len(), 3, "两页共 3 行应全部回填");
+        match (&evs[0], &evs[1], &evs[2]) {
+            (
+                crate::api::AccountEvent::Order(a),
+                crate::api::AccountEvent::Order(b),
+                crate::api::AccountEvent::Order(c),
+            ) => {
+                assert_eq!(a.client_order_id.as_deref(), Some("0xc1"), "命中映射补 cloid");
+                assert_eq!(a.exchange_order_id.as_deref(), Some("0xoid1"));
+                assert_eq!(a.instrument, "1075");
+                assert_eq!(a.status, OrderStatus::New);
+                assert_eq!(a.filled_quantity, dec("3"));
+                assert_eq!(b.client_order_id, None, "未命中留空由宿主按 oid 回查");
+                assert_eq!(c.instrument, "1077");
+            }
+            other => panic!("期望三条 Order，得到 {other:?}"),
+        }
+        let reqs = seen.lock().unwrap();
+        let order_reqs: Vec<&Seen> = reqs
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/data/orders"))
+            .collect();
+        assert_eq!(order_reqs.len(), 2, "应按游标翻页两次");
+        assert!(order_reqs[1].path.starts_with("/data/orders?next_cursor=Mg%3D%3D"));
+        // L2 五头齐备（回填走签名而非匿名口）。
+        let h = &order_reqs[0];
+        assert_eq!(h.header("POLY_API_KEY"), Some(L2_API_KEY));
+        assert!(h.header("POLY_SIGNATURE").is_some());
+        assert!(h.header("POLY_PASSPHRASE").is_some());
+    }
+
+    /// N2 兜底面：/data/orders 出错 → 空事件 + 不 panic（WS/对账兜底不受影响）；
+    /// 裸数组应答形态兼容。
+    #[tokio::test]
+    async fn backfill_degrades_on_error_and_accepts_bare_array() {
+        let (base, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/data/orders", 500, "{\"error\":\"boom\"}".to_string()),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let creds = u.creds(false).await.expect("l2");
+        let evs = backfill_open_orders(
+            u.http.clone(),
+            u.endpoints.rest.clone(),
+            u.signer.clone(),
+            creds.clone(),
+            Arc::clone(&u.ids),
+        )
+        .await;
+        assert!(evs.is_empty(), "失败应降级为空");
+
+        let bare = serde_json::json!([{"id":"0xoid9","asset_id":"1","price":"0.5",
+            "size_matched":"0","original_size":"1","status":"LIVE"}])
+        .to_string();
+        let (base2, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/data/orders", 200, bare),
+        ])
+        .await;
+        let u2 = user_at(&base2).await;
+        let creds2 = u2.creds(false).await.expect("l2");
+        let evs2 = backfill_open_orders(
+            u2.http.clone(),
+            u2.endpoints.rest.clone(),
+            u2.signer.clone(),
+            creds2,
+            Arc::clone(&u2.ids),
+        )
+        .await;
+        assert_eq!(evs2.len(), 1, "裸数组也应解析一行");
     }
 
     fn dec(s: &str) -> Decimal {
