@@ -78,4 +78,17 @@ impl PositionProfile {
             fallback_valuation: Some((Venue::Ctp, MarketKind::Futures)),
         }
     }
+
+    /// Polymarket 预测市场档案：份额是 outcome token 的现货式持仓（单 token 只多
+    /// 不空，空头敞口=持有对立 token），对账产品形状取 Spot；入站/兜底均为
+    /// Polymarket 现货行情（二元份额价 0~1，USDC 成本口径重估 ROI/最大回撤）。
+    pub const fn polymarket() -> Self {
+        Self {
+            exchange: "polymarket",
+            instrument_type: InstrumentType::Spot,
+            quote_venue: Venue::Polymarket,
+            quote_kind: MarketKind::Spot,
+            fallback_valuation: Some((Venue::Polymarket, MarketKind::Spot)),
+        }
+    }
 }

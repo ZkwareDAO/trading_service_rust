@@ -20,6 +20,7 @@ use trading_core::quote::QuoteTable;
 use crate::api::ExchangeApi;
 use crate::deribit::prep::PrepConfig;
 use crate::hyperliquid::provider::HyperliquidConfig;
+use crate::polymarket::provider::PolymarketConfig;
 use crate::port::{MarketInterest, OrderEventSink, PositionSnapshotSink, QuoteObserver};
 use crate::position_profile::PositionProfile;
 
@@ -101,6 +102,8 @@ pub struct ProviderDeps {
     pub persist_bar_sink: Option<Arc<dyn crate::market::BarSink>>,
     /// Hyperliquid 可调参数（市价滑点）。
     pub hyperliquid: HyperliquidConfig,
+    /// Polymarket 可调参数（端点覆盖，空=官方）。
+    pub polymarket: PolymarketConfig,
     /// 行情订阅兴趣供给（宿主读仓位∪规则）；None=不做动态订阅。
     pub market_interest: Option<Arc<dyn MarketInterest>>,
     /// 下单预热登记（CTP 首单缺盘口时临时并入业务兴趣；其它所忽略）。

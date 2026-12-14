@@ -359,6 +359,7 @@ mod tests {
             ctp_dominants: Arc::new(trading_core::kline::DominantTable::new()),
             persist_bar_sink: None,
             hyperliquid: crate::hyperliquid::provider::HyperliquidConfig::default_config(),
+            polymarket: crate::polymarket::provider::PolymarketConfig::default(),
             market_interest: None,
             quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
             hist_fetch: crate::provider::HistoricalFetchConfig::default_for_backfill(),

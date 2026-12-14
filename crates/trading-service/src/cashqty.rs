@@ -105,6 +105,8 @@ pub(crate) fn market_key(exchange: &str, itype: InstrumentType) -> Option<(Venue
             Some((Venue::Hyperliquid, MarketKind::Futures))
         }
         ("ctp", InstrumentType::Futures) => Some((Venue::Ctp, MarketKind::Futures)),
+        // Polymarket outcome token 份额=现货式持仓（只多不空、无杠杆）。
+        ("polymarket", InstrumentType::Spot) => Some((Venue::Polymarket, MarketKind::Spot)),
         _ => None,
     }
 }
@@ -500,6 +502,12 @@ mod tests {
             market_key("deribit", InstrumentType::Option),
             Some((Venue::Deribit, MarketKind::Option))
         );
+        // Polymarket 份额：现货形状登记行。
+        assert_eq!(
+            market_key("polymarket", InstrumentType::Spot),
+            Some((Venue::Polymarket, MarketKind::Spot))
+        );
+        assert_eq!(market_key("polymarket", InstrumentType::Futures), None);
         // 大小写不一致 / 未知所 / 形状不匹配：查无。
         assert_eq!(market_key("Deribit", InstrumentType::Option), None);
         assert_eq!(market_key("deribit", InstrumentType::Futures), None);

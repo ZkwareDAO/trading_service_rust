@@ -222,6 +222,8 @@ impl PositionReporter {
         // 播报要覆盖多产品账户，逐产品尝试（不支持的所/产品报错即跳过）。
         let products: &[&str] = match brief.exchange.as_str() {
             "deribit" => &["option"],
+            // polymarket 份额是现货式持仓（outcome token）。
+            "polymarket" => &["spot"],
             // binance/HL 当前仅永续；后续接入现货在此追加。
             _ => &["futures"],
         };
@@ -786,5 +788,254 @@ mod tests {
         assert_eq!(item.side, Side::Sell);
         assert_eq!(item.quantity, dec("0.5"));
         assert_eq!(item.roi, dec("0.05"));
+    }
+
+    // ---- W6：Polymarket 三类消息（开/平仓成交、ROI 告警、仓位播报）----
+    // 断言落 --bins 单测层（实现plan §5 裁定 v1.1）：mock webhook sink 收
+    // 渲染后的 markdown，验证「登记 NotifyProfiles/products 即出消息」，
+    // 证明通知路径零 polymarket 机制特判。
+
+    use std::sync::Mutex as StdMutex;
+
+    /// 起本地 webhook mock sink：记录每个 POST 的原始 body，应答企业微信成功形。
+    async fn spawn_sink() -> (String, Arc<StdMutex<Vec<String>>>) {
+        let got = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(
+                    |axum::extract::State(g): axum::extract::State<Arc<StdMutex<Vec<String>>>>,
+                     body: String| async move {
+                        g.lock().unwrap().push(body);
+                        r#"{"errcode":0,"errmsg":"ok"}"#
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&got));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/"), got)
+    }
+
+    /// 等 sink 收到至少 n 条（fire-and-forget 投递有异步窗口）。
+    async fn wait_frames(got: &Arc<StdMutex<Vec<String>>>, n: usize) {
+        for _ in 0..200 {
+            if got.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("sink 超时未收到 {n} 条，实际 {}", got.lock().unwrap().len());
+    }
+
+    /// stub provider：polymarket 名下返回固定份额持仓（播报 C 的交易所侧仿真）。
+    struct PmStubProvider;
+    struct PmStubApi;
+
+    #[async_trait::async_trait]
+    impl trading_exchange::api::ExchangeApi for PmStubApi {
+        fn exchange(&self) -> &str {
+            "polymarket"
+        }
+        async fn place_order(
+            &self,
+            _: &trading_exchange::api::PlaceOrderRequest,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn cancel_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn query_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> trading_exchange::api::OrderLookup {
+            trading_exchange::api::OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![PositionInfo {
+                instrument: "1075".into(),
+                instrument_type: trading_models::InstrumentType::Spot,
+                position_side: OrderPositionSide::Both,
+                signed_quantity: dec("100"),
+                entry_price: dec("0.42"),
+                mark_price: Some(dec("0.49")),
+                unrealized_pnl: Some(dec("7")),
+                leverage: Some(1),
+                multiplier: None,
+                notional: Some(dec("49")),
+                margin: Some(dec("42")),
+                update_ms: None,
+            }])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<trading_exchange::api::ReferencePrice> {
+            anyhow::bail!("stub")
+        }
+    }
+
+    impl trading_exchange::provider::VenueProvider for PmStubProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange.trim() == "polymarket"
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn trading_exchange::api::ExchangeApi>> {
+            Ok(Arc::new(PmStubApi))
+        }
+    }
+
+    /// 测试装配：polymarket 账户 + 注入 sink URL 的 NotifyHub + stub 注册表。
+    async fn pm_reporter() -> (
+        PositionReporter,
+        Arc<StdMutex<Vec<String>>>,
+        trading_store::positions::PositionRepo,
+        TestAppKeep,
+    ) {
+        let app =
+            crate::api::test_support::app_with_accounts("0,pm1,polymarket,0xaaa,0,0,0\n").await;
+        let (url, got) = spawn_sink().await;
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            url.clone(),
+        );
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            app.state.store.position_repo().unwrap(),
+            app.state.store.rule_repo().unwrap(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        let registry = Arc::new(
+            trading_exchange::registry::ExchangeRegistry::from_providers(vec![Arc::new(
+                PmStubProvider,
+            )]),
+        );
+        let positions = app.state.store.position_repo().unwrap();
+        let reporter = PositionReporter::new(
+            hub,
+            registry,
+            app.state.accounts.inner().clone(),
+            positions.clone(),
+            app.state.store.rule_repo().unwrap(),
+        );
+        (reporter, got, positions, TestAppKeep(app))
+    }
+
+    /// 包装 TestApp 防临时目录提前清理。
+    struct TestAppKeep(crate::api::test_support::TestApp);
+
+    /// 播报 C：经 stub get_positions 拉份额 → Position 通道出 markdown。
+    #[tokio::test]
+    async fn pm_broadcast_report_delivers_markdown() {
+        let (reporter, got, _repo, _keep) = pm_reporter().await;
+        reporter.run_once().await;
+        wait_frames(&got, 1).await;
+        let first = got.lock().unwrap()[0].clone();
+        // 企业微信 markdown 包体 + 播报标题带账户与所名 + token id 与价格。
+        assert!(first.contains("markdown"), "报文原文：{first}");
+        assert!(first.contains("仓位播报"), "报文原文：{first}");
+        assert!(first.contains("pm1"), "报文原文：{first}");
+        assert!(first.contains("polymarket"), "报文原文：{first}");
+        assert!(first.contains("1075"), "报文原文：{first}");
+    }
+
+    /// 告警 1：本地 polymarket 仓位 roi ≤ 档案阈值 → 告警 markdown，标题取真实所名。
+    #[tokio::test]
+    async fn pm_roi_alert_uses_registered_exchange_label() {
+        let (reporter, got, repo, _keep) = pm_reporter().await;
+        // 直接落一条已重估的活跃仓位（roi 字段即告警判定输入，与引擎同源）。
+        let mut p = trading_models::Position::new(1, "polymarket", "1075", Side::Buy);
+        p.quantity = dec("100");
+        p.pos_price = dec("0.42");
+        p.current_price = dec("0.30");
+        p.roi = dec("-0.285714");
+        p.leverage = 1;
+        repo.apply_diffs(trading_models::diff_positions(vec![p], vec![], 1))
+            .unwrap();
+
+        reporter.run_once().await;
+        // 告警 1 + 告警 2（无 risk 规则覆盖同样播报）至少两帧。
+        wait_frames(&got, 2).await;
+        let bodies = got.lock().unwrap();
+        let hit = bodies
+            .iter()
+            .any(|b| b.contains("告警仓位") && b.contains("polymarket"));
+        assert!(hit, "应见 polymarket 口径 ROI 告警，实际：{bodies:?}");
+        let norule = bodies
+            .iter()
+            .any(|b| b.contains("未设置盯盘规则仓位") && b.contains("polymarket"));
+        assert!(norule, "未设规则告警也应登记生效，实际：{bodies:?}");
+    }
+
+    /// 开/平仓成交：spot 形状订单走既有渲染（现货文案 + 合约代币行），
+    /// 成交通知不新增 polymarket 分支即出正确消息。
+    #[tokio::test]
+    async fn pm_fill_notifications_render_spot_wording() {
+        let (_reporter, _got, _repo, keep) = pm_reporter().await;
+        let app = &keep.0;
+        let (url, got) = spawn_sink().await;
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            app.state.store.position_repo().unwrap(),
+            app.state.store.rule_repo().unwrap(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        // 开仓成交单（spot + token id）。
+        let mut open = trading_models::Order::new(1, "0xc1", "polymarket", "1075", Side::Buy);
+        open.status = trading_models::OrderStatus::Filled;
+        open.instrument_type = trading_models::InstrumentType::Spot;
+        open.filled_price = dec("0.42");
+        open.filled_quantity = dec("100");
+        open.strategy_name = Some("s1".into());
+        hub.deliver(&open).await;
+        // 风控平仓成交单（reduce_only → Close 通道 + 盈亏行）。
+        let mut close = open.clone();
+        close.client_order_id = "0xc2".into();
+        close.side = Side::Sell;
+        close.reduce_only = true;
+        hub.deliver(&close).await;
+
+        wait_frames(&got, 2).await;
+        let bodies = got.lock().unwrap();
+        let open_msg = bodies
+            .iter()
+            .find(|b| b.contains("SpotOrder"))
+            .expect("开仓成交应走既有 SpotOrder 文案");
+        assert!(open_msg.contains("1075") && open_msg.contains("现货"));
+        let close_msg = bodies
+            .iter()
+            .find(|b| b.contains("新风控下单"))
+            .expect("平仓成交应走既有风控平仓文案");
+        assert!(close_msg.contains("平仓价格"));
     }
 }

@@ -67,6 +67,8 @@ pub mod testkit {
     pub struct AppLite {
         pub state: AppState,
         pub router: axum::Router,
+        /// 测试时钟句柄（跨日/时间推进用例 set/advance 后驱动 store tick）。
+        pub clock: std::sync::Arc<store_core::MockClock>,
     }
 
     /// 用给定目录与 account.csv 正文（不含表头；空串表示无账户）装配应用。
@@ -75,11 +77,21 @@ pub mod testkit {
     /// 通知通道等外部副作用关掉，供 crate 级 REST / 南向协议 / 持久化契约测试使用。
     /// `dir` 由调用方持有（集成测试用 `tempfile::TempDir`），本函数不清理目录。
     pub async fn app_with_accounts(dir: &std::path::Path, csv_body: &str) -> AppLite {
-        assemble_app(
+        app_with_accounts_and_venue(dir, csv_body, default_configs()).await
+    }
+
+    /// 同上，另注入 venue 配置（Polymarket 等端点覆盖到本地 mock server 用）。
+    pub async fn app_with_accounts_and_venue(
+        dir: &std::path::Path,
+        csv_body: &str,
+        venue: LoadedVenueConfigs,
+    ) -> AppLite {
+        assemble_app_with_venue(
             dir,
             csv_body,
             std::time::Duration::from_millis(100),
             builtin_registry_factory(),
+            venue,
         )
         .await
     }
@@ -94,6 +106,24 @@ pub mod testkit {
         position_debounce: std::time::Duration,
         registry_factory: RegistryFactory,
     ) -> AppLite {
+        assemble_app_with_venue(
+            dir,
+            csv_body,
+            position_debounce,
+            registry_factory,
+            default_configs(),
+        )
+        .await
+    }
+
+    /// [`Self::assemble_app`] 的 venue 可注入版本（装配参数其余完全一致）。
+    pub async fn assemble_app_with_venue(
+        dir: &std::path::Path,
+        csv_body: &str,
+        position_debounce: std::time::Duration,
+        registry_factory: RegistryFactory,
+        venue: LoadedVenueConfigs,
+    ) -> AppLite {
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -106,7 +136,8 @@ pub mod testkit {
             std::fs::write(&csv, format!("{ACCOUNT_HEADER}{csv_body}")).expect("写 account.csv");
         }
 
-        let clock: Arc<dyn store_core::Clock> = Arc::new(MockClock::new(1_700_000_000_000));
+        let mock = Arc::new(MockClock::new(1_700_000_000_000));
+        let clock: Arc<dyn store_core::Clock> = mock.clone();
         let init = Initialized::bootstrap(InitParams {
             data_dir: dir.to_str().expect("测试目录必须是 UTF-8 路径"),
             clock: Arc::clone(&clock),
@@ -148,12 +179,16 @@ pub mod testkit {
                 default_roi_alert_threshold(),
                 default_roi_alert_threshold(),
             )),
-            venue: default_configs(),
+            venue,
             registry_factory,
         });
 
         let router = router().with_state(state.clone());
-        AppLite { state, router }
+        AppLite {
+            state,
+            router,
+            clock: mock,
+        }
     }
 
     /// 管理面路由（与生产 `crate::admin_routes()` 同一份挂载），供接口测试复用。

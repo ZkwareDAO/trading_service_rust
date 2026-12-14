@@ -7,6 +7,10 @@
 //! open_drift_ticks = 5         # 市价开仓 mark±N tick
 //! [hyperliquid]
 //! slippage = "0.05"            # 市价 IOC 的滑点比率
+//! [polymarket]
+//! rest_base_url = ""           # CLOB REST 基址覆盖（空=官方，联调 mock server 用）
+//! data_base_url = ""           # data-api 基址覆盖（空=官方）
+//! ws_base_url = ""             # WS 基址覆盖（空=官方）
 //! ```
 
 use std::path::Path;
@@ -16,6 +20,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use trading_exchange::deribit::prep::PrepConfig;
 use trading_exchange::hyperliquid::provider::HyperliquidConfig;
+use trading_exchange::polymarket::provider::PolymarketConfig;
 
 /// 默认平仓价差阈值（绝对价差，BTC）。
 pub const DEFAULT_CLOSE_SPREAD_MAX: &str = "0.005";
@@ -46,6 +51,8 @@ pub struct LoadedVenueConfigs {
     pub deribit: PrepConfig,
     /// Hyperliquid：市价滑点。
     pub hyperliquid: HyperliquidConfig,
+    /// Polymarket：端点覆盖（默认空=官方）。
+    pub polymarket: PolymarketConfig,
     /// Binance：配置基线 K线标的（启动即订阅并全量落盘）。
     pub binance: BinanceVenueConfig,
     /// Xili 模拟所：配置基线 K线标的（读本地历史文件回放）。
@@ -295,6 +302,17 @@ impl Default for HyperliquidSection {
     }
 }
 
+/// polymarket 配置段：三个可选端点覆盖；缺省空=官方。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+struct PolymarketSection {
+    #[serde(default)]
+    rest_base_url: String,
+    #[serde(default)]
+    data_base_url: String,
+    #[serde(default)]
+    ws_base_url: String,
+}
+
 fn default_spread() -> Decimal {
     DEFAULT_CLOSE_SPREAD_MAX.parse().unwrap()
 }
@@ -361,6 +379,9 @@ struct VenueFile {
     /// 通知段（告警阈值）。
     #[serde(default)]
     notify: NotifySection,
+    /// Polymarket 段（端点覆盖）。
+    #[serde(default)]
+    polymarket: PolymarketSection,
     /// CTP 段（feature="ctp" 时由 registry 消费；缺失回退 vendored 缺省）。
     #[serde(default)]
     #[cfg(feature = "ctp")]
@@ -515,6 +536,11 @@ pub fn load(path: &Path) -> anyhow::Result<LoadedVenueConfigs> {
         hyperliquid: HyperliquidConfig {
             slippage: parsed.hyperliquid.slippage,
         },
+        polymarket: PolymarketConfig {
+            rest_base_url: parsed.polymarket.rest_base_url,
+            data_base_url: parsed.polymarket.data_base_url,
+            ws_base_url: parsed.polymarket.ws_base_url,
+        },
         binance: BinanceVenueConfig {
             kline_symbols: parsed.binance.kline_symbols,
         },
@@ -574,6 +600,7 @@ pub fn default_configs() -> LoadedVenueConfigs {
         hyperliquid: HyperliquidConfig {
             slippage: default_slippage(),
         },
+        polymarket: PolymarketConfig::default(),
         binance: BinanceVenueConfig::default(),
         xili: XiliVenueConfig::default(),
         kline: KlineConfig {
@@ -600,6 +627,10 @@ mod tests {
         assert_eq!(cfg.deribit.spread_threshold, "0.005".parse().unwrap());
         // hyperliquid 缺省 0.05。
         assert_eq!(cfg.hyperliquid.slippage, "0.05".parse().unwrap());
+        // 默认即官方端点（空覆盖经 PolymarketConfig::endpoints 回落官方）。
+        let e = default_configs().polymarket.endpoints();
+        assert_eq!(e.rest, "https://clob.polymarket.com");
+        assert_eq!(e.data_rest, "https://data-api.polymarket.com");
     }
 
     #[test]
@@ -611,6 +642,32 @@ mod tests {
         assert_eq!(cfg.hyperliquid.slippage, "0.02".parse().unwrap());
         // deribit 段缺失仍取默认。
         assert_eq!(cfg.deribit.drift_ticks, 5);
+    }
+
+    #[test]
+    fn parses_polymarket_endpoint_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("venue.toml");
+        std::fs::write(
+            &path,
+            "[polymarket]\nrest_base_url = \"http://127.0.0.1:9300/\"\ndata_base_url = \"http://127.0.0.1:9301\"\nws_base_url = \"ws://127.0.0.1:9302/ws\"\n",
+        )
+        .unwrap();
+        let cfg = load(&path).expect("ok");
+        let e = cfg.polymarket.endpoints();
+        // 尾斜杠被修剪，保证拼接 path 不出双斜杠。
+        assert_eq!(e.rest, "http://127.0.0.1:9300");
+        assert_eq!(e.data_rest, "http://127.0.0.1:9301");
+        assert_eq!(e.user_ws(), "ws://127.0.0.1:9302/ws/user");
+        // 未覆盖项仍为官方。
+        let part = PolymarketConfig {
+            rest_base_url: "http://127.0.0.1:9300".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            part.endpoints().data_rest,
+            "https://data-api.polymarket.com"
+        );
     }
 
     #[test]

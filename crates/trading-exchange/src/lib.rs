@@ -49,6 +49,8 @@ pub mod binance;
 pub mod deribit;
 /// Hyperliquid 永续合约适配器（与 binance/deribit 平级、同构）。
 pub mod hyperliquid;
+/// Polymarket 预测市场适配器（二元 outcome token CLOB；骨架对齐 hyperliquid）。
+pub mod polymarket;
 /// 本地模拟交易所 xili 适配器（教学案例所，与 binance 平级、同构）。
 pub mod xili;
 

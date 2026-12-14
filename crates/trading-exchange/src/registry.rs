@@ -62,8 +62,12 @@ impl ExchangeRegistry {
             http,
             deps.persist_bar_sink.clone(),
         ));
+        let polymarket: Arc<dyn VenueProvider> = Arc::new(
+            crate::polymarket::provider::PolymarketProvider::new(deps.clone()),
+        );
         // xili 排在前：同名端点名时本地模拟所优先（便于教学/联调覆盖）。
-        let providers: Vec<Arc<dyn VenueProvider>> = vec![xili, deribit, hyperliquid, binance];
+        let providers: Vec<Arc<dyn VenueProvider>> =
+            vec![xili, deribit, hyperliquid, binance, polymarket];
         // 仅 ctp feature 下会向列表 push，故 mut 按 cfg 重绑定（无 ctp 构建避免 unused_mut）。
         #[cfg(feature = "ctp")]
         let mut providers = providers;
