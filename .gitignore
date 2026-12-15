@@ -44,3 +44,6 @@ xtest/scenarios/*.state.json
 # 工具缓存目录：WSL 侧 codegraph 图谱缓存与 workbuddy 会话记忆，非仓库产物
 .codegraph-wsl/
 .workbuddy-ai/
+
+# superpowers 任务 ledger 与转审全量包（zkpr 流程约定 9d9c98f，交付后清理）
+.work/
