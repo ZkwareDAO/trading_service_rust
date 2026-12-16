@@ -45,17 +45,17 @@
 
 ### Task 1: `signature_type` 配置与统一贯穿（先红后绿）
 
-- [ ] **Step 1 红**：先写失败单测：
+- [x] **Step 1 红**：先写失败单测：
   - `port.rs`：`ApiSecretCreds` 带 `signature_type: 2` 可反序列化并透传到 `ExchangeCredential::ApiSecret`；省略时为 `None`（旧 JSON 兼容）；`credential_from_json("polymarket", ... signature_type=3)` 报错，`binance` 不因该字段报错。
   - `provider.rs`：凭证配置 `signature_type=Some(2)` 时 `p.user("a")` 成功且用户 `signature_type()==2`；`Some(3)` 时建连报错。
   - `venue.rs`：`PolymarketUser::new` 显式 `Some(2)` 生效（即使 maker!=signer）；`Some(3)` 报错；缺省仍 maker==signer→0、否则→1；`get_balance` mock 断言 query `signature_type=2`；`place_order` mock 断言请求体 `order.signatureType==2` 且 EIP-712 `signature` 可用同字段复算一致（与 type=0 复算结果不同）。
-- [ ] **Step 2**：运行 `cargo test -p trading-exchange --lib` 定向用例确认红（保留原始失败输出到 `.work/` 日志）。
-- [ ] **Step 3 实现**：`port.rs` 增字段与校验；`provider.rs` 透传；`venue.rs::new` 接收 `Option<u8>`、校验并决定默认；其它构造点同步编译。
-- [ ] **Step 4**：重跑定向用例确认绿，更新配置文档（`docs/接口文档.md`、`README.md`、`docs/内存和持久化管理.md`）。
+- [x] **Step 2**：运行 `cargo test -p trading-exchange --lib` 定向用例确认红（保留原始失败输出到 `.work/` 日志）。
+- [x] **Step 3 实现**：`port.rs` 增字段与校验；`provider.rs` 透传；`venue.rs::new` 接收 `Option<u8>`、校验并决定默认；其它构造点同步编译。
+- [x] **Step 4**：重跑定向用例确认绿，更新配置文档（`docs/接口文档.md`、`README.md`、`docs/内存和持久化管理.md`）。
 
 ### Task 2: 市价单缺 WS 盘口降级 REST `/book`（先红后绿）
 
-- [ ] **Step 1 红**：先写失败单测：
+- [x] **Step 1 红**：先写失败单测：
   - `market.rs`：`parse_book_levels` 对 REST `/book` 样本文档取 bids max / asks min；空数组返回 `(None, None)`；WS `book` 帧解析零回归。
   - `venue.rs::rest_tests`：
     - 预置规则、无本地行情、`OrderType::Market` 买入 → mock `GET /book` 返回含 bids/asks 的盘口、`POST /order` 成功；断言 `placed_price=ask`、`orderType=FAK`、`GET /book?token_id=1075` 恰好一次；卖单取 bid。
@@ -63,13 +63,13 @@
     - `/book` 返回空盘口（bids/asks 空）→ 明确预检错误（含「盘口为空」），`Rejected`，不产生 `POST /order`。
     - 本地 WS 盘口存在时行为不变且不请求 `/book`（既有 `place_market_maps_to_fak_with_book_bound` 断言补强）。
     - 规则与盘口同时缺失时一次 `/book` 响应同时完成规则解析与盘口定价（请求次数为 1）。
-- [ ] **Step 2**：运行定向用例确认红（当前 `prepare_order` 直接报「行情未就绪」/无处调用 REST `/book`；保留失败输出）。
-- [ ] **Step 3 实现**：`market.rs` 抽 `parse_book_levels`；`services.rs::fetch_book` 提为 `pub(crate)`；`venue.rs::place_order` 按需一次拉取并合并规则/盘口，REST 失败或空盘口返回明确预检错误。
-- [ ] **Step 4**：重跑确认绿；同步更新既有「无盘口 defer」的 place_order 用例为新的「REST 失败预检错误」语义（纯函数 `prepare_order` 的 Defer 单测保留）。
+- [x] **Step 2**：运行定向用例确认红（当前 `prepare_order` 直接报「行情未就绪」/无处调用 REST `/book`；保留失败输出）。
+- [x] **Step 3 实现**：`market.rs` 抽 `parse_book_levels`；`services.rs::fetch_book` 提为 `pub(crate)`；`venue.rs::place_order` 按需一次拉取并合并规则/盘口，REST 失败或空盘口返回明确预检错误。
+- [x] **Step 4**：重跑确认绿；同步更新既有「无盘口 defer」的 place_order 用例为新的「REST 失败预检错误」语义（纯函数 `prepare_order` 的 Defer 单测保留）。
 
 ### Task 3: `signed()` 错误分桶与动作化文案（先红后绿）
 
-- [ ] **Step 1 红**：先写失败单测（`venue.rs::rest_tests`）：
+- [x] **Step 1 红**：先写失败单测（`venue.rs::rest_tests`）：
   - POST `/order` 400 业务错误 → 含「拒绝下单」且 `classify_place_error==Rejected`（既有用例保留/加强）。
   - POST `/order` 429 → 含「应答不确定」、不含「拒绝下单」，`Indeterminate`。
   - POST `/order` 503 且响应体非 JSON → 含「应答不确定」、不含「拒绝下单」，`Indeterminate`。
@@ -78,17 +78,17 @@
   - GET `/data/order/{id}` 404 → 报错含「查单」、不含「拒绝下单」。
   - DELETE `/order` 500 → 含「撤单」与「应答不确定」、不含「拒绝下单」。
   - GET `/balance-allowance` 403 → 含「查余额」、不含「拒绝下单」。
-- [ ] **Step 2**：运行定向用例确认红（现实现全部 `拒绝下单` 文案、429/5xx 被判 Rejected）。
-- [ ] **Step 3 实现**：`signed()` 按 method/path 选动作词（POST `/order`=下单、DELETE=撤单、GET `/data/order*`=查单、GET `/balance-allowance`=查余额、兜底=查询）；429/5xx → `{动作}应答不确定（HTTP code）`；401 清缓存保持鉴权失败文案；其余非 2xx：POST `/order` → `polymarket 拒绝下单：{err}（HTTP code）`，其余 → `polymarket {动作}被拒：{err}（HTTP code）`；`send()` 网络错包装为 `polymarket {动作}网络错误（应答不确定）：{e}`。`classify_place_error` 前缀逻辑不动。
-- [ ] **Step 4**：重跑确认绿；既有 4xx/网络/成交/余额/撤单/查单回归全绿。
+- [x] **Step 2**：运行定向用例确认红（现实现全部 `拒绝下单` 文案、429/5xx 被判 Rejected）。
+- [x] **Step 3 实现**：`signed()` 按 method/path 选动作词（POST `/order`=下单、DELETE=撤单、GET `/data/order*`=查单、GET `/balance-allowance`=查余额、兜底=查询）；429/5xx → `{动作}应答不确定（HTTP code）`；401 清缓存保持鉴权失败文案；其余非 2xx：POST `/order` → `polymarket 拒绝下单：{err}（HTTP code）`，其余 → `polymarket {动作}被拒：{err}（HTTP code）`；`send()` 网络错包装为 `polymarket {动作}网络错误（应答不确定）：{e}`。`classify_place_error` 前缀逻辑不动。
+- [x] **Step 4**：重跑确认绿；既有 4xx/网络/成交/余额/撤单/查单回归全绿。
 
 ### Task 4: 构建/测试/审查/交付（`/ecc:rust-build` + `/ecc:rust-test` + `/ecc:rust-review` + `/ecc:verify`）
 
-- [ ] `cargo fmt --all --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets`（基线既有告警如实记录，本改动行零新增）。
-- [ ] `cargo test -p trading-exchange --lib`、`cargo test -p trading-service --lib`、`cargo test --workspace` 全绿（保留日志）。
-- [ ] `git diff --exit-code -- Cargo.lock` 零依赖变更；密钥扫描（diff 无真实 key/secret/私钥、无配置文件读取/修改）。
-- [ ] `/ecc:rust-review` 自审（无子代理）：对照 ECC `rules/rust` + `rules/common` 检查所有权/错误处理/静默失败/硬编码；`/ecc:verify` 逐条验收三项修复 + 测试 + 安全红线。
-- [ ] 本地 commit（格式 `fix: ...`，不 push）；回写本 plan 的 dev 完成段与交付点，主本与 r2c 镜像分别本地 commit；写 `.work/polymarket-order-readiness-ledger.md`。
+- [x] `cargo fmt --all --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets`（基线既有告警如实记录，本改动行零新增）。
+- [x] `cargo test -p trading-exchange --lib`、`cargo test -p trading-service --lib`、`cargo test --workspace` 全绿（保留日志）。
+- [x] `git diff --exit-code -- Cargo.lock` 零依赖变更；密钥扫描（diff 无真实 key/secret/私钥、无配置文件读取/修改）。
+- [x] `/ecc:rust-review` 自审（无子代理）：对照 ECC `rules/rust` + `rules/common` 检查所有权/错误处理/静默失败/硬编码；`/ecc:verify` 逐条验收三项修复 + 测试 + 安全红线。
+- [x] 本地 commit（格式 `fix: ...`，不 push）；回写本 plan 的 dev 完成段与交付点，主本与 r2c 镜像分别本地 commit；写 `.work/polymarket-order-readiness-ledger.md`。
 
 ## Validation
 
@@ -118,3 +118,39 @@ git diff --exit-code -- Cargo.lock
 ## 状态段
 
 - 2026-12-16 创建（分支 `fix/polymarket-order-readiness`，基线 `fix/w34-polymarket-positions-balance@a7bfbb5`），待实施。
+
+## dev完成（2026-12-16）
+
+- **交付点**：分支 `fix/polymarket-order-readiness`（基线 `a7bfbb5`），代码 commit `d69f683`「fix: 加固 Polymarket 开平仓链路（signature_type/盘口降级/错误分桶）」，未 push。plan 主本初始 commit `43c8684`，r2c 镜像初始 commit `20f3627`；两份 plan 回写各一次本地 commit（不 push）。
+- **改动面**：12 文件 +721/−53（polymarket/venue.rs、polymarket/market.rs、polymarket/services.rs、polymarket/provider.rs、port.rs、binance/client.rs、ctp/provider.rs、trading-store/accounts.rs、account-tool.rs、docs/接口文档.md、docs/内存和持久化管理.md、README.md）；`Cargo.lock` 零 diff；不触碰 W34 仓位/余额读取逻辑。
+- **三项修复结论**：
+  1. `ApiSecretCreds` / `ExchangeCredential::ApiSecret` 增可选 `signature_type: Option<u8>`（`skip_serializing_if` 保持旧 JSON 形态）；`credential_from_json("polymarket", ...)` 与 `PolymarketUser::new` 拒绝 `>2`；`PolymarketProvider::user` 透传；`PolymarketUser::new` 显式 0/1/2 优先、缺省沿用 maker==signer→0/否则→1；余额 query 与下单 EIP-712 签名/请求体 `signatureType` 统一使用 `self.signature_type`（测试用 EIP-712 复算钉死 type=2 与 type=0 签名不同且与请求体一致）。
+  2. `market::parse_book_levels` 抽取 bids max/asks min 共享解析（WS `book` 帧与 REST `/book` 共用）；`services::fetch_book` 提为 `pub(crate)`；`place_order` 在 `OrderType::Market && book_of(token).is_none()` 时按需拉一次公开 `GET /book?token_id={token}`，规则同缺复用同一次响应；REST 失败/空盘口返回明确 `polymarket 预检：市价盘口获取失败/为空`（Rejected，未发 `/order`）。
+  3. `signed()` 按 method/path 生成动作名（下单/撤单/查单/查余额）；429/5xx 与 `send()` 网络错文案含「应答不确定」且不含「拒绝下单」（Indeterminate）；仅 POST `/order` 的其余 4xx 保留 `polymarket 拒绝下单`（Rejected）；撤单/查单/查余额分别输出 `撤单/查单/查余额被拒` 或 `应答不确定`；401 清空 L2 缓存并保持鉴权失败文案（Indeterminate）。
+- **红阶段证据**（`.work/polymarket-order-readiness-red-batch-a.log`、`...-red-batch-a-full.log`、`...-red-batch-b.log`）：
+  - Batch A（可编译行为失败）：`cargo test -p trading-exchange --lib` → `400 passed; 11 failed; 1 ignored`。失败包括 port `signature_type` 保留/`>2` 拒绝 2 例；市价 REST 降级 6 例（均为 `polymarket 预检：行情未就绪（市价缺对手价）：1075`）；错误分桶 3 例（429 文案为 `polymarket 拒绝下单：HTTP 错误（HTTP 429）`、网络错为 `error sending request...`、GET 查单 404 为 `polymarket 拒绝下单：order not found（HTTP 404）`）。
+  - Batch B（新接口/字段未实现编译失败）：`cargo test -p trading-exchange --lib --no-run` → 8 个错误（`ExchangeCredential::ApiSecret` 无 `signature_type` 字段、`PolymarketUser::new` 仍 6 参数、`parse_book_levels` 不存在、`signature_type()` 不存在）。
+- **绿阶段证据**（`.work/polymarket-order-readiness-green-exchange.log`、`...-test-exchange.log`、`...-test-service.log`、`...-test-workspace.log`、`...-build-check.log`、`...-clippy.log`、`...-fmt.log`）：
+  - `cargo test -p trading-exchange --lib`：`417 passed; 0 failed; 1 ignored`；
+  - `cargo test -p trading-service --lib`：`495 passed; 0 failed; 2 ignored`；
+  - `cargo test --workspace`：全部套件 `0 failed`（合计 `1452 passed; 4 ignored`）；
+  - `cargo fmt --all --check` exit 0；`cargo check --workspace --all-targets` exit 0；`cargo clippy --workspace --all-targets` exit 0（仅仓库既有告警：unused workspace deps、pricing/auth/codec/services/xili 既有 lint；本改动零新增告警）；
+  - `git diff --exit-code -- Cargo.lock` exit 0（依赖零变更）。
+- **审查与验证**：`/ecc:rust-review`（自审，无子代理）：对照 ECC `rules/rust` + `rules/common` 检查，无 CRITICAL/HIGH；错误分桶枚举完整、网络/5xx 不落 Rejected、无静默吞错（`unwrap_or(Value::Null)` 仅用于错误体解析且状态码分支仍在）、无新增硬编码凭证。`/ecc:verify`：逐条核对三项修复 + 单测 + fmt/check/clippy/test/Cargo.lock + 密钥扫描（diff 仅公开测试 fixture 引用，无配置文件/真实 key/私钥改动，安全红线满足）；目标环境验收不适用（本地开发未部署）。
+- **`git show --stat`**：
+```
+d69f683 fix: 加固 Polymarket 开平仓链路（signature_type/盘口降级/错误分桶）
+ README.md                                          |   2 +-
+ crates/trading-exchange/src/binance/client.rs      |   1 +
+ crates/trading-exchange/src/ctp/provider.rs        |   1 +
+ crates/trading-exchange/src/polymarket/market.rs   |  44 +-
+ crates/trading-exchange/src/polymarket/provider.rs |  41 ++
+ crates/trading-exchange/src/polymarket/services.rs |   8 +-
+ crates/trading-exchange/src/polymarket/venue.rs    | 596 +++++++++++++++++++--
+ crates/trading-exchange/src/port.rs                |  75 ++-
+ crates/trading-service/src/bin/account-tool.rs     |   1 +
+ crates/trading-store/src/accounts.rs               |   2 +
+ ...271\205\345\214\226\347\256\241\347\220\206.md" |   2 +-
+ ...216\245\345\217\243\346\226\207\346\241\243.md" |   1 +
+ 12 files changed, 721 insertions(+), 53 deletions(-)
+```
