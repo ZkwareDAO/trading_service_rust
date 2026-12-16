@@ -119,6 +119,13 @@ impl ExchangeRegistry {
         self.provider(exchange).is_some()
     }
 
+    /// 查询类 REST 入口的缺省产品：命中 provider 取其覆盖值，未注册回退 futures。
+    pub fn default_instrument_type(&self, exchange: &str) -> &'static str {
+        self.provider(exchange)
+            .map(|p| p.default_instrument_type())
+            .unwrap_or("futures")
+    }
+
     /// 入站标的符号按归属所归一（未注册所仅 trim）。供宿主写内存订单前调用。
     pub fn normalize_instrument(&self, exchange: &str, instrument: &str) -> String {
         match self.provider(exchange) {

@@ -35,11 +35,15 @@ pub async fn query_exchange_balance(
         .resolve_trading_account(&req.exchange, &req.account)
         .map_err(ApiError::account_not_configured)?;
 
-    // 与实时查仓同口径：产品缺省 futures；Deribit 等需显式传 option。
-    let instrument_type = req.instrument_type.as_deref().or(Some("futures"));
+    // 与实时查仓同口径：缺省产品按归属 provider 解析（多数所 futures；
+    // Polymarket 等纯现货式所 spot）；Deribit 等仍需显式传 option。
+    let instrument_type = req
+        .instrument_type
+        .as_deref()
+        .unwrap_or_else(|| state.exchanges.default_instrument_type(&req.exchange));
     let adapter = state
         .exchanges
-        .connect(&req.exchange, instrument_type, &req.account)
+        .connect(&req.exchange, Some(instrument_type), &req.account)
         .map_err(|e| ApiError::new(BizError::ExchangeFailure, format!("连接交易所失败: {e}")))?;
     let balances = adapter
         .get_balance()
@@ -74,7 +78,7 @@ mod tests {
     use tower::ServiceExt;
     use trading_exchange::api::BalanceInfo;
 
-    use crate::api::test_support::app_with_accounts;
+    use crate::api::test_support::{app_with_accounts, app_with_accounts_and_venue};
 
     async fn post(router: &Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
         let resp = router
@@ -191,5 +195,56 @@ mod tests {
         assert_eq!(rows[1]["currency"], "ETH");
         // 不回显 account_id。
         assert!(data.get("account_id").is_none());
+    }
+
+    const PM_TEST_CSV: &str = "0,pm1,polymarket,\"{\"\"api_key\"\":\"\"\"\",\"\"api_secret\"\":\"\"e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e\"\"}\",0,0,0\n";
+
+    async fn serve_mock(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn polymarket_balance_defaults_to_spot_and_reads_collateral() {
+        // Arrange：Polymarket 账户 + mock CLOB；请求不传 instrument_type。
+        let mock = Router::new()
+            .route(
+                "/auth/derive-api-key",
+                axum::routing::get(|| async {
+                    r#"{"apiKey":"k1","secret":"c2VjcmV0","passphrase":"p1"}"#
+                }),
+            )
+            .route(
+                "/balance-allowance",
+                axum::routing::get(|| async { r#"{"balance":"2500000","allowances":{}}"# }),
+            );
+        let base = serve_mock(mock).await;
+        let mut venue = crate::venue_config::default_configs();
+        venue.polymarket = trading_exchange::polymarket::provider::PolymarketConfig {
+            rest_base_url: base.clone(),
+            data_base_url: base,
+            ws_base_url: "ws://127.0.0.1:1".into(),
+        };
+        let app = app_with_accounts_and_venue(PM_TEST_CSV, venue).await;
+        let router = crate::api::router().with_state(app.state.clone());
+
+        // Act
+        let (status, v) = post(
+            &router,
+            "/api/v1/exchange/balance",
+            r#"{"exchange":"polymarket","account":"pm1"}"#,
+        )
+        .await;
+
+        // Assert：缺省产品解析为 spot，余额读取为 USDC。
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let balances = v["data"]["balances"].as_array().expect("balances");
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0]["currency"], "USDC");
+        assert_eq!(balances[0]["equity"].as_f64(), Some(2.5));
     }
 }

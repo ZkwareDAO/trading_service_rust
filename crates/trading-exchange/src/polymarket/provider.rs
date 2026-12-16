@@ -126,6 +126,11 @@ impl VenueProvider for PolymarketProvider {
         Some(crate::PositionProfile::polymarket())
     }
 
+    /// outcome token 份额是现货式持仓（build_api 仅接受 spot），查询缺省取 spot。
+    fn default_instrument_type(&self) -> &'static str {
+        "spot"
+    }
+
     /// 原生符号即 token id（十进制大整数字符串）：仅 trim，不大小写变换。
     fn normalize_instrument(&self, _exchange: &str, instrument: &str) -> String {
         instrument.trim().to_string()
@@ -296,6 +301,12 @@ mod tests {
         let prof = p.position_profile().expect("polymarket 档案已接入");
         assert_eq!(prof.exchange, "polymarket");
         assert_eq!(prof, crate::position_profile::PositionProfile::polymarket());
+    }
+
+    #[test]
+    fn default_instrument_type_is_spot() {
+        let p = PolymarketProvider::new(deps());
+        assert_eq!(p.default_instrument_type(), "spot");
     }
 
     #[test]

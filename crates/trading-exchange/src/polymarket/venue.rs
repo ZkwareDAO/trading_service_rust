@@ -806,6 +806,20 @@ impl ExchangeApi for PolymarketUser {
         Ok(out)
     }
 
+    /// CLOB L2 `GET /balance-allowance`（抵押品 USDC 余额；SDK fetchBalanceAllowance 同源）。
+    /// query 键为 snake_case：`asset_type=COLLATERAL` + `signature_type`（0=EOA/1=Proxy）；
+    /// L2 HMAC 只签 path 不含 query（与 `/data/orders` 口径一致）。
+    async fn get_balance(&self) -> Result<Vec<crate::api::BalanceInfo>> {
+        let query = [
+            ("asset_type", "COLLATERAL".to_string()),
+            ("signature_type", self.signature_type.to_string()),
+        ];
+        let v = self
+            .signed(reqwest::Method::GET, "/balance-allowance", &query, None)
+            .await?;
+        Ok(vec![mapping::map_balance_allowance(&v)?])
+    }
+
     async fn set_leverage(&self, _instrument: &str, _leverage: u32) -> Result<()> {
         anyhow::bail!("polymarket 为 outcome token 现货式持仓，无杠杆概念，不支持设置杠杆")
     }
@@ -1791,5 +1805,44 @@ mod rest_tests {
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_balance_reads_collateral_allowance_with_l2() {
+        let bal = serde_json::json!({
+            "balance": "1234567",
+            "allowances": {"0xabc": "1234567"}
+        })
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/balance-allowance", 200, bal),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let rows = u.get_balance().await.expect("balance");
+        assert_eq!(rows.len(), 1);
+        let b = &rows[0];
+        assert_eq!(b.currency, "USDC");
+        assert_eq!(b.equity, dec("1.234567"));
+        assert_eq!(b.available, dec("1.234567"));
+        assert_eq!(b.margin_used, None);
+        assert_eq!(b.unrealized_pnl, None);
+        assert_eq!(b.update_ms, None);
+
+        let reqs = seen.lock().unwrap();
+        let r = reqs
+            .iter()
+            .find(|r| r.path.starts_with("/balance-allowance"))
+            .expect("balance request");
+        assert_eq!(r.method, "GET");
+        assert!(r.path.contains("asset_type=COLLATERAL"), "path={}", r.path);
+        assert!(r.path.contains("signature_type=0"), "path={}", r.path);
+        assert_eq!(r.header("POLY_API_KEY"), Some(L2_API_KEY));
+        assert!(r.header("POLY_PASSPHRASE").is_some());
+        let ts = r.header("POLY_TIMESTAMP").unwrap();
+        let msg = format!("{ts}GET/balance-allowance");
+        let expect = auth::l2_signature(L2_SECRET_B64, &msg).unwrap();
+        assert_eq!(r.header("POLY_SIGNATURE"), Some(expect.as_str()));
     }
 }
