@@ -32,6 +32,9 @@ pub enum ExchangeCredential {
         /// 用户级选网：true=交易所测试网。下单 REST 与账户事件流据此建连；
         /// 交易所级公共行情/规则不随账户区分、恒定正式网。
         is_testnet: bool,
+        /// 可选签名类型（当前仅 Polymarket 消费：0=EOA / 1=POLY_PROXY / 2=GNOSIS_SAFE）。
+        /// 缺省 None：由各所按自身兼容口径推导（Polymarket 下 maker==signer→0，否则→1）。
+        signature_type: Option<u8>,
     },
     /// CTP 期货凭证（看穿式认证 7 件套）。
     Ctp {
@@ -143,6 +146,9 @@ pub struct ApiSecretCreds {
     /// 是否连接交易所测试网（缺省正式网）。
     #[serde(default)]
     pub is_testnet: bool,
+    /// 可选签名类型（仅 Polymarket 消费：0=EOA / 1=POLY_PROXY / 2=GNOSIS_SAFE）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_type: Option<u8>,
 }
 
 impl From<ApiSecretCreds> for ExchangeCredential {
@@ -153,6 +159,7 @@ impl From<ApiSecretCreds> for ExchangeCredential {
             api_passphrase: c.api_passphrase,
             position_mode: c.position_mode,
             is_testnet: c.is_testnet,
+            signature_type: c.signature_type,
         }
     }
 }
@@ -204,7 +211,17 @@ pub fn credential_from_json(exchange: &str, json: &str) -> anyhow::Result<Exchan
     if exchange == "ctp" {
         Ok(serde_json::from_str::<CtpCreds>(json)?.into())
     } else {
-        Ok(serde_json::from_str::<ApiSecretCreds>(json)?.into())
+        let creds: ApiSecretCreds = serde_json::from_str(json)?;
+        if exchange == "polymarket" {
+            if let Some(v) = creds.signature_type {
+                if v > 2 {
+                    anyhow::bail!(
+                        "polymarket credentials 的 signature_type 非法：{v}（仅支持 0=EOA / 1=POLY_PROXY / 2=GNOSIS_SAFE）"
+                    );
+                }
+            }
+        }
+        Ok(creds.into())
     }
 }
 
@@ -328,12 +345,14 @@ mod credential_schema_tests {
                 api_passphrase,
                 position_mode,
                 is_testnet,
+                signature_type,
             } => {
                 assert_eq!(api_key, "abc123");
                 assert_eq!(api_secret, "s3cret");
                 assert_eq!(api_passphrase, None);
                 assert_eq!(position_mode, PositionMode::Hedge);
                 assert!(is_testnet);
+                assert_eq!(signature_type, None);
             }
             ExchangeCredential::Ctp { .. } => panic!("应为 ApiSecret 凭证"),
         }
@@ -362,6 +381,60 @@ mod credential_schema_tests {
             }
             ExchangeCredential::Ctp { .. } => panic!("应为 ApiSecret 凭证"),
         }
+    }
+
+    #[test]
+    fn api_secret_creds_preserves_optional_signature_type() {
+        // 账户 credentials 可选配置 signature_type（Polymarket 0/1/2）。
+        let json = r#"{"api_key":"k","api_secret":"s","signature_type":2}"#;
+        let creds: ApiSecretCreds = serde_json::from_str(json).unwrap();
+        let back = serde_json::to_value(&creds).unwrap();
+        assert_eq!(
+            back.get("signature_type").and_then(|v| v.as_u64()),
+            Some(2),
+            "signature_type 必须被 schema 保留并回写：{back}"
+        );
+    }
+
+    #[test]
+    fn api_secret_creds_without_signature_type_keeps_legacy_json_shape() {
+        // 旧 credentials JSON 缺省该字段：序列化保持不出现（零破坏兼容）。
+        let json = r#"{"api_key":"k","api_secret":"s"}"#;
+        let creds: ApiSecretCreds = serde_json::from_str(json).unwrap();
+        let back = serde_json::to_value(&creds).unwrap();
+        assert!(
+            back.get("signature_type").is_none(),
+            "缺省 None 不得写入 JSON：{back}"
+        );
+    }
+
+    #[test]
+    fn api_secret_creds_signature_type_converts_to_credential() {
+        let creds: ApiSecretCreds =
+            serde_json::from_str(r#"{"api_key":"k","api_secret":"s","signature_type":2}"#).unwrap();
+        match ExchangeCredential::from(creds) {
+            ExchangeCredential::ApiSecret { signature_type, .. } => {
+                assert_eq!(signature_type, Some(2))
+            }
+            ExchangeCredential::Ctp { .. } => panic!("应为 ApiSecret 凭证"),
+        }
+    }
+
+    #[test]
+    fn credential_from_json_rejects_polymarket_signature_type_gt_two() {
+        // 仅 Polymarket 消费该字段：>2 明确拒绝；其他所不受影响。
+        let bad = r#"{"api_key":"k","api_secret":"s","signature_type":3}"#;
+        let e = credential_from_json("polymarket", bad).unwrap_err();
+        assert!(
+            e.to_string().contains("signature_type"),
+            "报错应点名字段：{e}"
+        );
+        assert!(credential_from_json(
+            "polymarket",
+            r#"{"api_key":"k","api_secret":"s","signature_type":2}"#
+        )
+        .is_ok());
+        assert!(credential_from_json("binance", bad).is_ok());
     }
 
     #[test]

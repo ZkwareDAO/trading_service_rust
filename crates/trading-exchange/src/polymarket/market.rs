@@ -53,6 +53,21 @@ fn json_dec(v: Option<&Value>) -> Option<Decimal> {
     })
 }
 
+/// 从盘口 JSON（WS `book` 帧或 REST `GET /book` 响应）提取最优买/卖价：
+/// bids 取最大值、asks 取最小值；空数组/缺字段对应侧为 None。
+pub(crate) fn parse_book_levels(v: &Value) -> (Option<Decimal>, Option<Decimal>) {
+    // bids 升序/asks 降序是文档顺序，取极值更稳（不依赖排序假设）。
+    let bid = v
+        .get("bids")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.iter().filter_map(|l| json_dec(l.get("price"))).max());
+    let ask = v
+        .get("asks")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.iter().filter_map(|l| json_dec(l.get("price"))).min());
+    (bid, ask)
+}
+
 /// 解析 market 帧为补丁列表；`PONG`/坏 JSON/无关帧 → None/空。
 pub(crate) fn parse_frame(raw: &str) -> Option<Vec<QuotePatch>> {
     if raw.trim() == "PONG" {
@@ -62,15 +77,7 @@ pub(crate) fn parse_frame(raw: &str) -> Option<Vec<QuotePatch>> {
     match v.get("event_type").and_then(|x| x.as_str()) {
         Some("book") => {
             let token = v.get("asset_id")?.as_str()?.to_string();
-            // bids 升序/asks 降序是文档顺序，取极值更稳（不依赖排序假设）。
-            let bid = v
-                .get("bids")
-                .and_then(|x| x.as_array())
-                .and_then(|a| a.iter().filter_map(|l| json_dec(l.get("price"))).max());
-            let ask = v
-                .get("asks")
-                .and_then(|x| x.as_array())
-                .and_then(|a| a.iter().filter_map(|l| json_dec(l.get("price"))).min());
+            let (bid, ask) = parse_book_levels(&v);
             Some(vec![QuotePatch {
                 token,
                 bid,
@@ -309,6 +316,25 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn parse_book_levels_extracts_best_bid_ask_and_handles_empty() {
+        let rest_book = serde_json::json!({
+            "market": "0x747",
+            "asset_id": "123",
+            "bids": [{"price": "0.08", "size": "10"}, {"price": "0.09", "size": "20"}],
+            "asks": [{"price": "0.99", "size": "10"}, {"price": "0.98", "size": "20"}]
+        });
+        assert_eq!(
+            parse_book_levels(&rest_book),
+            (Some(dec("0.09")), Some(dec("0.98")))
+        );
+        let empty = serde_json::json!({"bids": [], "asks": []});
+        assert_eq!(parse_book_levels(&empty), (None, None));
+        // 只有一侧的盘口也应按极值返回，缺失侧为 None。
+        let bid_only = serde_json::json!({"bids": [{"price": 0.4}], "asks": []});
+        assert_eq!(parse_book_levels(&bid_only), (Some(dec("0.4")), None));
     }
 
     #[test]

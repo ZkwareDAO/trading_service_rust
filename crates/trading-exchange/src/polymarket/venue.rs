@@ -34,8 +34,10 @@ use crate::polymarket::auth;
 use crate::polymarket::codec;
 use crate::polymarket::endpoint::Endpoints;
 use crate::polymarket::mapping;
+use crate::polymarket::market;
 use crate::polymarket::pricing;
 use crate::polymarket::rules;
+use crate::polymarket::services;
 
 /// 交易所规范名（registry 精确名）。
 pub(crate) const EXCHANGE: &str = "polymarket";
@@ -260,12 +262,15 @@ pub(crate) struct PolymarketUser {
 
 impl PolymarketUser {
     /// 构造：私钥推导 signer 地址；`maker` 为空时回退为 signer 地址（纯 EOA 账户）。
+    /// `signature_type` 可选：显式 0/1/2 原样采用；缺省按 maker==signer→0、否则→1 兼容推导；
+    /// >2 直接拒绝。
     pub(crate) fn new(
         http: Client,
         rules: Arc<OrderRuleTable>,
         quotes: Arc<QuoteTable>,
         maker: &str,
         secret: &str,
+        signature_type: Option<u8>,
         endpoints: Endpoints,
     ) -> Result<Self> {
         let s = secret.strip_prefix("0x").unwrap_or(secret);
@@ -286,11 +291,19 @@ impl PolymarketUser {
         } else {
             maker
         };
-        // maker 与签名者一致 → EOA(0)；否则视为代理钱包(1)。
-        let signature_type = if codec::address_lower(&codec::evm_address(&maker)?) == signer {
-            0
-        } else {
-            1
+        let signature_type = match signature_type {
+            Some(v) if v <= 2 => v,
+            Some(v) => anyhow::bail!(
+                "polymarket credentials 的 signature_type 非法：{v}（仅支持 0=EOA / 1=POLY_PROXY / 2=GNOSIS_SAFE）"
+            ),
+            // 缺省兼容：maker 与签名者一致 → EOA(0)；否则视为代理钱包(1)。
+            None => {
+                if codec::address_lower(&codec::evm_address(&maker)?) == signer {
+                    0
+                } else {
+                    1
+                }
+            }
         };
         Ok(Self {
             http,
@@ -311,6 +324,11 @@ impl PolymarketUser {
         &self.maker
     }
 
+    #[cfg(test)]
+    pub(crate) fn signature_type(&self) -> u8 {
+        self.signature_type
+    }
+
     /// id 映射句柄（用户流共享登记）。
     pub(crate) fn ids(&self) -> Arc<IdMap> {
         Arc::clone(&self.ids)
@@ -322,26 +340,6 @@ impl PolymarketUser {
 
     fn rule_row(&self, token: &str) -> Option<Arc<trading_models::OrderRule>> {
         self.rules.get(&self.rule_key(token))
-    }
-
-    /// 规则懒加载：表内缺 → `GET /book`（公共）→ 解析入表。
-    async fn ensure_rule(&self, token: &str) -> Result<Arc<trading_models::OrderRule>> {
-        if let Some(row) = self.rule_row(token) {
-            return Ok(row);
-        }
-        let v = self
-            .http
-            .get(format!("{}/book", self.endpoints.rest))
-            .query(&[("token_id", token)])
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-        let row = rules::parse_book(token, &v, chrono::Utc::now().timestamp_millis())?;
-        self.rules.put(row);
-        self.rule_row(token)
-            .ok_or_else(|| anyhow::anyhow!("polymarket 规则写入后读不到：{token}"))
     }
 
     /// 读内存行情盘口（市价定价与 prepare 预检共用）。
@@ -395,6 +393,11 @@ impl PolymarketUser {
     }
 
     /// 带 L2 签名头发私有请求；401 清缓存并给出可读错误（下轮重建）。
+    ///
+    /// 错误分桶（审计 B1/D4）：429/5xx 与网络错归「应答不确定」（Indeterminate，
+    /// 走 mark_unknown/对账收敛），文案不带「拒绝下单」；仅 POST `/order` 的其余
+    /// 4xx 业务拒绝保留「polymarket 拒绝下单」前缀（Rejected）；撤单/查单/查余额
+    /// 按动作命名文案，不再复用下单口径。
     async fn signed(
         &self,
         method: reqwest::Method,
@@ -403,6 +406,8 @@ impl PolymarketUser {
         body: Option<&str>,
     ) -> Result<Value> {
         let creds = self.creds(false).await?;
+        let action = request_action(&method, path);
+        let is_order_post = method == reqwest::Method::POST && path == "/order";
         let url = format!("{}{}", self.endpoints.rest, path);
         let ts = chrono::Utc::now().timestamp() as u64;
         let msg = auth::l2_message(ts, method.as_str(), path, body);
@@ -421,7 +426,10 @@ impl PolymarketUser {
                 .header("Content-Type", "application/json")
                 .body(b.to_string());
         }
-        let resp = req.send().await?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("polymarket {action}网络错误（应答不确定）：{e}"))?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             self.l2.lock().await.take();
@@ -429,12 +437,18 @@ impl PolymarketUser {
         }
         let v = resp.json::<Value>().await.unwrap_or(Value::Null);
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                anyhow::bail!("polymarket {action}应答不确定（HTTP {}）", status.as_u16());
+            }
             let err = v
                 .get("error")
                 .or_else(|| v.get("message"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("HTTP 错误");
-            anyhow::bail!("polymarket 拒绝下单：{err}（HTTP {}）", status.as_u16());
+            if is_order_post {
+                anyhow::bail!("polymarket 拒绝下单：{err}（HTTP {}）", status.as_u16());
+            }
+            anyhow::bail!("polymarket {action}被拒：{err}（HTTP {}）", status.as_u16());
         }
         Ok(v)
     }
@@ -461,6 +475,22 @@ impl PolymarketUser {
             .json::<Value>()
             .await?;
         Ok(v)
+    }
+}
+
+/// 按 method/path 生成私有请求动作名（错误文案分桶用；GET 查单/查余额与
+/// 撤单不再复用「下单」口径）。
+fn request_action(method: &reqwest::Method, path: &str) -> &'static str {
+    if method == reqwest::Method::POST && path == "/order" {
+        "下单"
+    } else if method == reqwest::Method::DELETE {
+        "撤单"
+    } else if path.starts_with("/data/order") {
+        "查单"
+    } else if path.starts_with("/balance-allowance") {
+        "查余额"
+    } else {
+        "查询"
     }
 }
 
@@ -609,13 +639,53 @@ impl ExchangeApi for PolymarketUser {
     async fn place_order(&self, req: &PlaceOrderRequest) -> Result<OrderAck> {
         let token = req.instrument.trim();
         // 前置：规则（tick/min 单量）+ 盘口（市价定价）。预检错误未触网 → Rejected。
-        let row = match self.ensure_rule(token).await {
-            Ok(r) => r,
-            // 规格获取失败可能只是网络抖动：不归 Rejected（订单确定未发出但
-            // 下轮可重试；保守走 UNKNOWN 由查单/对账收敛）。
-            Err(e) => anyhow::bail!("polymarket 规格获取失败：{e}"),
+        // 规则缺或市价缺本地 WS 盘口时按需拉一次公开 GET /book（同一响应复用）。
+        let local_book = self.book_of(token);
+        let need_rule = self.rule_row(token).is_none();
+        let need_market_book = req.order_type == OrderType::Market && local_book.is_none();
+        let fetched_book = if need_rule || need_market_book {
+            match services::fetch_book(&self.http, &self.endpoints, token).await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    if need_rule {
+                        // 规格获取失败可能只是网络抖动：不归 Rejected（订单确定未发出但
+                        // 下轮可重试；保守走 UNKNOWN 由查单/对账收敛）。
+                        anyhow::bail!("polymarket 规格获取失败：{e}");
+                    }
+                    anyhow::bail!("polymarket 预检：市价盘口获取失败：{token}：{e}");
+                }
+            }
+        } else {
+            None
         };
-        let prepared = match prepare_order(&row, self.book_of(token), req) {
+        let row = match self.rule_row(token) {
+            Some(r) => r,
+            None => {
+                let v = fetched_book.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("polymarket 规格获取失败：未拉取 /book：{token}")
+                })?;
+                let parsed = rules::parse_book(token, v, chrono::Utc::now().timestamp_millis())
+                    .map_err(|e| anyhow::anyhow!("polymarket 规格获取失败：{e}"))?;
+                self.rules.put(parsed);
+                self.rule_row(token)
+                    .ok_or_else(|| anyhow::anyhow!("polymarket 规则写入后读不到：{token}"))?
+            }
+        };
+        let book = match local_book {
+            Some(b) => Some(b),
+            None if req.order_type == OrderType::Market => {
+                let v = fetched_book
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("polymarket 预检：市价盘口获取失败：{token}"))?;
+                let levels = market::parse_book_levels(v);
+                if levels.0.is_none() && levels.1.is_none() {
+                    anyhow::bail!("polymarket 预检：市价盘口为空：{token}");
+                }
+                Some(levels)
+            }
+            None => None,
+        };
+        let prepared = match prepare_order(&row, book, req) {
             Ok(p) => p,
             Err(PlaceDeferOrErr::Err(e)) => return Err(e),
             Err(PlaceDeferOrErr::Defer(_)) => {
@@ -965,6 +1035,7 @@ mod idmap_tests {
             Arc::new(QuoteTable::new()),
             maker,
             secret,
+            None,
             Endpoints::official(),
         )
     }
@@ -990,6 +1061,46 @@ mod idmap_tests {
             u.maker_address(),
             "0x8ba1f109551bD432803012645Ac136ddd64DBA72"
         );
+    }
+
+    fn user_with_signature_type_at(
+        maker: &str,
+        secret: &str,
+        signature_type: Option<u8>,
+    ) -> Result<PolymarketUser> {
+        PolymarketUser::new(
+            Client::new(),
+            Arc::new(OrderRuleTable::new()),
+            Arc::new(QuoteTable::new()),
+            maker,
+            secret,
+            signature_type,
+            Endpoints::official(),
+        )
+    }
+
+    #[test]
+    fn explicit_signature_type_two_overrides_proxy_default() {
+        // 显式 GNOSIS_SAFE(2)：即使 maker 与 signer 不同也按配置使用 2。
+        let u = user_with_signature_type_at(
+            "0x8ba1f109551bD432803012645Ac136ddd64DBA72",
+            TEST_SECRET,
+            Some(2),
+        )
+        .expect("user");
+        assert_eq!(u.signature_type, 2);
+        assert_eq!(
+            u.maker_address(),
+            "0x8ba1f109551bD432803012645Ac136ddd64DBA72"
+        );
+    }
+
+    #[test]
+    fn explicit_signature_type_out_of_range_is_error() {
+        let e = user_with_signature_type_at("", TEST_SECRET, Some(3))
+            .err()
+            .expect(">2 应拒绝");
+        assert!(e.to_string().contains("signature_type"), "报错原文：{e}");
     }
 
     #[test]
@@ -1254,6 +1365,7 @@ mod rest_tests {
             Arc::new(QuoteTable::new()),
             "",
             TEST_SECRET,
+            None,
             Endpoints {
                 rest: base.to_string(),
                 data_rest: base.to_string(),
@@ -1395,9 +1507,8 @@ mod rest_tests {
     }
 
     #[tokio::test]
-    async fn place_market_without_book_defers_via_reject_and_classifies() {
-        // 盘口未热：place_order 报「预检」错（手动路径无 defer 语义），classify 归 Rejected
-        // ——下单未触网，交易所必然未受理。
+    async fn place_market_without_book_and_rest_book_failure_is_precheck_reject() {
+        // 无本地 WS 盘口且公开 REST /book 失败：明确预检错误（未触网），classify 归 Rejected。
         let (base, seen) =
             mock_server(vec![("GET", "/auth/derive-api-key", 200, derive_ok())]).await;
         let u = user_at(&base).await;
@@ -1405,14 +1516,324 @@ mod rest_tests {
             .place_order(&place_req(OrderType::Market, None, "10", Side::Buy))
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("行情未就绪"), "报错原文：{e}");
+        assert!(e.to_string().contains("市价盘口获取失败"), "报错原文：{e}");
         assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Rejected);
-        // 未产生除派生凭据外的请求。
+        // 未产生下单请求。
         assert!(seen
             .lock()
             .unwrap()
             .iter()
-            .all(|r| !r.path.starts_with("/order")));
+            .all(|r| !(r.method == "POST" && r.path.starts_with("/order"))));
+    }
+
+    fn book_ok(bid: &str, ask: &str) -> String {
+        serde_json::json!({
+            "market": "0xcond",
+            "asset_id": "1075",
+            "bids": [{"price": bid, "size": "100"}],
+            "asks": [{"price": ask, "size": "100"}],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": false
+        })
+        .to_string()
+    }
+
+    fn user_with_rules_at(base: &str, with_rule: bool) -> PolymarketUser {
+        let rules = Arc::new(OrderRuleTable::new());
+        if with_rule {
+            let row = rules::parse_book(
+                "1075",
+                &serde_json::json!({"tick_size": "0.01", "min_order_size": "1"}),
+                0,
+            )
+            .unwrap();
+            rules.put(row);
+        }
+        PolymarketUser::new(
+            Client::new(),
+            rules,
+            Arc::new(QuoteTable::new()),
+            "",
+            TEST_SECRET,
+            None,
+            Endpoints {
+                rest: base.to_string(),
+                data_rest: base.to_string(),
+                ws: base.to_string(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn place_market_falls_back_to_rest_book_when_ws_missing() {
+        let ok = serde_json::json!({"success": true, "orderID": "0xfak-rest", "status": "matched"})
+            .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/book", 200, book_ok("0.51", "0.53")),
+            ("POST", "/order", 200, ok),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let ack = u
+            .place_order(&place_req(OrderType::Market, None, "10", Side::Buy))
+            .await
+            .expect("ack");
+        assert_eq!(ack.placed_price, Some(dec("0.53")));
+        assert_eq!(ack.placed_type, Some(OrderType::Limit));
+        let reqs = seen.lock().unwrap();
+        let book_reqs: Vec<&Seen> = reqs
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/book"))
+            .collect();
+        assert_eq!(book_reqs.len(), 1, "缺本地盘口应按需拉一次 REST /book");
+        assert!(
+            book_reqs[0].path.contains("token_id=1075"),
+            "path={}",
+            book_reqs[0].path
+        );
+        let post = reqs
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/order")
+            .expect("应发起下单");
+        let body: Value = serde_json::from_str(&post.body).unwrap();
+        assert_eq!(body["orderType"], "FAK");
+    }
+
+    #[tokio::test]
+    async fn place_market_sell_uses_rest_book_bid() {
+        let ok = serde_json::json!({"success": true, "orderID": "0xfak-sell", "status": "matched"})
+            .to_string();
+        let (base, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/book", 200, book_ok("0.51", "0.53")),
+            ("POST", "/order", 200, ok),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let ack = u
+            .place_order(&place_req(OrderType::Market, None, "10", Side::Sell))
+            .await
+            .expect("ack");
+        assert_eq!(ack.placed_price, Some(dec("0.51")));
+    }
+
+    #[tokio::test]
+    async fn place_market_rest_book_http_error_is_precheck_reject() {
+        let (base, seen) = mock_server(vec![
+            ("GET", "/book", 500, "{\"error\":\"boom\"}".to_string()),
+            ("POST", "/order", 200, "{}".to_string()),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let e = u
+            .place_order(&place_req(OrderType::Market, None, "10", Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("polymarket 预检") && e.to_string().contains("市价盘口获取失败"),
+            "报错原文：{e}"
+        );
+        assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Rejected);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path.starts_with("/order"))));
+    }
+
+    #[tokio::test]
+    async fn place_market_rest_book_empty_is_precheck_reject() {
+        let empty = serde_json::json!({
+            "asset_id": "1075", "bids": [], "asks": [],
+            "min_order_size": "1", "tick_size": "0.01"
+        })
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/book", 200, empty),
+            ("POST", "/order", 200, "{}".to_string()),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let e = u
+            .place_order(&place_req(OrderType::Market, None, "10", Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("polymarket 预检") && e.to_string().contains("盘口为空"),
+            "报错原文：{e}"
+        );
+        assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Rejected);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path.starts_with("/order"))));
+    }
+
+    #[tokio::test]
+    async fn place_market_missing_rule_and_book_uses_single_rest_book_fetch() {
+        let ok = serde_json::json!({"success": true, "orderID": "0xfak-one", "status": "matched"})
+            .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/book", 200, book_ok("0.51", "0.53")),
+            ("POST", "/order", 200, ok),
+        ])
+        .await;
+        let u = user_with_rules_at(&base, false);
+        let ack = u
+            .place_order(&place_req(OrderType::Market, None, "10", Side::Buy))
+            .await
+            .expect("ack");
+        assert_eq!(ack.placed_price, Some(dec("0.53")));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.method == "GET" && r.path.starts_with("/book"))
+                .count(),
+            1,
+            "规则与盘口同缺时应复用同一次 /book 响应"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_429_and_5xx_are_indeterminate_without_reject_wording() {
+        for status in [429u16, 503] {
+            let (base, _) = mock_server(vec![
+                ("GET", "/auth/derive-api-key", 200, derive_ok()),
+                (
+                    "POST",
+                    "/order",
+                    status,
+                    "<html>upstream error</html>".to_string(),
+                ),
+            ])
+            .await;
+            let u = user_at(&base).await;
+            let e = u
+                .place_order(&place_req(OrderType::Limit, Some("0.52"), "10", Side::Buy))
+                .await
+                .unwrap_err();
+            let msg = e.to_string();
+            assert!(
+                msg.contains("应答不确定"),
+                "HTTP {status} 应归应答不确定：{msg}"
+            );
+            assert!(
+                !msg.contains("拒绝下单"),
+                "HTTP {status} 不应带拒绝下单：{msg}"
+            );
+            assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Indeterminate);
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_network_error_is_indeterminate_without_reject_wording() {
+        let u = user_at("http://127.0.0.1:1").await;
+        *u.l2.lock().await = Some(L2Creds {
+            api_key: L2_API_KEY.to_string(),
+            secret_b64: L2_SECRET_B64.to_string(),
+            passphrase: "pp".to_string(),
+        });
+        let e = u
+            .signed(reqwest::Method::POST, "/order", &[], Some("{}"))
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("应答不确定"), "网络错应归应答不确定：{msg}");
+        assert!(!msg.contains("拒绝下单"), "网络错不应带拒绝下单：{msg}");
+        assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Indeterminate);
+    }
+
+    #[tokio::test]
+    async fn signed_401_clears_l2_cache_and_stays_indeterminate() {
+        let (base, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            (
+                "POST",
+                "/order",
+                401,
+                serde_json::json!({"error":"unauthorized"}).to_string(),
+            ),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let e = u
+            .place_order(&place_req(OrderType::Limit, Some("0.52"), "10", Side::Buy))
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("401") && msg.contains("鉴权失败"),
+            "报错原文：{msg}"
+        );
+        assert!(!msg.contains("拒绝下单"), "401 不应带拒绝下单：{msg}");
+        assert_eq!(u.classify_place_error(&e), PlaceErrorKind::Indeterminate);
+        assert!(u.l2.lock().await.is_none(), "401 后必须清空 L2 缓存");
+    }
+
+    #[tokio::test]
+    async fn signed_non_order_failures_do_not_say_reject_order() {
+        // GET 查单 404 → 查单文案。
+        let (base, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            (
+                "GET",
+                "/data/order/",
+                404,
+                serde_json::json!({"error":"order not found"}).to_string(),
+            ),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        let e = u
+            .signed(reqwest::Method::GET, "/data/order/0xff", &[], None)
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("查单"), "GET 查单失败文案应含查单：{msg}");
+        assert!(!msg.contains("拒绝下单"), "查单失败不得复用拒绝下单：{msg}");
+
+        // DELETE 撤单 500 → 撤单 + 应答不确定。
+        let (base2, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("DELETE", "/order", 500, "{\"error\":\"boom\"}".to_string()),
+        ])
+        .await;
+        let u2 = user_at(&base2).await;
+        let e = u2
+            .cancel_order("1075", &OrderRef::new("0xc").with_exchange("0xff354cd7"))
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("撤单") && msg.contains("应答不确定"),
+            "报错原文：{msg}"
+        );
+        assert!(!msg.contains("拒绝下单"), "撤单失败不得复用拒绝下单：{msg}");
+
+        // GET 查余额 403 → 查余额文案。
+        let (base3, _) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            (
+                "GET",
+                "/balance-allowance",
+                403,
+                "{\"error\":\"forbidden\"}".to_string(),
+            ),
+        ])
+        .await;
+        let u3 = user_at(&base3).await;
+        let e = u3.get_balance().await.unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("查余额"), "查余额失败文案应含查余额：{msg}");
+        assert!(
+            !msg.contains("拒绝下单"),
+            "查余额失败不得复用拒绝下单：{msg}"
+        );
     }
 
     #[tokio::test]
@@ -1468,6 +1889,7 @@ mod rest_tests {
             Arc::new(QuoteTable::new()),
             "",
             TEST_SECRET,
+            None,
             Endpoints {
                 rest: "http://127.0.0.1:1".into(),
                 data_rest: "http://127.0.0.1:1".into(),
@@ -1805,6 +2227,102 @@ mod rest_tests {
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    /// 指向 mock 的用户主体（指定 signature_type），规则预置 token=1075。
+    async fn user_at_with_signature_type(base: &str, signature_type: Option<u8>) -> PolymarketUser {
+        let rules = Arc::new(OrderRuleTable::new());
+        let row = rules::parse_book(
+            "1075",
+            &serde_json::json!({"tick_size": "0.01", "min_order_size": "1"}),
+            0,
+        )
+        .unwrap();
+        rules.put(row);
+        PolymarketUser::new(
+            Client::new(),
+            rules,
+            Arc::new(QuoteTable::new()),
+            "",
+            TEST_SECRET,
+            signature_type,
+            Endpoints {
+                rest: base.to_string(),
+                data_rest: base.to_string(),
+                ws: base.to_string(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn signature_type_two_is_used_by_balance_and_order_signing() {
+        let ok = serde_json::json!({
+            "success": true, "errorMsg": "", "orderID": "0xsig2",
+            "status": "live", "makingAmount": "5.2", "takingAmount": "10"
+        })
+        .to_string();
+        let bal = serde_json::json!({
+            "balance": "1000000",
+            "allowances": {"0xabc": "1000000"}
+        })
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/balance-allowance", 200, bal),
+            ("POST", "/order", 200, ok),
+        ])
+        .await;
+        let u = user_at_with_signature_type(&base, Some(2)).await;
+
+        let rows = u.get_balance().await.expect("balance");
+        assert_eq!(rows.len(), 1);
+        let ack = u
+            .place_order(&place_req(OrderType::Limit, Some("0.52"), "10", Side::Buy))
+            .await
+            .expect("ack");
+        assert!(ack.accepted);
+
+        let reqs = seen.lock().unwrap();
+        let bal_req = reqs
+            .iter()
+            .find(|r| r.path.starts_with("/balance-allowance"))
+            .expect("balance request");
+        assert!(
+            bal_req.path.contains("signature_type=2"),
+            "余额查询必须使用配置的 signature_type：{}",
+            bal_req.path
+        );
+        let post = reqs
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/order")
+            .expect("order request");
+        let body: Value = serde_json::from_str(&post.body).unwrap();
+        let o = &body["order"];
+        assert_eq!(o["signatureType"], 2, "请求体 signatureType 必须为 2");
+
+        // EIP-712 签名必须与 signature_type=2 的字段复算一致（且不同于 type=0）。
+        let key = SigningKey::from_slice(&hex::decode(TEST_SECRET).unwrap()).unwrap();
+        let expected = |sig_type: u8| {
+            let fields = auth::OrderFields {
+                salt: o["salt"].as_u64().unwrap(),
+                maker: o["maker"].as_str().unwrap(),
+                signer: o["signer"].as_str().unwrap(),
+                token_id: o["tokenId"].as_str().unwrap(),
+                maker_amount: dec("5.20"),
+                taker_amount: dec("10"),
+                side: 0,
+                signature_type: sig_type,
+                timestamp_ms: o["timestamp"].as_str().unwrap().parse().unwrap(),
+                domain_version: "2",
+                exchange_address: rules::EXCHANGE_CTF_CONTRACT,
+            };
+            auth::sign_order(&key, &fields).unwrap()
+        };
+        let sig2 = expected(2);
+        let sig0 = expected(0);
+        assert_eq!(o["signature"].as_str(), Some(sig2.as_str()));
+        assert_ne!(sig2, sig0);
     }
 
     #[tokio::test]
