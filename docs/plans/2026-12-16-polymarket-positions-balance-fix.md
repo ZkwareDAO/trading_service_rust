@@ -98,3 +98,39 @@ git diff --exit-code -- Cargo.lock
 ## 状态段
 
 - 2026-12-16 创建（开发-hk W34），待实施。
+
+## dev完成（2026-12-16，开发-hk）
+
+- **交付点**：分支 `fix/w34-polymarket-positions-balance`（基线 `origin/feature/ctp-gateway@2910977`），代码 commit `28b57a7`「fix: 修复 Polymarket 仓位与余额读取 [W34]」，未 push。
+- **改动面**：8 文件（polymarket/mapping.rs、polymarket/provider.rs、polymarket/venue.rs、provider.rs、registry.rs、api/handlers/exchange_positions.rs、api/handlers/exchange_balance.rs、docs/接口文档.md），+271/−12；`Cargo.lock` 零 diff，`get_positions` 翻页/去重逻辑零改动（未吸收 W31）。
+- **根因确认**：
+  1. 入口缺省产品硬编码 futures，Polymarket provider 仅接受 spot → 两查询接口连接阶段失败（红阶段失败原文：`polymarket 仅支持 outcome token 份额（instrument_type=spot），收到 futures`）。修复为 provider 覆盖缺省产品（Polymarket=`spot`，其余仍 `futures`），两个 handler 经 `ExchangeRegistry` 取值。
+  2. `PolymarketUser` 缺失 `get_balance()` → 走默认实现报 `polymarket 不支持账户余额查询`（红阶段失败原文）。修复为实现 `GET /balance-allowance?asset_type=COLLATERAL&signature_type=..`（L2 签名只签 path，匹配 SDK `fetchBalanceAllowance`）并以 `balance/1_000_000` 映射 USDC `BalanceInfo`；缺失/非法余额显式报错。
+  3. 数据层 `positions_page/get_positions/mapping/endpoint` 对照 `@polymarket/client@0.23.0` 的 `listPositions` 逐项一致（`/v2/positions`、`user/limit/cursor`、`pagination.next_cursor`、蛇形字段），公开 data-api 只读实测通过，无改动。
+- **红阶段证据**（`.work/w34-red-balance.log`、`.work/w34-red-handlers.log`）：
+  - `polymarket::venue::rest_tests::get_balance_reads_collateral_allowance_with_l2` → FAILED「balance: polymarket 不支持账户余额查询」；
+  - `api::handlers::exchange_balance::tests::polymarket_balance_defaults_to_spot_and_reads_collateral` 与 `exchange_positions::tests::polymarket_positions_defaults_to_spot_when_omitted` → 均 FAILED 500，message「连接交易所失败: polymarket 仅支持 outcome token 份额（instrument_type=spot），收到 `futures`」。
+- **绿阶段证据**（日志 `.work/w34-test-*.log`、`.work/w34-clippy.log`、`.work/w34-fmt.log`、`.work/w34-build-check.log`）：
+  - `cargo test -p trading-exchange --lib`：399 passed / 0 failed / 1 ignored；
+  - `cargo test -p trading-exchange --lib polymarket`：87 passed / 0 failed；
+  - `cargo test -p trading-service --lib`：495 passed / 0 failed / 2 ignored；
+  - `cargo test --workspace`：全部套件 0 failed（合计 1434 passed / 4 ignored）；
+  - `cargo fmt --all --check` exit 0；`cargo check --workspace --all-targets` exit 0；
+  - `cargo clippy --workspace --all-targets` exit 0（仅仓库既有告警：Cargo.toml 未用依赖、pricing/auth/codec/xili/services 既有 lint；本次改动行零新增告警）；
+  - `git diff --exit-code -- Cargo.lock` exit 0（依赖零变更）；WSL 内 `cargo-audit` 未安装（command not found），按任务书以 `Cargo.lock` 零 diff 作为替代说明。
+- **审查与验证**：`/ecc:rust-review`（自审，无子代理）：无 CRITICAL/HIGH；已知 D4 错误前缀沿用 `signed()`（W30/W33 范围未动）、H1 独立未覆盖。`/ecc:verify`：构建/类型/格式/测试/密钥扫描/差异审查六项完成；diff 仅 8 个目标文件 + 测试 fixture（复用仓库既有公开测试私钥 `service.rs::PM_CSV`），无配置文件/真实凭证改动，安全红线满足。目标环境验收：不适用（本地代码修复，按任务不部署）。
+- **与 W30/W31 重叠结论**：独立，不重叠、不覆盖；W30（B1/D4）与 W31（H1）均未在分支基线合入，本次未触碰其代码路径。
+- **plan 提交**：主本初始 `0a44e1e`、r2c 镜像初始 `c693593`；完成后回写各一次本地 commit（不 push）。
+- **`git show --stat`**：
+```
+28b57a7 fix: 修复 Polymarket 仓位与余额读取 [W34]
+ crates/trading-exchange/src/polymarket/mapping.rs  | 63 ++++++++++++++++++-
+ crates/trading-exchange/src/polymarket/provider.rs | 11 ++++
+ crates/trading-exchange/src/polymarket/venue.rs    | 53 ++++++++++++++++
+ crates/trading-exchange/src/provider.rs            |  9 +++
+ crates/trading-exchange/src/registry.rs            |  7 ++
+ .../src/api/handlers/exchange_balance.rs           | 63 +++++++++++++++++--
+ .../src/api/handlers/exchange_positions.rs         | 73 ++++++++++++++++++++--
+ docs/接口文档.md                                   |  4 +-
+ 8 files changed, 271 insertions(+), 12 deletions(-)
+```
