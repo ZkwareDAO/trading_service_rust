@@ -48,31 +48,31 @@
 
 ### Task 1: M1 / M2 注释修正
 
-- [ ] **Step 1**：`exchange_balance.rs:17` 注释改为「适配器产品选择；缺省按 provider 默认（Polymarket=spot），与 `POST /api/v1/exchange/positions` 同口径。」
-- [ ] **Step 2**：`mapping.rs:1-11` 模块头更新为「覆盖四处」并列入 `/balance-allowance` 余额映射。
-- [ ] **Step 3**：核对注释与实现一致（`grep` / 复审），不改逻辑。
+- [x] **Step 1**：`exchange_balance.rs:17` 注释改为「适配器产品选择；缺省按 provider 默认（Polymarket=spot），与 `POST /api/v1/exchange/positions` 同口径。」
+- [x] **Step 2**：`mapping.rs:1-11` 模块头更新为「覆盖四处」并列入 `/balance-allowance` 余额映射。
+- [x] **Step 3**：核对注释与实现一致（`grep` / 复审），不改逻辑。
 
 ### Task 2: M5 registry 直测 + Deribit futures 守卫加强（先写用例）
 
-- [ ] **Step 1**：`registry.rs` 测试用 `FakeProvider` 增加可选 `default_instrument_type` 覆盖字段（测试桩），新增用例：
+- [x] **Step 1**：`registry.rs` 测试用 `FakeProvider` 增加可选 `default_instrument_type` 覆盖字段（测试桩），新增用例：
   - 有 provider 覆盖 `"spot"` 的 `polymarket` → `"spot"`；
   - 普通 provider（traits 默认 `"futures"`）→ `"futures"`；
   - 未注册所（含大小写不一致）→ `"futures"`。
-- [ ] **Step 2**：`polymarket/provider.rs::registry_routes_polymarket` 补 `assert_eq!(reg.default_instrument_type("polymarket"), "spot")`（真实 provider 经 registry）。
-- [ ] **Step 3**：`exchange_balance.rs::omitted_instrument_type_defaults_to_futures_before_connect` 断言补充：错误消息包含 `收到 \`futures\``（同时保留「仅支持期权」断言）。
-- [ ] **Step 4**：在改动生产代码前运行新增/加强用例，记录输出（若红则定位修复；若既有行为已满足，如实记录为回归锁定用例）。
+- [x] **Step 2**：`polymarket/provider.rs::registry_routes_polymarket` 补 `assert_eq!(reg.default_instrument_type("polymarket"), "spot")`（真实 provider 经 registry）。
+- [x] **Step 3**：`exchange_balance.rs::omitted_instrument_type_defaults_to_futures_before_connect` 断言补充：错误消息包含 `收到 \`futures\``（同时保留「仅支持期权」断言）。
+- [x] **Step 4**：在改动生产代码前运行新增/加强用例，记录输出（若红则定位修复；若既有行为已满足，如实记录为回归锁定用例）。
 
 ### Task 3: M6 proxy `signature_type=1` + 余额 401 用例（先写用例）
 
-- [ ] **Step 1**：`venue.rs` 测试模块（`rest_tests`）抽取/新增 `user_at_with_maker(base, maker)`；新增 `get_balance_uses_signature_type1_for_proxy_wallet`：
+- [x] **Step 1**：`venue.rs` 测试模块（`rest_tests`）抽取/新增 `user_at_with_maker(base, maker)`；新增 `get_balance_uses_signature_type1_for_proxy_wallet`：
   - maker 使用非 signer 代理钱包地址（复用既有 proxy 用例地址），断言 `u.signature_type == 1`；
   - `get_balance()` 200 返回 USDC 余额，请求 path 含 `asset_type=COLLATERAL` 与 `signature_type=1`，不含 `signature_type=0`。
-- [ ] **Step 2**：新增 `get_balance_401_clears_l2_cache_and_errors`：
+- [x] **Step 2**：新增 `get_balance_401_clears_l2_cache_and_errors`：
   - mock `/auth/derive-api-key` 200、`/balance-allowance` 401；
   - 先 `u.creds(false)` 预置缓存（`l2.is_some()`），`get_balance()` 返回 Err，错误含 `401` / 鉴权失败 / 缓存已清除；
   - 断言 `u.l2` 缓存已清空（`is_none()`），再次 `u.creds(false)` 会重新调用 `/auth/derive-api-key`（derive 请求计数 2）。
-- [ ] **Step 3**：先运行确认用例行为并记录（红则修复；既有 W34 实现已覆盖则记录为回归锁定）。
-- [ ] **Step 4**：全绿后 `cargo fmt` 格式化。
+- [x] **Step 3**：先运行确认用例行为并记录（红则修复；既有 W34 实现已覆盖则记录为回归锁定）。
+- [x] **Step 4**：全绿后 `cargo fmt` 格式化。
 
 ### Task 4: M4 只读核对与「待组长确认」
 
@@ -82,11 +82,11 @@
 
 ### Task 5: 构建 / 测试 / 审查 / 收尾
 
-- [ ] `cargo test -p trading-exchange --lib`、`cargo test -p trading-service --lib`、`cargo test --workspace`（含 e2e/api）。
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets`、`git diff --exit-code -- Cargo.lock`。
-- [ ] `/ecc:rust-review`（自审）+ `/ecc:verify` 逐条验收；零密钥泄漏扫描。
-- [ ] 流水 ledger 写 `.work/w35-ledger.md`。
-- [ ] 本地 commit（`fix: ... [W35]` / `docs: ... [W35]`），不 push；回写本 plan 与 r2c 镜像「dev完成」+ 交付点，两库各本地 commit。
+- [x] `cargo test -p trading-exchange --lib`、`cargo test -p trading-service --lib`、`cargo test --workspace`（含 e2e/api）。
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets`、`git diff --exit-code -- Cargo.lock`。
+- [x] `/ecc:rust-review`（自审）+ `/ecc:verify` 逐条验收；零密钥泄漏扫描。
+- [x] 流水 ledger 写 `.work/w35-ledger.md`。
+- [x] 本地 commit（`fix: ... [W35]` / `docs: ... [W35]`），不 push；回写本 plan 与 r2c 镜像「dev完成」+ 交付点，两库各本地 commit。
 
 ## Validation
 
@@ -117,4 +117,37 @@ git diff --exit-code -- Cargo.lock
 
 ## 状态段
 
-- 2026-12-16 创建（W35 开发 worker），待实施。
+- 2026-12-16 创建（W35 开发 worker），已实施完成（M1/M2/M5/M6）；M4 待组长确认口径。
+
+## dev完成（2026-12-16，W35 开发 worker）
+
+- **交付点**：分支 `fix/w35-polymarket-review-minors`（基线 `origin/feature/ctp-gateway@72a7f2a`），代码 commit `3ba16c2`「fix: 收口 W34 审查 Minor 小修（M1/M2/M4/M5/M6，不含 M3） [W35]」；plan 初始 commit `83440f2`，dev完成回写另本地 commit；未 push。
+- **改动面**：5 文件 +106/−10（`mapping.rs` M2 注释；`exchange_balance.rs` M1 注释 + M5 Deribit 守卫；`registry.rs` M5 FakeProvider 覆盖与直测；`polymarket/provider.rs` M5 真实 provider 经 registry 断言；`polymarket/venue.rs` M6 proxy/401 用例）；`Cargo.lock` 零 diff；**M3 未动**；**M4 未改代码（待组长确认）**。
+- **M4 SDK 语义核对结论（待组长确认）**：
+  - `@polymarket/bindings` `BalanceAllowanceResponseSchema`：`{ allowances: Record<EvmAddress, string→bigint>, balance: string→BaseUnits }`，均为 6 位小数基础单位串；`allowances` 键是 spender 合约地址，值是授权额度。
+  - `@polymarket/client` `fetchBalanceAllowance`：`GET /balance-allowance`，query `asset_type`、可选 `token_id`、`signature_type`（由 walletType 映射）。
+  - `resolveCurrentAllowance` / `resolveAllowanceAmount`：按 `isSameEvmAddress(key, spenderAddress)` 匹配单个 spender，缺键返回 `0n`。
+  - `ensureOrderApproval`：按订单所属市场选定 exchange 地址（`standardExchange` / `negRiskExchange` / `exchangeV3`）后查该 spender 的 USDC allowance，与 `makerAmount` 比较。
+  - 歧义点：本仓 `get_balance()` 为账户级、无标的上下文，而本仓存在 3 个 exchange 合约地址（CTF 标准/负风险/V2），且空 `allowances: {}` 语义未定义；`min(balance, max_allowance)` 或取特定合约 allowance 均非 SDK 的账户级语义。保持 `equity=available=balance`，待组长拍板 a/b/c 口径（见 Task 4 Step 3）另开小单。
+- **M1/M2/M5/M6 完成情况**：
+  - M1：`exchange_balance.rs:17` 注释改为「缺省按 provider 默认（Polymarket=spot），与 `POST /api/v1/exchange/positions` 同口径」。
+  - M2：`mapping.rs:3` 模块注释改为「覆盖四处」并列入 `/balance-allowance` 余额/授权映射。
+  - M5：`registry.rs` 新增 `default_instrument_type_uses_provider_override_or_futures`（override=spot / 默认 futures / 未注册 futures / 大小写不一致 futures）；`polymarket/provider.rs::registry_routes_polymarket` 补真实 provider 经 registry 的 spot 断言；`exchange_balance.rs` Deribit 用例新增 `收到 `futures`` 断言。
+  - M6：`venue.rs` 新增 `get_balance_uses_signature_type1_for_proxy_wallet`（query 含 `signature_type=1`、不含 0）与 `get_balance_401_clears_l2_cache_and_errors`（报错含 401/鉴权失败/缓存已清除、`l2` 缓存清空、重新派生计数 2）。
+- **TDD 红绿说明**：先补/加强用例后运行（日志 `.work/w35-tdd-exchange.log`、`.work/w35-tdd-service.log`）；**新增用例在基线实现上即全部通过**（W34 已落地对应生产行为，本单 M5/M6 为补测与守卫加强、无生产逻辑改动；M1/M2 仅注释；M4 按任务书「口径歧义不要乱动」未写代码），故无真实红阶段失败，不伪造红日志；exchange lib 402 passed / 0 failed / 1 ignored，service 目标用例 1 passed。
+- **验证证据**（日志 `.work/w35-*`）：
+  - `cargo fmt --all --check` exit 0（`.work/w35-fmt.log`）；
+  - `cargo clippy --workspace --all-targets` exit 0（`.work/w35-clippy.log`，仅仓库既有告警；改动行零新增告警）；
+  - `cargo test --workspace` 最终全绿 exit 0（`.work/w35-test-workspace.log`；trading-exchange 402 passed/1 ignored、trading-service 495 passed/2 ignored、e2e 22 passed、api 33 passed，全部套件 0 failed）。首次运行时 `trading-store` 既有 `kline::tests::full_flush_under_small_soft_limit_stays_within_cap_and_writes_all` 在并行负载下触碰写盘预算失败（826/900），单跑 3/3 通过、全量复跑通过，判定为与本单无关的既有负载敏感用例，已如实记录；
+  - `git diff --exit-code -- Cargo.lock` exit 0（依赖零变更）。
+- **审查与验证（/ecc:rust-review 自审 + /ecc:verify）**：diff 仅 5 个目标文件（+106/−10），无生产逻辑改动；M3 未触碰；无新增密钥/凭证（沿用仓库公开测试 fixture）；测试全部走 127.0.0.1 mock；构建/格式/clippy/全量测试/Cargo.lock/密钥扫描六项通过。范围外观察：首次全量测试的 trading-store 负载敏感用例（非本单引入）。
+- **交付点 `git show --stat`**：
+```
+3ba16c2 fix: 收口 W34 审查 Minor 小修（M1/M2/M4/M5/M6，不含 M3） [W35]
+ crates/trading-exchange/src/polymarket/mapping.rs  |  5 +-
+ crates/trading-exchange/src/polymarket/provider.rs |  2 +
+ crates/trading-exchange/src/polymarket/venue.rs    | 72 +++++++++++++++++++++-
+ crates/trading-exchange/src/registry.rs            | 23 +++++++
+ .../src/api/handlers/exchange_balance.rs           | 14 ++---
+ 5 files changed, 106 insertions(+), 10 deletions(-)
+```
