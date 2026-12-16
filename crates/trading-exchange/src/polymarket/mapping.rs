@@ -156,6 +156,8 @@ pub(crate) fn next_cursor(v: &Value) -> Option<String> {
 /// 官方 `BalanceAllowanceResponseSchema`：`{ allowances: {...}, balance: string }`；
 /// `balance` 是 USDC 6 位小数基础单位整数字符串（与下单金额标度同源，SDK
 /// `E6BigIntStringToDecimalStringSchema` 以 `/1_000_000` 转 Decimal）。
+/// 口径（组长裁定方案 a）：`equity = available = balance`，均为账户级 USDC 抵押余额；
+/// `available` 不含各 spender 的 `allowances`，allowance 校验留给下单前置/交易端。
 /// 缺失/非法显式报错，绝不返回 0 余额冒充空账户（接口文档失败语义）。
 pub(crate) fn map_balance_allowance(v: &Value) -> anyhow::Result<BalanceInfo> {
     let raw = v
