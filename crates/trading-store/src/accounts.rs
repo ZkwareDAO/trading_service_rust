@@ -486,12 +486,14 @@ mod tests {
                 api_passphrase,
                 position_mode,
                 is_testnet,
+                signature_type,
             } => {
                 assert_eq!(api_key, "KEY-A");
                 assert_eq!(api_secret, "secret-a");
                 assert_eq!(api_passphrase, None);
                 assert_eq!(position_mode, PositionMode::Hedge);
                 assert!(is_testnet);
+                assert_eq!(signature_type, None);
             }
             other => panic!("应为 ApiSecret 凭证，实际 {other:?}"),
         }

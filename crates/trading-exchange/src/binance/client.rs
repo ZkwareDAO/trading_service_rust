@@ -142,6 +142,7 @@ mod tests {
             api_passphrase: None,
             position_mode: PositionMode::OneWay,
             is_testnet,
+            signature_type: None,
         }
     }
 

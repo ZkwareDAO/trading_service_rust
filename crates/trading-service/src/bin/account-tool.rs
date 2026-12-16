@@ -718,6 +718,7 @@ fn legacy_row_credentials_json(
             api_passphrase: (!passphrase.is_empty()).then(|| passphrase.to_string()),
             position_mode: legacy_parse_position_mode(&val("position_mode")),
             is_testnet: legacy_parse_bool(&val("is_testnet")),
+            signature_type: None,
         };
         Ok(serde_json::to_string(&creds)?)
     }

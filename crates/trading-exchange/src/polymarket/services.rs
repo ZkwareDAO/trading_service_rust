@@ -90,8 +90,12 @@ fn missing_tokens(table: &OrderRuleTable, keys: &[InterestKey]) -> Vec<String> {
     out
 }
 
-/// 公共盘口请求（无认证）。
-async fn fetch_book(http: &Client, endpoints: &Endpoints, token: &str) -> anyhow::Result<Value> {
+/// 公共盘口请求（无认证；规则懒加载与市价单盘口降级共用）。
+pub(crate) async fn fetch_book(
+    http: &Client,
+    endpoints: &Endpoints,
+    token: &str,
+) -> anyhow::Result<Value> {
     Ok(http
         .get(format!("{}/book", endpoints.rest))
         .query(&[("token_id", token)])

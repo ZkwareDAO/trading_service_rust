@@ -85,6 +85,7 @@ impl PolymarketProvider {
             api_key,
             api_secret,
             is_testnet,
+            signature_type,
             ..
         } = cred
         else {
@@ -99,6 +100,7 @@ impl PolymarketProvider {
             Arc::clone(&self.deps.quotes),
             api_key.as_str(),
             api_secret.as_str(),
+            signature_type,
             self.endpoints.clone(),
         )
         .map(Arc::new)
@@ -249,6 +251,7 @@ mod tests {
                 api_passphrase: None,
                 position_mode: trading_models::PositionMode::OneWay,
                 is_testnet: false,
+                signature_type: None,
             })
         }
     }
@@ -283,6 +286,43 @@ mod tests {
     #[async_trait]
     impl PositionSnapshotSink for NoopPosSink {
         async fn on_position_snapshot(&self, _e: &str, _a: &str, _p: &[crate::api::PositionInfo]) {}
+    }
+
+    struct StubCredsSig(Option<u8>);
+
+    impl CredentialResolver for StubCredsSig {
+        fn resolve(&self, _account: &str, exchange: &str) -> Option<ExchangeCredential> {
+            if exchange != "polymarket" {
+                return None;
+            }
+            Some(ExchangeCredential::ApiSecret {
+                api_key: String::new(),
+                api_secret: "e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e"
+                    .to_string(),
+                api_passphrase: None,
+                position_mode: trading_models::PositionMode::OneWay,
+                is_testnet: false,
+                signature_type: self.0,
+            })
+        }
+    }
+
+    #[test]
+    fn user_propagates_signature_type_and_rejects_invalid() {
+        let mut d = deps();
+        d.credentials = Arc::new(StubCredsSig(Some(2)));
+        let p = PolymarketProvider::new(d);
+        let u = p.user("a").expect("显式 signature_type=2 应可用");
+        assert_eq!(u.signature_type(), 2);
+
+        let mut d2 = deps();
+        d2.credentials = Arc::new(StubCredsSig(Some(3)));
+        let p2 = PolymarketProvider::new(d2);
+        let e = match p2.user("a") {
+            Ok(_) => panic!("signature_type=3 应被拒绝"),
+            Err(e) => e,
+        };
+        assert!(e.to_string().contains("signature_type"), "报错原文：{e}");
     }
 
     #[test]
@@ -334,6 +374,7 @@ mod tests {
                     api_passphrase: None,
                     position_mode: trading_models::PositionMode::OneWay,
                     is_testnet: true,
+                    signature_type: None,
                 })
             }
         }

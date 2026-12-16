@@ -679,6 +679,7 @@ mod tests {
                 api_passphrase: None,
                 position_mode: trading_models::PositionMode::OneWay,
                 is_testnet: false,
+                signature_type: None,
             },
         );
         let p = CtpProvider::new(
