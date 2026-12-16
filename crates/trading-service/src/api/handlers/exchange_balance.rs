@@ -14,7 +14,8 @@ use crate::state::AppState;
 pub struct ExchangeBalanceRequest {
     pub exchange: String,
     pub account: String,
-    /// 适配器产品选择；缺省 futures，与 `POST /api/v1/exchange/positions` 同口径。
+    /// 适配器产品选择；缺省按 provider 默认（Polymarket=spot），
+    /// 与 `POST /api/v1/exchange/positions` 同口径。
     #[serde(default)]
     pub instrument_type: Option<String>,
 }
@@ -150,13 +151,12 @@ mod tests {
         // Assert：50001，且错误来自产品路由（futures 不被 Deribit 接受）。
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(v["code"], 50001);
+        let msg = v["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("仅支持期权"), "缺省产品错误：{msg}");
+        // 仅断言「仅支持期权」无法排除误传 spot：必须钉死收到的产品名是 futures。
         assert!(
-            v["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("仅支持期权"),
-            "缺省 instrument_type 应为 futures：{}",
-            v["message"]
+            msg.contains("收到 `futures`"),
+            "缺省 instrument_type 应为 futures：{msg}"
         );
     }
 
