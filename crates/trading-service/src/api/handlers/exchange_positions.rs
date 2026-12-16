@@ -33,15 +33,18 @@ pub async fn query_exchange_positions(
         .resolve_trading_account(&req.exchange, &req.account)
         .map_err(ApiError::account_not_configured)?;
 
-    // 查仓专用接口缺省按合约（futures）：当前实际持仓查询几乎都是合约；
-    // 仅本入口如此，不改全局 normalize_instrument_type 的 spot 默认。
+    // 缺省产品按归属 provider 解析：多数所缺省 futures；纯现货式所（如
+    // Polymarket）取 spot，避免调用方未显式传 instrument_type 时连接被拒。
     // 显式传 spot/option 等仍照常生效。
-    let instrument_type = req.instrument_type.as_deref().or(Some("futures"));
+    let instrument_type = req
+        .instrument_type
+        .as_deref()
+        .unwrap_or_else(|| state.exchanges.default_instrument_type(&req.exchange));
 
     // connect（失败 → 50001）。
     let adapter = state
         .exchanges
-        .connect(&req.exchange, instrument_type, &req.account)
+        .connect(&req.exchange, Some(instrument_type), &req.account)
         .map_err(|e| ApiError::new(BizError::ExchangeFailure, format!("连接交易所失败: {e}")))?;
 
     // 实时拉取（失败 → 50001）。
@@ -74,7 +77,7 @@ mod tests {
     use axum::Router;
     use tower::ServiceExt;
 
-    use crate::api::test_support::app_with_accounts;
+    use crate::api::test_support::{app_with_accounts, app_with_accounts_and_venue};
 
     async fn post(router: &Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
         let resp = router
@@ -140,5 +143,65 @@ mod tests {
         let (status, v) = post(&router, "/api/v1/exchange/positions", "{x").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(v["code"], 40001);
+    }
+
+    const PM_TEST_CSV: &str = "0,pm1,polymarket,\"{\"\"api_key\"\":\"\"\"\",\"\"api_secret\"\":\"\"e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e\"\"}\",0,0,0\n";
+
+    async fn serve_mock(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn polymarket_positions_defaults_to_spot_when_omitted() {
+        // Arrange：Polymarket 账户 + mock data-api；请求不传 instrument_type。
+        let body = serde_json::json!({
+            "data": [{
+                "token_id": "1075",
+                "current_size": "10",
+                "avg_price": "0.42",
+                "entry_cost_usdc": "4.2",
+                "current_price": "0.5",
+                "current_value": "5",
+                "unrealized_pnl": "0.8",
+                "status": "OPEN"
+            }],
+            "pagination": {"limit": 500, "offset": 0, "has_more": false, "next_cursor": null}
+        })
+        .to_string();
+        let mock = Router::new().route(
+            "/v2/positions",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        let base = serve_mock(mock).await;
+        let mut venue = crate::venue_config::default_configs();
+        venue.polymarket = trading_exchange::polymarket::provider::PolymarketConfig {
+            rest_base_url: base.clone(),
+            data_base_url: base,
+            ws_base_url: "ws://127.0.0.1:1".into(),
+        };
+        let app = app_with_accounts_and_venue(PM_TEST_CSV, venue).await;
+        let router: Router = crate::api::router().with_state(app.state.clone());
+
+        // Act
+        let (status, v) = post(
+            &router,
+            "/api/v1/exchange/positions",
+            r#"{"exchange":"polymarket","account":"pm1"}"#,
+        )
+        .await;
+
+        // Assert：缺省产品应解析为 spot，读到 mock 持仓。
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let list = v["data"]["list"].as_array().expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["instrument"], "1075");
     }
 }

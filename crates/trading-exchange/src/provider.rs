@@ -165,6 +165,15 @@ pub trait VenueProvider: Send + Sync {
         None
     }
 
+    /// 查询类 REST 入口（`/exchange/positions`、`/exchange/balance`）在请求未
+    /// 指定 `instrument_type` 时采用的缺省产品。
+    ///
+    /// 默认 `futures`（沿用既有接口契约）；仅纯现货式产品所（Polymarket outcome
+    /// token 份额）覆盖为 `spot`，避免调用方必须显式传 `spot` 才能连上。
+    fn default_instrument_type(&self) -> &'static str {
+        "futures"
+    }
+
     /// 把入站标的符号归一为该所原生口径，在宿主写内存订单**之前**调用，
     /// 保证内存订单/仓位/行情/回报四处符号一致。默认仅 trim；大小写敏感的所
     /// （如 Binance 全大写）覆盖之。**禁止**对大小写混合标的的所（Deribit 等）盲目大写。

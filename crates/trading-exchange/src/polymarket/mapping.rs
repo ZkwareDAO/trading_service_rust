@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use trading_models::{InstrumentType, OrderStatus};
 
-use crate::api::{OrderPositionSide, OrderState, PositionInfo};
+use crate::api::{BalanceInfo, OrderPositionSide, OrderState, PositionInfo};
 
 /// REST 与 WS 共用的订单状态串 → 统一 [`OrderStatus`] 基表。
 ///
@@ -150,6 +150,36 @@ pub(crate) fn next_cursor(v: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `/balance-allowance` 应答 → 统一余额（USDC 抵押品余额）。
+///
+/// 官方 `BalanceAllowanceResponseSchema`：`{ allowances: {...}, balance: string }`；
+/// `balance` 是 USDC 6 位小数基础单位整数字符串（与下单金额标度同源，SDK
+/// `E6BigIntStringToDecimalStringSchema` 以 `/1_000_000` 转 Decimal）。
+/// 缺失/非法显式报错，绝不返回 0 余额冒充空账户（接口文档失败语义）。
+pub(crate) fn map_balance_allowance(v: &Value) -> anyhow::Result<BalanceInfo> {
+    let raw = v
+        .get("balance")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("polymarket 余额应答缺字段 balance"))?;
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("polymarket 余额字段非法（应为基础单位整数字符串）：`{raw}`");
+    }
+    let base: Decimal = raw
+        .parse()
+        .map_err(|e| anyhow::anyhow!("polymarket 余额字段解析失败：{e}"))?;
+    let amount = base / Decimal::from(1_000_000u64);
+    Ok(BalanceInfo {
+        currency: "USDC".to_string(),
+        equity: amount,
+        available: amount,
+        margin_used: None,
+        unrealized_pnl: None,
+        update_ms: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +287,37 @@ mod tests {
         // 裸数组兼容。
         let bare = serde_json::json!([{"token_id": "7", "current_size": "1"}]);
         assert_eq!(parse_positions_body(&bare).len(), 1);
+    }
+
+    #[test]
+    fn maps_balance_allowance_base_units_to_usdc() {
+        let v = serde_json::json!({
+            "balance": "1234567",
+            "allowances": {"0xabc": "1234567"}
+        });
+        let b = map_balance_allowance(&v).expect("balance");
+        assert_eq!(b.currency, "USDC");
+        assert_eq!(b.equity, dec("1.234567"));
+        assert_eq!(b.available, dec("1.234567"));
+        assert_eq!(b.margin_used, None);
+        assert_eq!(b.unrealized_pnl, None);
+        assert_eq!(b.update_ms, None);
+    }
+
+    #[test]
+    fn balance_allowance_rejects_missing_or_invalid_balance() {
+        for v in [
+            serde_json::json!({"allowances": {}}),
+            serde_json::json!({"balance": ""}),
+            serde_json::json!({"balance": "12.34"}),
+            serde_json::json!({"balance": "-1"}),
+            serde_json::json!({"balance": "abc"}),
+        ] {
+            assert!(
+                map_balance_allowance(&v).is_err(),
+                "非法余额应答必须报错：{v}"
+            );
+        }
     }
 
     fn dec(s: &str) -> Decimal {
