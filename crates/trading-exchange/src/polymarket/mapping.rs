@@ -1,7 +1,8 @@
 //! Polymarket 报文 → 统一模型的纯映射（零网络）。
 //!
-//! 覆盖三处：REST 查单（`GET /data/order/{id}`）、用户 WS 订单帧
-//! （`event_type:"order"`）、公开持仓 API（`data-api /v2/positions`）。
+//! 覆盖四处：REST 查单（`GET /data/order/{id}`）、用户 WS 订单帧
+//! （`event_type:"order"`）、公开持仓 API（`data-api /v2/positions`）、
+//! CLOB 余额/授权查询（`GET /balance-allowance`）。
 //! 状态归一口径与既有所一致：挂单初始统一 `New`，终态由回报推进。
 //!
 //! 客户单号补全：交易所回报只有服务端 order id，适配器以查询侧注入的
@@ -155,6 +156,8 @@ pub(crate) fn next_cursor(v: &Value) -> Option<String> {
 /// 官方 `BalanceAllowanceResponseSchema`：`{ allowances: {...}, balance: string }`；
 /// `balance` 是 USDC 6 位小数基础单位整数字符串（与下单金额标度同源，SDK
 /// `E6BigIntStringToDecimalStringSchema` 以 `/1_000_000` 转 Decimal）。
+/// 口径（组长裁定方案 a）：`equity = available = balance`，均为账户级 USDC 抵押余额；
+/// `available` 不含各 spender 的 `allowances`，allowance 校验留给下单前置/交易端。
 /// 缺失/非法显式报错，绝不返回 0 余额冒充空账户（接口文档失败语义）。
 pub(crate) fn map_balance_allowance(v: &Value) -> anyhow::Result<BalanceInfo> {
     let raw = v

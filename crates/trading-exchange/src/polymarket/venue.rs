@@ -1351,6 +1351,10 @@ mod rest_tests {
 
     /// 指向 mock 的用户主体 + 预置规则（token=1075，tick 0.01，min 1）。
     async fn user_at(base: &str) -> PolymarketUser {
+        user_at_with_maker(base, "").await
+    }
+
+    async fn user_at_with_maker(base: &str, maker: &str) -> PolymarketUser {
         let rules = Arc::new(OrderRuleTable::new());
         let row = rules::parse_book(
             "1075",
@@ -1363,7 +1367,7 @@ mod rest_tests {
             Client::new(),
             rules,
             Arc::new(QuoteTable::new()),
-            "",
+            maker,
             TEST_SECRET,
             None,
             Endpoints {
@@ -2362,5 +2366,71 @@ mod rest_tests {
         let msg = format!("{ts}GET/balance-allowance");
         let expect = auth::l2_signature(L2_SECRET_B64, &msg).unwrap();
         assert_eq!(r.header("POLY_SIGNATURE"), Some(expect.as_str()));
+    }
+
+    #[tokio::test]
+    async fn get_balance_uses_signature_type1_for_proxy_wallet() {
+        let bal = serde_json::json!({
+            "balance": "2500000",
+            "allowances": {"0xE111180000d2663C0091e4f400237545B87B996B": "2500000"}
+        })
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            ("GET", "/balance-allowance", 200, bal),
+        ])
+        .await;
+        // maker 为与私钥 signer 不同的代理钱包 → signature_type=1。
+        let u = user_at_with_maker(&base, "0x8ba1f109551bD432803012645Ac136ddd64DBA72").await;
+        assert_eq!(u.signature_type, 1);
+
+        let rows = u.get_balance().await.expect("balance");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].currency, "USDC");
+        assert_eq!(rows[0].equity, dec("2.5"));
+        assert_eq!(rows[0].available, dec("2.5"));
+
+        let reqs = seen.lock().unwrap();
+        let r = reqs
+            .iter()
+            .find(|r| r.path.starts_with("/balance-allowance"))
+            .expect("balance request");
+        assert!(r.path.contains("asset_type=COLLATERAL"), "path={}", r.path);
+        assert!(r.path.contains("signature_type=1"), "path={}", r.path);
+        assert!(!r.path.contains("signature_type=0"), "path={}", r.path);
+    }
+
+    #[tokio::test]
+    async fn get_balance_401_clears_l2_cache_and_errors() {
+        let (base, seen) = mock_server(vec![
+            ("GET", "/auth/derive-api-key", 200, derive_ok()),
+            (
+                "GET",
+                "/balance-allowance",
+                401,
+                "{\"error\":\"unauthorized\"}".to_string(),
+            ),
+        ])
+        .await;
+        let u = user_at(&base).await;
+        // 先派生并缓存 L2 凭据。
+        u.creds(false).await.expect("derive l2");
+        assert!(u.l2.lock().await.is_some());
+
+        let err = u.get_balance().await.expect_err("401 应报错");
+        let msg = err.to_string();
+        assert!(msg.contains("401"), "错误应包含 401：{msg}");
+        assert!(msg.contains("鉴权失败"), "错误应说明鉴权失败：{msg}");
+        assert!(msg.contains("缓存已清除"), "错误应说明缓存已清除：{msg}");
+        // 401 后进程内 L2 缓存必须清空，下一轮重新派生。
+        assert!(u.l2.lock().await.is_none(), "401 后 l2 缓存应清空");
+        u.creds(false).await.expect("re-derive l2");
+        let derive_calls = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.starts_with("/auth/derive-api-key"))
+            .count();
+        assert_eq!(derive_calls, 2, "缓存清空后应重新派生一次");
     }
 }
