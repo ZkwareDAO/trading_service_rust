@@ -405,6 +405,8 @@ mod tests {
         )]);
         assert!(reg.is_supported("polymarket"));
         assert!(!reg.is_supported("POLYMARKET"));
+        assert_eq!(reg.default_instrument_type("polymarket"), "spot");
+        assert_eq!(reg.default_instrument_type("unknown"), "futures");
         assert!(reg.connect("polymarket", Some("spot"), "acct").is_ok());
     }
 

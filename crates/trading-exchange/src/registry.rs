@@ -361,6 +361,7 @@ mod tests {
         names: Vec<&'static str>,
         support_account_stream: bool,
         supports_history: bool,
+        default_instrument_type: &'static str,
         build_calls: Arc<AtomicUsize>,
         market_calls: Arc<AtomicUsize>,
         account_calls: Arc<AtomicUsize>,
@@ -372,6 +373,7 @@ mod tests {
                 names: names.to_vec(),
                 support_account_stream: false,
                 supports_history: false,
+                default_instrument_type: "futures",
                 build_calls: Arc::new(AtomicUsize::new(0)),
                 market_calls: Arc::new(AtomicUsize::new(0)),
                 account_calls: Arc::new(AtomicUsize::new(0)),
@@ -385,12 +387,19 @@ mod tests {
             self.supports_history = true;
             self
         }
+        fn with_default_instrument_type(mut self, product: &'static str) -> Self {
+            self.default_instrument_type = product;
+            self
+        }
     }
 
     impl VenueProvider for FakeProvider {
         fn matches(&self, exchange: &str) -> bool {
             // 新契约：大小写敏感的精确匹配，别名/大小写不一致都不算命中。
             self.names.contains(&exchange)
+        }
+        fn default_instrument_type(&self) -> &'static str {
+            self.default_instrument_type
         }
         fn build_api(
             &self,
@@ -486,6 +495,20 @@ mod tests {
         assert!(!reg.is_supported("nope"));
         assert!(!reg.is_supported("binance_usdm"));
         assert!(!reg.is_supported("Binance"));
+    }
+
+    #[test]
+    fn default_instrument_type_uses_provider_override_or_futures() {
+        let pm = Arc::new(FakeProvider::new(&["polymarket"]).with_default_instrument_type("spot"));
+        let binance = Arc::new(FakeProvider::new(&["binance"]));
+        let reg = registry_of(vec![pm, binance]);
+
+        // 命中 provider 覆盖值（Polymarket=spot）、未覆盖 provider 默认 futures、
+        // 未注册所回退 futures；大小写不一致按未注册处理。
+        assert_eq!(reg.default_instrument_type("polymarket"), "spot");
+        assert_eq!(reg.default_instrument_type("binance"), "futures");
+        assert_eq!(reg.default_instrument_type("unknown"), "futures");
+        assert_eq!(reg.default_instrument_type("Polymarket"), "futures");
     }
 
     #[test]

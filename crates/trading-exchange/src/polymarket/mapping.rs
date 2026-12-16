@@ -1,7 +1,8 @@
 //! Polymarket 报文 → 统一模型的纯映射（零网络）。
 //!
-//! 覆盖三处：REST 查单（`GET /data/order/{id}`）、用户 WS 订单帧
-//! （`event_type:"order"`）、公开持仓 API（`data-api /v2/positions`）。
+//! 覆盖四处：REST 查单（`GET /data/order/{id}`）、用户 WS 订单帧
+//! （`event_type:"order"`）、公开持仓 API（`data-api /v2/positions`）、
+//! CLOB 余额/授权查询（`GET /balance-allowance`）。
 //! 状态归一口径与既有所一致：挂单初始统一 `New`，终态由回报推进。
 //!
 //! 客户单号补全：交易所回报只有服务端 order id，适配器以查询侧注入的
