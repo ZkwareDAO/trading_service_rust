@@ -268,6 +268,8 @@ fn to_order_ack(ack: RestAck) -> OrderAck {
         placed_type: None,
         placed_price: None,
         placed_quantity: None,
+        filled_price: None,
+        filled_quantity: None,
     }
 }
 

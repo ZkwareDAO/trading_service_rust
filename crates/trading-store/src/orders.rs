@@ -289,6 +289,41 @@ impl OrderRepo {
         self.get_required(client_order_id)
     }
 
+    /// 下单即时成交应答的成交快照（如 HL `filled.avgPx/totalSz`）：
+    /// 只写非负/正成交价与累计成交量，状态仍由统一终态回报推进（避免重复通知/retire）。
+    /// 终态单不回写；非正价格/数量忽略。
+    pub fn apply_fill_snapshot(
+        &self,
+        client_order_id: &str,
+        filled_price: Option<Decimal>,
+        filled_quantity: Option<Decimal>,
+    ) -> Result<Order, OrderRepoError> {
+        let current = self.get_required(client_order_id)?;
+        if current.status.is_terminal() {
+            return Ok(current);
+        }
+        let id = current.id;
+        self.table.update(id, move |o| {
+            if o.status.is_terminal() {
+                return;
+            }
+            if let Some(price) = filled_price.filter(|p| *p > Decimal::ZERO) {
+                o.filled_price = price;
+            }
+            if let Some(qty) = filled_quantity.filter(|q| *q > Decimal::ZERO) {
+                let mut cum = qty;
+                if cum < o.filled_quantity {
+                    cum = o.filled_quantity;
+                }
+                if o.order_quantity > Decimal::ZERO && cum > o.order_quantity {
+                    cum = o.order_quantity;
+                }
+                o.filled_quantity = cum;
+            }
+        })?;
+        self.get_required(client_order_id)
+    }
+
     /// REST 失败：非终结态订单进入 UNKNOWN。
     pub fn mark_unknown(&self, client_order_id: &str) -> Result<Order, OrderRepoError> {
         self.set_nonterminal_status(client_order_id, OrderStatus::Unknown)
@@ -399,7 +434,8 @@ impl OrderRepo {
             if cum > order_qty {
                 cum = order_qty;
             }
-            if let Some(price) = ev.filled_price {
+            // 成交均价只接受正数：缺价/0 价不得覆盖已写入的真实成交价。
+            if let Some(price) = ev.filled_price.filter(|p| *p > Decimal::ZERO) {
                 o.filled_price = price;
             }
             o.filled_quantity = cum;
@@ -693,6 +729,52 @@ mod tests {
         assert_eq!(o.status, OrderStatus::Filled);
         assert!(o.deleted);
         assert!(repo.get_by_cid(&cid).is_none());
+    }
+
+    #[test]
+    fn non_positive_filled_price_does_not_overwrite_valid_price() {
+        // 已写入真实成交均价后，迟到/缺价的 0 价格回报不得覆盖有效价。
+        let repo = repo();
+        let cid = seed(&repo);
+        let partial = repo
+            .apply_event(&event(
+                &cid,
+                Some(OrderStatus::Partial),
+                Some(80_000),
+                Some(1),
+            ))
+            .unwrap();
+        assert_eq!(partial.filled_price, Decimal::from(80_000));
+
+        let later = repo
+            .apply_event(&event(&cid, Some(OrderStatus::Partial), Some(0), Some(1)))
+            .unwrap();
+        assert_eq!(later.filled_price, Decimal::from(80_000));
+    }
+
+    #[test]
+    fn apply_fill_snapshot_writes_real_fill_and_keeps_status_nonterminal() {
+        // 下单即时成交应答先写成交快照：只写成交均价/量，状态仍待统一终态事件推进。
+        let repo = repo();
+        let cid = seed(&repo);
+        let snapshot = repo
+            .apply_fill_snapshot(&cid, Some(Decimal::from(82_950)), Some(Decimal::new(2, 3)))
+            .unwrap();
+        assert_eq!(snapshot.status, OrderStatus::Placing);
+        assert_eq!(snapshot.filled_price, Decimal::from(82_950));
+        assert_eq!(snapshot.filled_quantity, Decimal::new(2, 3));
+
+        // 后续终态回报缺价时不覆盖快照，终态价格保持真实成交价。
+        let filled = repo
+            .apply_event(&event(&cid, Some(OrderStatus::Filled), None, Some(2)))
+            .unwrap();
+        assert_eq!(filled.filled_price, Decimal::from(82_950));
+
+        // 终态后快照不得再改价。
+        let after = repo
+            .apply_fill_snapshot(&cid, Some(Decimal::from(1)), Some(Decimal::from(2)))
+            .unwrap();
+        assert_eq!(after.filled_price, Decimal::from(82_950));
     }
 
     #[test]

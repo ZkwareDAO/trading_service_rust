@@ -778,6 +778,8 @@ impl ExchangeApi for PolymarketUser {
             placed_type: prepared.placed_type,
             placed_price: Some(prepared.price),
             placed_quantity: Some(prepared.quantity),
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
@@ -830,6 +832,8 @@ impl ExchangeApi for PolymarketUser {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 

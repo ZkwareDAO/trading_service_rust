@@ -39,6 +39,8 @@ fn make_ack(
         placed_type: None,
         placed_price: req.price,
         placed_quantity: Some(req.quantity),
+        filled_price: None,
+        filled_quantity: None,
     }
 }
 
@@ -284,6 +286,8 @@ impl ExchangeApi for CtpApi {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 

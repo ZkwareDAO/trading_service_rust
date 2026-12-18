@@ -413,7 +413,7 @@ pub(crate) async fn submit_order_core(
                     .unwrap_or_else(|_| order.clone());
                 // 适配器把市价开仓转成限价（如 deribit 漂移）时，回写真实委托类型/价/量；
                 // 无回显（binance 原生市价）则原样保留。
-                let updated = orders
+                let placed = orders
                     .apply_placed(
                         &client_order_id,
                         ack.placed_type,
@@ -421,6 +421,19 @@ pub(crate) async fn submit_order_core(
                         ack.placed_quantity,
                     )
                     .unwrap_or(acknowledged);
+                // 下单即时成交应答可能已带真实成交均价（如 HL filled.avgPx）；
+                // 先写成交快照，状态仍由统一终态事件推进。
+                let updated = if ack.filled_price.is_some() || ack.filled_quantity.is_some() {
+                    orders
+                        .apply_fill_snapshot(
+                            &client_order_id,
+                            ack.filled_price,
+                            ack.filled_quantity,
+                        )
+                        .unwrap_or(placed)
+                } else {
+                    placed
+                };
                 info!(%client_order_id, exchange_order_id = ?updated.exchange_order_id, "exchange accepted (NEW)");
                 emit(&state, &callback, |_| {
                     ClientEvent::order_snapshot("ack", OrderStatus::New.wire(), &updated)
@@ -1398,6 +1411,8 @@ mod tests {
                 placed_type: None,
                 placed_price: None,
                 placed_quantity: None,
+                filled_price: None,
+                filled_quantity: None,
             })
         }
         async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
@@ -1525,6 +1540,109 @@ mod tests {
             }
             crate::service::OrderCoreError::DuplicateSignal(_) => panic!("不应走重复信号"),
         };
+    }
+
+    /// 下单即回 FILLED ack 的假适配器：委托限价 78818 与真实成交均价 82950 分字段。
+    struct FilledAckApi;
+    #[async_trait::async_trait]
+    impl ExchangeApi for FilledAckApi {
+        fn exchange(&self) -> &str {
+            "fake-fill"
+        }
+        async fn place_order(&self, req: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            Ok(OrderAck {
+                accepted: true,
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: Some("456".into()),
+                status: OrderStatus::Filled,
+                message: None,
+                placed_type: Some(OrderType::Limit),
+                placed_price: Some(Decimal::from(78_818)),
+                placed_quantity: Some(Decimal::new(2, 3)),
+                filled_price: Some(Decimal::from(82_950)),
+                filled_quantity: Some(Decimal::new(2, 3)),
+            })
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    struct FilledAckProvider;
+    impl VenueProvider for FilledAckProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-fill"
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FilledAckApi))
+        }
+    }
+
+    /// 下单立即成交 ack：真实成交均价写 filled_price、委托限价写 order_price，
+    /// 状态仍保持 NEW（PLACING→NEW）等统一终态事件推进。
+    #[tokio::test]
+    async fn filled_ack_persists_real_avg_price_not_limit_price() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,default,fake-fill,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let state = crate::state::AppState {
+            exchanges: Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FilledAckProvider,
+            )])),
+            ..app.state
+        };
+        let orders = state.store.order_repo().unwrap();
+        let input = PlaceOrderInput {
+            exchange: "fake-fill".into(),
+            account: "default".into(),
+            instrument: "BTC".into(),
+            instrument_type: InstrumentType::Futures,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Gtc,
+            price: Decimal::ZERO,
+            quantity: Decimal::new(2, 3),
+            order_cash: Decimal::ZERO,
+            reduce_only: false,
+            set_leverage_explicit: false,
+            leverage: 1,
+            strategy_name: None,
+            signal_id: None,
+            client_order_id: new_client_id(),
+        };
+        let returned = submit_order_core(state.clone(), input, Callback::Ignore)
+            .await
+            .unwrap();
+        let cid = returned.client_order_id.clone();
+
+        let saved = wait_until(|| {
+            orders
+                .get_by_cid(&cid)
+                .filter(|o| o.filled_price == Decimal::from(82_950))
+        })
+        .await;
+        assert_eq!(saved.status, OrderStatus::New);
+        assert_eq!(saved.order_price, Decimal::from(78_818));
+        assert_eq!(saved.filled_price, Decimal::from(82_950));
+        assert_eq!(saved.filled_quantity, Decimal::new(2, 3));
     }
 
     /// 取价必失败的桩：provider → api.get_reference_price 直接 bail。
@@ -2216,6 +2334,8 @@ mod tests {
                 placed_type: None,
                 placed_price: None,
                 placed_quantity: None,
+                filled_price: None,
+                filled_quantity: None,
             })
         }
         async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {

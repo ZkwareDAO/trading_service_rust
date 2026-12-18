@@ -1916,6 +1916,8 @@ mod tests {
         // 终态单已软删：用 peek 读 tombstone。
         let order = h.orders.peek_by_cid(&cid).unwrap();
         assert_eq!(order.status, OrderStatus::Filled);
+        // REST 查单返回的真实成交均价（fill VWAP）必须落到订单，而非 0/旧价。
+        assert_eq!(order.filled_price, dec("81000"));
         assert!(order.deleted);
         // 幂等：再来一轮无未终结规则单，收敛 0。
         assert_eq!(engine.reconcile_terminal_orders().await, 0);
