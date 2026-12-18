@@ -16,6 +16,7 @@ const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets";
 const GAMMA_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const GAMMA_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
 const GAMMA_MAX_CONCURRENCY: usize = 4;
+const GAMMA_MAX_BATCH_SIZE: usize = 10;
 
 /// condition_id 去空白；EVM hex 统一小写，避免同一市场因大小写重复查询/计数。
 pub(super) fn normalize_condition_id(raw: &str) -> String {
@@ -218,12 +219,6 @@ struct GammaMarket {
     end_date: Option<String>,
 }
 
-enum GammaFetch {
-    Found(DateTime<Utc>),
-    Empty,
-    Invalid,
-}
-
 impl GammaExpiryResolver {
     pub(super) fn new(ttl: Duration) -> Self {
         Self {
@@ -236,7 +231,7 @@ impl GammaExpiryResolver {
     }
 
     #[cfg(test)]
-    fn for_test(base_url: String, ttl: Duration) -> Self {
+    pub(super) fn for_test(base_url: String, ttl: Duration) -> Self {
         let mut resolver = Self::new(ttl);
         resolver.base_url = format!("{base_url}/markets");
         resolver
@@ -245,6 +240,10 @@ impl GammaExpiryResolver {
     pub(super) fn with_total_budget(mut self, total_budget: Duration) -> Self {
         self.total_budget = total_budget;
         self
+    }
+
+    fn positive_ttl_ms(&self) -> i64 {
+        i64::try_from(self.ttl.as_millis()).unwrap_or(i64::MAX)
     }
 
     /// 有界并发查询一批 condition；总 deadline 到点后取消剩余请求，只返回已完成项。
@@ -257,21 +256,12 @@ impl GammaExpiryResolver {
             .map(|id| normalize_condition_id(&id))
             .filter(|id| !id.is_empty())
             .collect::<BTreeSet<_>>();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let now_ms = Utc::now().timestamp_millis();
         let mut ends = HashMap::new();
-        let work = async {
-            let mut stream = futures_util::stream::iter(ids)
-                .map(|condition_id| async move {
-                    let now_ms = Utc::now().timestamp_millis();
-                    let end_at = self.resolve_at(&condition_id, now_ms).await;
-                    (condition_id, end_at)
-                })
-                .buffer_unordered(GAMMA_MAX_CONCURRENCY);
-            while let Some((condition_id, end_at)) = stream.next().await {
-                if let Some(end_at) = end_at {
-                    ends.insert(condition_id, end_at);
-                }
-            }
-        };
+        let work = self.resolve_ids_at(&ids, now_ms, &mut ends);
         if tokio::time::timeout(self.total_budget, work).await.is_err() {
             tracing::warn!(
                 budget_ms = self.total_budget.as_millis() as u64,
@@ -281,78 +271,179 @@ impl GammaExpiryResolver {
         ends
     }
 
+    #[cfg(test)]
     async fn resolve_at(&self, condition_id: &str, now_ms: i64) -> Option<DateTime<Utc>> {
         let condition_id = normalize_condition_id(condition_id);
-        let cached = self.cache.lock().await.get(&condition_id).cloned();
-        if let Some(entry) = &cached {
-            if now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms {
-                return entry.end_at;
+        if condition_id.is_empty() {
+            return None;
+        }
+        let ids = BTreeSet::from([condition_id.clone()]);
+        let mut ends = HashMap::new();
+        self.resolve_ids_at(&ids, now_ms, &mut ends).await;
+        ends.get(&condition_id).copied()
+    }
+
+    async fn resolve_ids_at(
+        &self,
+        ids: &BTreeSet<String>,
+        now_ms: i64,
+        ends: &mut HashMap<String, DateTime<Utc>>,
+    ) {
+        let mut misses = Vec::new();
+        {
+            let cache = self.cache.lock().await;
+            for condition_id in ids {
+                if let Some(entry) = cache.get(condition_id) {
+                    if now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms {
+                        if let Some(end_at) = entry.end_at {
+                            ends.insert(condition_id.clone(), end_at);
+                        }
+                        continue;
+                    }
+                }
+                misses.push(condition_id.clone());
             }
         }
+        if misses.is_empty() {
+            return;
+        }
+        let batches = misses
+            .chunks(GAMMA_MAX_BATCH_SIZE)
+            .map(<[String]>::to_vec)
+            .collect::<Vec<_>>();
+        let mut stream = futures_util::stream::iter(batches)
+            .map(|batch| async move { self.resolve_batch(&batch, now_ms).await })
+            .buffer_unordered(GAMMA_MAX_CONCURRENCY);
+        while let Some(found) = stream.next().await {
+            ends.extend(found);
+        }
+    }
 
-        match self.fetch_end_at(&condition_id).await {
-            Ok(GammaFetch::Found(end_at)) => {
-                self.cache.lock().await.insert(
-                    condition_id,
-                    CachedEnd {
-                        end_at: Some(end_at),
-                        fetched_at_ms: now_ms,
-                        ttl_ms: i64::try_from(self.ttl.as_millis()).unwrap_or(i64::MAX),
-                    },
-                );
-                Some(end_at)
-            }
-            Ok(GammaFetch::Empty) => {
-                self.cache.lock().await.insert(
-                    condition_id,
-                    CachedEnd {
-                        end_at: None,
-                        fetched_at_ms: now_ms,
-                        ttl_ms: i64::try_from(GAMMA_NEGATIVE_CACHE_TTL.as_millis())
-                            .unwrap_or(i64::MAX),
-                    },
-                );
-                None
-            }
-            Ok(GammaFetch::Invalid) => None,
+    /// 单批最多 10 个 condition：先查活跃市场，缺失项再查 `closed=true`。
+    /// Gamma 默认不返回已关闭市场，而持仓可能仍在已到期市场中。
+    async fn resolve_batch(&self, batch: &[String], now_ms: i64) -> HashMap<String, DateTime<Utc>> {
+        let mut found = HashMap::new();
+        let active_markets = match self.fetch_markets(batch, false).await {
+            Ok(markets) => markets,
             Err(error) => {
                 tracing::warn!(
                     error = %error,
                     "Polymarket Gamma 到期日查询失败，本轮归为未知且保留旧缓存"
                 );
-                None
+                return found;
+            }
+        };
+        let active_empty = active_markets.is_empty();
+        let missing = self
+            .apply_markets(batch, &active_markets, now_ms, &mut found)
+            .await;
+        if missing.is_empty() {
+            return found;
+        }
+        let closed_markets = match self.fetch_markets(&missing, true).await {
+            Ok(markets) => markets,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "Polymarket Gamma 已关闭市场到期日查询失败，本轮归为未知且保留旧缓存"
+                );
+                return found;
+            }
+        };
+        let closed_empty = closed_markets.is_empty();
+        let still_missing = self
+            .apply_markets(&missing, &closed_markets, now_ms, &mut found)
+            .await;
+        if active_empty && closed_empty {
+            let ttl_ms = i64::try_from(GAMMA_NEGATIVE_CACHE_TTL.as_millis()).unwrap_or(i64::MAX);
+            let mut cache = self.cache.lock().await;
+            for condition_id in still_missing {
+                cache.insert(
+                    condition_id,
+                    CachedEnd {
+                        end_at: None,
+                        fetched_at_ms: now_ms,
+                        ttl_ms,
+                    },
+                );
             }
         }
+        found
     }
 
-    async fn fetch_end_at(&self, condition_id: &str) -> anyhow::Result<GammaFetch> {
+    /// 精确匹配请求的 conditionId；有匹配但 endDate 缺失/非法时不缓存、不回退，
+    /// 返回未在当前响应中找到的 condition 供下一轮查询。
+    async fn apply_markets(
+        &self,
+        requested: &[String],
+        markets: &[GammaMarket],
+        now_ms: i64,
+        found: &mut HashMap<String, DateTime<Utc>>,
+    ) -> Vec<String> {
+        let mut by_condition = HashMap::<String, Vec<&GammaMarket>>::new();
+        for market in markets {
+            let Some(condition_id) = market
+                .condition_id
+                .as_deref()
+                .map(normalize_condition_id)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            by_condition.entry(condition_id).or_default().push(market);
+        }
+        let mut missing = Vec::new();
+        let mut cache = self.cache.lock().await;
+        let positive_ttl_ms = self.positive_ttl_ms();
+        for condition_id in requested {
+            let Some(matched) = by_condition.get(condition_id) else {
+                missing.push(condition_id.clone());
+                continue;
+            };
+            let end_at = matched
+                .iter()
+                .filter_map(|market| market.end_date.as_deref())
+                .find_map(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|value| value.with_timezone(&Utc));
+            if let Some(end_at) = end_at {
+                cache.insert(
+                    condition_id.clone(),
+                    CachedEnd {
+                        end_at: Some(end_at),
+                        fetched_at_ms: now_ms,
+                        ttl_ms: positive_ttl_ms,
+                    },
+                );
+                found.insert(condition_id.clone(), end_at);
+            }
+        }
+        missing
+    }
+
+    async fn fetch_markets(
+        &self,
+        condition_ids: &[String],
+        closed_only: bool,
+    ) -> anyhow::Result<Vec<GammaMarket>> {
+        let mut query = condition_ids
+            .iter()
+            .map(|condition_id| ("condition_ids", condition_id.clone()))
+            .collect::<Vec<_>>();
+        query.push((
+            "closed",
+            if closed_only { "true" } else { "false" }.to_string(),
+        ));
         let markets = self
             .http
             .get(&self.base_url)
-            .query(&[("condition_ids", condition_id)])
+            .query(&query)
             .timeout(GAMMA_REQUEST_TIMEOUT.min(self.total_budget))
             .send()
             .await?
             .error_for_status()?
             .json::<Vec<GammaMarket>>()
             .await?;
-        if markets.is_empty() {
-            return Ok(GammaFetch::Empty);
-        }
-        let end_at = markets
-            .into_iter()
-            .filter(|market| {
-                market
-                    .condition_id
-                    .as_deref()
-                    .map(normalize_condition_id)
-                    .as_deref()
-                    == Some(condition_id)
-            })
-            .filter_map(|market| market.end_date)
-            .find_map(|raw| DateTime::parse_from_rfc3339(&raw).ok())
-            .map(|value| value.with_timezone(&Utc));
-        Ok(end_at.map_or(GammaFetch::Invalid, GammaFetch::Found))
+        Ok(markets)
     }
 }
 
@@ -656,11 +747,16 @@ mod tests {
         assert_eq!(resolver.resolve_at("missing", 2_000).await, None);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            3,
-            "缺 conditionId 的无效响应不得长缓存"
+            5,
+            "缺 conditionId 的无效响应不得长缓存（active/closed 各一次，共 5 次）"
         );
 
         assert_eq!(resolver.resolve_at("fail-new", 1_000).await, None);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            6,
+            "传输失败不触发 closed 回退，也不写缓存"
+        );
     }
 
     #[tokio::test]
@@ -670,10 +766,14 @@ mod tests {
 
         assert_eq!(resolver.resolve_at("empty", 1_000).await, None);
         assert_eq!(resolver.resolve_at("empty", 2_000).await, None);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "需确认活跃与已关闭市场都不存在后才写短负缓存"
+        );
 
         assert_eq!(resolver.resolve_at("empty", 301_000).await, None);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -686,7 +786,7 @@ mod tests {
             assert_eq!(resolver.resolve_at(condition, 2_000).await, None);
         }
 
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]
@@ -722,25 +822,44 @@ mod tests {
                     |State(state): State<
                         Arc<(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>,
                     >,
-                     Query(query): Query<HashMap<String, String>>| async move {
-                        let condition = query
-                            .get("condition_ids")
-                            .cloned()
-                            .unwrap_or_else(|| "unknown".to_string());
+                     axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        let conditions = query
+                            .as_deref()
+                            .unwrap_or_default()
+                            .split('&')
+                            .filter_map(|pair| pair.strip_prefix("condition_ids="))
+                            .map(str::to_string)
+                            .collect::<Vec<_>>();
+                        let conditions = if conditions.is_empty() {
+                            vec!["unknown".to_string()]
+                        } else {
+                            conditions
+                        };
                         state.0.fetch_add(1, Ordering::SeqCst);
                         let previous = state.1.fetch_add(1, Ordering::SeqCst);
                         state.2.fetch_max(previous + 1, Ordering::SeqCst);
-                        if condition.starts_with("slow") {
+                        if conditions
+                            .iter()
+                            .any(|condition| condition.starts_with("slow"))
+                        {
                             tokio::time::sleep(Duration::from_secs(5)).await;
-                        } else if condition != "fast" {
+                        } else if conditions
+                            .iter()
+                            .any(|condition| !condition.ends_with("fast"))
+                        {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                         state.1.fetch_sub(1, Ordering::SeqCst);
-                        Json(json!([{
-                            "conditionId": condition,
-                            "endDate": "2026-12-18T16:00:00Z"
-                        }]))
-                        .into_response()
+                        let markets = conditions
+                            .into_iter()
+                            .map(|condition| {
+                                json!({
+                                    "conditionId": condition,
+                                    "endDate": "2026-12-18T16:00:00Z"
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        Json(json!(markets)).into_response()
                     },
                 ),
             )
@@ -763,10 +882,14 @@ mod tests {
         let ends = resolver.resolve_many(ids).await;
 
         assert_eq!(ends.len(), 12);
-        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "12 个 condition 应按每批最多 10 个合并为 2 个请求"
+        );
         assert!(
             max_in_flight.load(Ordering::SeqCst) <= 4,
-            "最大并发不得超过 4"
+            "最大并发批次不得超过 4"
         );
     }
 
@@ -775,14 +898,78 @@ mod tests {
         let (base, _calls, _max) = spawn_delayed_gamma().await;
         let resolver = GammaExpiryResolver::for_test(base, Duration::from_secs(60))
             .with_total_budget(Duration::from_millis(80));
-        let mut ids = vec!["fast".to_string()];
-        ids.extend((0..12).map(|index| format!("slow-{index}")));
+        let mut ids = (0..10)
+            .map(|index| format!("slow-{index:02}"))
+            .collect::<Vec<_>>();
+        ids.push("z-fast".to_string());
 
         let started = tokio::time::Instant::now();
         let ends = resolver.resolve_many(ids).await;
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(ends.len(), 1, "只保留 deadline 前完成的查询");
-        assert!(ends.contains_key("fast"));
+        assert!(ends.contains_key("z-fast"));
+    }
+
+    async fn spawn_closed_aware_gamma() -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/markets",
+                get(
+                    |State(calls): State<Arc<AtomicUsize>>,
+                     axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let raw = query.unwrap_or_default();
+                        let closed_only = raw.split('&').any(|pair| pair == "closed=true");
+                        let markets = raw
+                            .split('&')
+                            .filter_map(|pair| pair.strip_prefix("condition_ids="))
+                            .filter(|condition| condition.starts_with("closed-") == closed_only)
+                            .map(|condition| {
+                                json!({
+                                    "conditionId": condition,
+                                    "endDate": "2026-12-18T16:00:00Z"
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        Json(json!(markets)).into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&calls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    #[tokio::test]
+    async fn resolve_many_queries_closed_markets_for_missing_conditions() {
+        let (base, calls) = spawn_closed_aware_gamma().await;
+        let resolver = GammaExpiryResolver::for_test(base, Duration::from_secs(60));
+        let ids = vec!["active-1".to_string(), "closed-1".to_string()];
+
+        let ends = resolver.resolve_many(ids.clone()).await;
+
+        assert_eq!(ends.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "活跃批量响应缺少 closed-1，需再发一次仅含缺失项的 closed=true 批量"
+        );
+        let cached = resolver.resolve_many(ids).await;
+        assert_eq!(cached.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "命中缓存后不得再请求");
+
+        let closed_only = resolver.resolve_many(vec!["closed-2".to_string()]).await;
+        assert_eq!(closed_only.len(), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "纯 closed 批次先查活跃为空后再回退 closed=true"
+        );
     }
 }

@@ -4,7 +4,7 @@
 - 需求：`update-trading-service-rust-wechat-notify`（pr3f，高）
 - 代码库：`trading_service_rust`（qpw，`D:\wsl_cache\workspace\trading_service_rust`）
 - 基线：`main`/`feature/ctp-gateway` 均已 fetch；本地 main=`cec9635`，feature 已 ff 到 `cec9635`。开发分支从最新 `origin/main` 新建 `feat/w6-poly-expiry-notify`。
-- 状态：**独立审查 0C/3I/2M 已修复（2026-12-18），待复审/验收；未合流、未部署**。
+- 状态：**独立审查 0C/3I/2M 已修复、真实数据只读验证与批量查询修订完成（2026-12-18），待复审/验收；未合流、未部署**。
 - CRG：已对主仓 build 后增量 update 至 `cec9635`（314 文件、7797 节点、约 76039 边）；参考仓 `poly-deribit-carry` 已 build（33 文件、394 节点）。
 
 ## 1. 需求与验收形态
@@ -159,3 +159,13 @@
 
 - 验证：TDD 红/原日志与 `.work/w6-verification.md` 已更新；14 个 poly_expiry 测试及 mapping/report/config 回归通过；最终 `cargo fmt --all -- --check && cargo test --workspace` exit 0。`trading-service` 严格 clippy 通过，`trading-exchange` 在既有三类告警豁免下 clippy 通过；未改 `Cargo.lock`、未新增依赖，其他交易所分支未改。
 - 待办：独立复审；all-features 仍受本机缺 libclang 限制，audit 仍为前述存量 15 项。
+
+## 10. 真实数据只读验证后的设计修订（2026-12-18）
+
+- 接口边界已复核：`trading.zkware.cn POST /api/v1/exchange/positions` 经 `query_exchange_positions` → `PolymarketUser::get_positions` → `positions_page`（Data API `GET /v2/positions?user=...`）→ `map_position` → `PositionEngine::map_exchange_positions` → `PositionDTO` 返回，行内只有 `account_id/instrument/quantity/pos_price/current_price/pnl_value/realized_pnl/...`，没有 condition/slug/title/endDate。它是服务端经公共 `PositionInfo` 投影后的 DTO，不是 Data API 原始行；`pnl_value` 在 50/50 行上均等于 `(current_price - pos_price) × quantity`，证明确为按标记价重估，不能当作原始 `unrealized_pnl`。
+- 原始行字段复核：只读请求公开 Data API `GET /v2/positions?condition=<公开 condition>&limit=5` 得到的原始行（仅存本机 `.work/`）确实包含蛇形 `condition_id`、`end_date`、`slug`、`title`、`unrealized_pnl`、`proxy_wallet`、`token_id`、`current_size` 等字段。缺字段来自 `mapping::map_position` 只投影交易/盈亏字段与 DTO 的二级投影，不是 Data API 天然无字段。未读取账户地址/凭证，因此无法取得 pm_main 原始行及原始 `unrealized_pnl` 逐行值；公开样本仅用于证明 schema。
+- 适配层结论：W6 的 `parse_position_rows`/`get_position_snapshot` 已在通知快照链路读取并保留 `condition_id/conditionId`（EVMC hex 小写规范化）；公共 `map_position`、`PositionInfo`、`get_positions`、持仓引擎与 `/api/v1/exchange/positions` DTO 保持原状，避免扩面到其他交易所与 30 处构造点。因此真实数据验证经 trading.zkware.cn DTO 拿不到 condition，属于降级验证路径；生产通知走 snapshot 链路不会丢 condition。
+- 原始 `end_date` 未复用为到期日的原因：原始行 `end_date` 是仅日期串（`YYYY-MM-DD`，等于 Gamma `endDateIso`/UTC 日期），而 Gamma `endDate` 是带时间戳的 `endDate`（真实 25 个活跃市场全为 `T17:00:00Z`，北京时间已跨零点到次日；已关闭样本还有 `T08:00:00Z`）。直接用原始 `end_date` 会把 17:00Z 市场错分到前一天，违反「按北京时间落组、不使用 UTC 日期」口径；`slug/title` 不参与汇总。故保留 Gamma `endDate` 作为权威到期时间，仅从原始行保留 `condition_id`。
+- Gamma 参数与形态核实：重复参数 `condition_ids=A&condition_ids=B` 返回 2/2 匹配市场及 `conditionId/endDate`；逗号分隔返回 0，不能用。Gamma 默认只返回活跃市场，`closed=true` 才返回已关闭市场（真实 pm_main 50 个 token 对应 50 个唯一 condition，其中 31 个活跃、19 个已关闭，故已关闭市场回退必不可少）。
+- Gamma 查询实现修订：`resolve_many` 按 condition 读取缓存，未命中项按每批最多 10 个 condition 合并为重复 `condition_ids` 请求，`buffer_unordered(4)` 限制并发批次，整轮 10 秒总 deadline，单请求 5 秒超时；每批先查活跃（`closed=false`），缺失 condition 再以 `closed=true` 回退。响应按规范化 `conditionId` 精确匹配；匹配且 `endDate` 可解析写 7 天正缓存；活跃与已关闭均空才写 300 秒负缓存；缺 `endDate`/非法日期/非空响应无匹配/HTTP 或网络失败均不写长缓存且保留旧值；deadline 取消剩余批次并保留已完成结果。新增 closed 回退与批量请求数测试，更新既有缓存调用次数断言。
+- 真实快照 dry-run（只读、mock webhook、无企微真实发送）：样本 2026-12-18 16:01:32 北京时间，50 行/50 token/50 市场（无同 condition YES/NO 对）；用真实 Gamma 到期日映射经本地 mock Gamma 重放、真实 DTO `pnl_value` 作为重估 PnL 代理，经 `PositionReporter::run_once` → 本地 mock webhook 收到 5 个分片；汇总段按北京时间分为 1212–1225 共 14 组，50 个市场全部命中到期日、未知行 0，合计 PnL 代理 `-5.768935 USDC` 与 DTO `pnl_value` 合计一致；全缺失 PnL 路径逐日标注「缺 PnL，按 0 计」且合计为 0。样本无同 condition 多 token，所以 YES/NO 合并仍由单测覆盖；非 Polymarket 逐字节不变由既有测试覆盖。以上都不能冒充原始 `unrealized_pnl` 已验证。
