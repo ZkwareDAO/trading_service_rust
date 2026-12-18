@@ -169,16 +169,16 @@ RuleEngine::reconcile_terminal_orders (rules/engine.rs:569-661)
 
 文件：`crates/trading-exchange/src/hyperliquid/user_stream.rs`、`venue.rs`，可新增纯解析模块（例如 `hyperliquid/fills.rs` 或放在 `venue.rs` 的纯函数区）。
 
-- [ ] `user_stream.rs::map_order_update`：`average_price` 不再读取 `limitPx`；在无真实成交明细时置 `None`（保留 `filled_quantity = origSz - sz`，并保留/传递 `order.timestamp`、`statusTimestamp` 供查成交用）。
-- [ ] 新增纯函数：
+- [x] `user_stream.rs::map_order_update`：`average_price` 不再读取 `limitPx`；在无真实成交明细时置 `None`（保留 `filled_quantity = origSz - sz`，并保留/传递 `order.timestamp`、`statusTimestamp` 供查成交用）。
+- [x] 新增纯函数：
   - `parse_user_fills(value: &Value) -> Vec<Fill>`：解析 `/info userFills` / `userFillsByTime` 数组（官方字段 `coin`、`px`、`sz`、`oid`、`tid`、`time`，其余忽略；非法行跳过）；
   - `aggregate_fill_price(fills: &[Fill], oid: u64) -> Option<FillAggregate>`：按 `oid` 过滤，按 `tid`（或 `hash+tid`）去重，累计 `notional = Σ(px×sz)`、`qty = Σsz`，返回 `avg_price = notional/qty`（全 Decimal，`qty<=0` 返回 None）。不要用 `f64`。
-- [ ] `HyperliquidUser` 新增内部异步解析（复用现有 `post_info`，不新增依赖）：
+- [x] `HyperliquidUser` 新增内部异步解析（复用现有 `post_info`，不新增依赖）：
   - `fetch_order_fill_avg(oid: u64, order_ts_ms: i64) -> anyhow::Result<Option<Decimal>>`：调用 `/info` `userFillsByTime`，`user = self.user_address()`、`startTime = order_ts_ms.saturating_sub(1_000)`（若缺订单时间用 `statusTimestamp - 60_000` 兜底）、`endTime = now + 1_000`，用上面的纯函数聚合；只读，不签名。
-- [ ] `query_order` / `map_query_order`：
+- [x] `query_order` / `map_query_order`：
   - `map_query_order` 保留纯解析，但接收/附带 `fills` 聚合结果；`orderStatus` 终态（filled/canceled 且 `origSz-sz>0`）时，由 `HyperliquidUser::query_order` 调 `fetch_order_fill_avg` 得到 `average_price: Option<Decimal>`；
   - 若交易所已明确终态但成交明细查询失败/无匹配，不编造价格：返回 `OrderLookup::Unavailable`（交下轮重试）或在 `OrderState.average_price=None` 且上层决定不通知；**建议返回 `Unavailable`，避免 `reconcile_terminal_orders` 用 0/旧价误发通知**。非终态 `open` 无需查成交。
-- [ ] WS 实时路径：
+- [x] WS 实时路径：
   - 方案 A（推荐，改动小、可单测）：在 `HyperliquidUser::subscribe_account_events` / `user_stream::connect` 的连接层对终态 `AccountEvent::Order` 注入异步 `fill_avg_resolver`（回调封装 `fetch_order_fill_avg`），把真实 `average_price` 补进 `OrderState` 后再交给 `account_stream`；纯解析函数保持无网络、单测友好。
   - 若 resolver 查询失败或尚无成交：对终态事件先不发出/短队列重试并打 `warn!`（避免把无价终态送进状态机导致错误通知），由后续重连或 REST 对账收敛；非终态 `open` 事件仍可正常推进状态。
   - 备选（更实时但状态更复杂）：在同一连接额外订阅官方 `userFills` 频道，按 `oid` 维护成交累计（需处理与 `orderUpdates` 到达顺序竞态），仍以 REST `userFillsByTime` 兜底。
@@ -187,22 +187,22 @@ RuleEngine::reconcile_terminal_orders (rules/engine.rs:569-661)
 
 文件：`crates/trading-exchange/src/api.rs`、`hyperliquid/venue.rs`、`trading-service/src/service.rs`、`trading-service/src/rules/placer.rs`、`trading-store/src/orders.rs` 及所有 `OrderAck` 构造点/测试桩。
 
-- [ ] 明确 `OrderAck` 的委托价与成交价分离：新增可选 `filled_price: Option<Decimal>`、`filled_quantity: Option<Decimal>`（或等价 `FillAck` 结构），`OrderAck` 的 `placed_price/placed_quantity` 只表示实际委托要素。
+- [x] 明确 `OrderAck` 的委托价与成交价分离：新增可选 `filled_price: Option<Decimal>`、`filled_quantity: Option<Decimal>`（或等价 `FillAck` 结构），`OrderAck` 的 `placed_price/placed_quantity` 只表示实际委托要素。
   - `venue.rs` `PlaceOutcome::Filled`：`status = Filled`、`placed_type = Some(Limit)`、`placed_price = Some(limit_px)`、`placed_quantity = Some(quantity)`（或实际委托量）、`filled_price = Some(avg_px)`、`filled_quantity = Some(total_sz)`；
   - `PlaceOutcome::Resting`：`status = New`、`placed_type = Some(Limit)`、`placed_price = Some(limit_px)`、`filled_* = None`。
   - 更新 `api.rs`/binance/ctp/deribit/polymarket/xili/各测试 fake 的 `OrderAck` 字面量（新增字段默认 `None`）；**不改其他交易所行为**。
-- [ ] `service.rs:410-423` 与 `rules/placer.rs:102-126` 统一处理 `ack.status == Filled`：
+- [x] `service.rs:410-423` 与 `rules/placer.rs:102-126` 统一处理 `ack.status == Filled`：
   - 先 `apply_ack(..., New)`（或保留非终态），再 `apply_placed` 写真实委托要素，再由 `OrderRepo` 新方法（如 `apply_fill_snapshot(cid, filled_price, filled_quantity)`，只允许非终态写、要求价格 >0、数量非负）写入 `filled_price/filled_quantity`；状态仍由后续 WS/REST 终态事件推进（保持单一状态机入口，避免重复通知/retire）。
   - 若希望立即以 `Filled` 终态收敛，则必须走统一 `apply_and_route` / 通知/retire 收口并保证 WS 晚到事件被幂等忽略；**推荐先采用“写快照、等待终态事件”**，风险最低。
-- [ ] 语义修正：策略路径 `apply_placed` 不再把 `avgPx` 写入 `order_price`。
+- [x] 语义修正：策略路径 `apply_placed` 不再把 `avgPx` 写入 `order_price`。
 
 #### Task 3：写价/通知防御性收口
 
 文件：`crates/trading-store/src/orders.rs`、`trading-service/src/notify/mod.rs`、`trading-service/src/event.rs`。
 
-- [ ] `OrderRepo::apply_event`（`orders.rs:402-404`）：仅当 `ev.filled_price` 为 `Some(p)` 且 `p > 0` 时更新 `filled_price`；不得用 0/负值覆盖已有有效价；缺失价格时保留已有值。
-- [ ] `NotifyHub::on_order_filled` / `deliver`：`Filled` 但 `order.filled_price <= 0` 时打 `warn!` 并跳过发送（或不触发平仓通知），避免把 0 价导致的虚假盈亏发到企微；具体是“跳过并等修正后补发”还是“延迟”在 Task 0/评审时确认。
-- [ ] `event.rs` 日志继续保留 `filled_price`（已脱敏，无凭证），便于后续核对真实成交与保存价。
+- [x] `OrderRepo::apply_event`（`orders.rs:402-404`）：仅当 `ev.filled_price` 为 `Some(p)` 且 `p > 0` 时更新 `filled_price`；不得用 0/负值覆盖已有有效价；缺失价格时保留已有值。
+- [x] `NotifyHub::on_order_filled` / `deliver`：`Filled` 但 `order.filled_price <= 0` 时打 `warn!` 并跳过发送（或不触发平仓通知），避免把 0 价导致的虚假盈亏发到企微；具体是“跳过并等修正后补发”还是“延迟”在 Task 0/评审时确认。
+- [x] `event.rs` 日志继续保留 `filled_price`（已脱敏，无凭证），便于后续核对真实成交与保存价。
 
 ### 5.2 替代方案
 
@@ -284,3 +284,12 @@ git diff --exit-code -- Cargo.lock   # 不新增依赖
 - 分支：`fix/w5-hyperliquid-close-price`（基于 `origin/main` @ `cec9635`）。
 - 本阶段仅提交 `docs: W5 调查与实现plan [W5]`；实现阶段另发指令后按 Task 1–3 实施。
 - 计划镜像：`D:/workspace/work/qpw_zkware/zkprojects/zktrader1.0/pr3f/r2c/2026-12-18/W5-Hyperliquid平仓成交价-实现plan-2026-12-18.md`（只写文件，不 commit/push zkprojects）。
+
+## 10. Dev 完成与交付点（2026-12-18）
+
+- 实现提交：`054ac1d fix: Hyperliquid 成交价改用真实成交明细 [W5]`（分支 `fix/w5-hyperliquid-close-price`，基线 `ecf0744`）。
+- Task 1–3 已按 TDD 落地：`hyperliquid/fills.rs` 纯解析/按 `oid`+`tid` 去重聚合 VWAP；`user_stream.rs::map_order_update` 不再读 `limitPx`，连接层终态事件经 `HlFillResolver`（`/info userFillsByTime`）补真实均价，查不到/失败则抑制交 REST 重试；`venue.rs` 立即成交 ack 分离 `placed_price=limit_px` 与 `filled_price/totalSz`，`query_order` 终态补成交 VWAP，缺失/非正返回 `Unavailable`；`OrderAck` 新增 `filled_price/filled_quantity`（其他 provider 仅补 `None`，行为不变）；`OrderRepo::apply_fill_snapshot` 与 `apply_event` 只接受正成交价；策略 `service.rs` 与规则 `rules/placer.rs` 两条路径均写成交快照；`NotifyHub::deliver` 缺价/非正价跳过并 warn。
+- 新增测试：`fills.rs` 4 项、`user_stream.rs` 2 项终态 resolver 与 limitPx 断言、`venue.rs` ack 分离/query 合并/时间戳/终态判定 4 项、`orders.rs` 2 项、`notify` 缺价跳过 1 项、`service` 策略路径立即成交快照 1 项、`rules/placer.rs` 规则路径立即成交快照 1 项、`rules/engine.rs` REST 兜底成交均价断言。
+- 验证结果：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 全绿（trading-exchange 430 passed/1 ignored、trading-service 498 passed/2 ignored、trading-store 131 passed，其余 crate 与集成/e2e/api/blackbox 全通过）；`cargo clippy --workspace --all-targets` 仅剩存量三类警告（polymarket/xili-exchange 的 dead_code、question_mark、needless_borrows，以及 polymarket 的 never-used 函数/字段），本次改动文件零新增警告；`git diff --exit-code -- Cargo.lock` 无变化；`cargo audit` 无新增风险（依赖集未变，存量 15 vulnerabilities/7 allowed warnings 均为既有）；`cargo test --workspace --all-features` 因环境缺 `libclang.so`（ctp2rs build.rs 报错 `couldn't find any valid shared libraries matching: ['libclang.so', ...]`）无法执行，单列。
+- 只读试探（主人许可）：`https://trading.zkware.cn` 只读接口确认 `hl_main`（Hyperliquid）2 条多仓（BTC 0.0023@42768、ETH 0.137@1454.1），本地与交易所仓位方向/数量/开仓价一致；`/api/v1/orders?exchange=hyperliquid&account=hl_main` 返回 `total=0`，服务无 fills 路由；详见 r2c `W5-真实仓位只读试探-2026-12-18.md`。未读取/打印任何凭证、未下单/撤单/改仓/改配置/重启。
+- 未确证项：用户所述「偏离数倍」仍未被解释或确证；无 HL 订单/成交样本可对照，H4（生产有效 `slippage` 覆盖异常）仍需实盘配置脱敏值或具体订单证据确认。
