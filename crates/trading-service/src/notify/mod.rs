@@ -291,6 +291,15 @@ impl NotifyHub {
         if order.status != OrderStatus::Filled {
             return;
         }
+        // 缺价/非正价格（成交明细尚未补到等）不得以 0 价计算并发送失真通知。
+        if order.filled_price <= Decimal::ZERO {
+            tracing::warn!(
+                client_order_id = %order.client_order_id,
+                instrument = %order.instrument,
+                "成交通知跳过：成交均价缺失或非正"
+            );
+            return;
+        }
         // 账户名是标题 userName 的来源；查不到账户时仍发通知（名称降级为空）。
         let user_name = self
             .accounts
@@ -1292,6 +1301,16 @@ mod tests {
         o.status = OrderStatus::New;
         h.deliver(&o).await;
         assert!(bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deliver_missing_fill_price_skips_notify() {
+        // FILLED 但成交均价为 0（缺价/未补到）：不得按 0 价发虚假盈亏通知。
+        let (url, bodies) = mock_wecom();
+        let h = hub(position_repo(), "", &url);
+        h.deliver(&filled_order(Side::Sell, true, "0", "0.125"))
+            .await;
+        assert!(bodies.lock().unwrap().is_empty(), "缺价成交通知应跳过发送");
     }
 
     #[tokio::test]

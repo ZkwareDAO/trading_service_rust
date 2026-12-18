@@ -212,6 +212,8 @@ impl ExchangeApi for DeribitUser {
             placed_type: converted.then_some(OrderType::Limit),
             placed_price: converted.then_some(prepared.price).flatten(),
             placed_quantity: converted.then_some(prepared.quantity),
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
@@ -247,6 +249,8 @@ impl ExchangeApi for DeribitUser {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 

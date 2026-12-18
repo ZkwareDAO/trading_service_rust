@@ -117,6 +117,16 @@ impl RuleOrderPlacer for ExchangeRulePlacer {
                     .orders
                     .apply_ack(cid, ack.exchange_order_id, OrderStatus::New)
                     .unwrap_or_else(|_| order.clone());
+                // 下单即时成交应答可能已带真实成交均价（如 HL filled.avgPx）；
+                // 先写成交快照，状态仍由统一终态事件推进。
+                if ack.filled_price.is_some() || ack.filled_quantity.is_some() {
+                    if let Err(e) =
+                        self.orders
+                            .apply_fill_snapshot(cid, ack.filled_price, ack.filled_quantity)
+                    {
+                        tracing::warn!(%cid, error = %e, "rule order: apply_fill_snapshot failed");
+                    }
+                }
                 tracing::info!(
                     %cid,
                     exchange_order_id = ?updated.exchange_order_id,
@@ -182,5 +192,109 @@ impl RuleOrderQuerier for ExchangeRuleOrderQuerier {
             tracing::warn!(cid = %order.client_order_id, "rule order REST query unavailable");
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    use trading_exchange::api::{
+        ExchangeApi, OrderAck, PlaceOrderRequest, PositionInfo, ReferencePrice,
+    };
+    use trading_exchange::provider::VenueProvider;
+    use trading_models::{OrderType, Side, TimeInForce};
+
+    /// 规则下单即回 FILLED ack 的假适配器（HL filled.avgPx 语义）。
+    struct FilledAckApi;
+    #[async_trait]
+    impl ExchangeApi for FilledAckApi {
+        fn exchange(&self) -> &str {
+            "fake-fill"
+        }
+        async fn place_order(&self, req: &PlaceOrderRequest) -> anyhow::Result<OrderAck> {
+            Ok(OrderAck {
+                accepted: true,
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: Some("456".into()),
+                status: OrderStatus::Filled,
+                message: None,
+                placed_type: Some(OrderType::Limit),
+                placed_price: Some(Decimal::from(78_818)),
+                placed_quantity: Some(Decimal::new(2, 3)),
+                filled_price: Some(Decimal::from(82_950)),
+                filled_quantity: Some(Decimal::new(2, 3)),
+            })
+        }
+        async fn cancel_order(&self, _: &str, _: &OrderRef) -> anyhow::Result<OrderAck> {
+            anyhow::bail!("unused")
+        }
+        async fn query_order(&self, _: &str, _: &OrderRef) -> OrderLookup {
+            OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(&self, _: &str) -> anyhow::Result<ReferencePrice> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    struct FilledAckProvider;
+    impl VenueProvider for FilledAckProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange == "fake-fill"
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn ExchangeApi>> {
+            Ok(Arc::new(FilledAckApi))
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_place_filled_ack_persists_real_fill_price() {
+        let store = store_core::Store::new(Arc::new(store_core::SystemClock));
+        let table = store.register::<Order>().unwrap();
+        let orders = OrderRepo::new(table);
+        let mut order = Order::new(1, "0xrulefilled", "fake-fill", "BTC", Side::Sell);
+        // 现货单跳过杠杆前置；reduce_only 平仓语义不影响 ack 写价。
+        order.instrument_type = InstrumentType::Spot;
+        order.reduce_only = true;
+        order.order_quantity = Decimal::new(2, 3);
+        let order = orders.insert(order).unwrap();
+
+        let placer = ExchangeRulePlacer::new(
+            orders.clone(),
+            Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+                FilledAckProvider,
+            )])),
+            LeverageRepo::new(),
+        );
+        let request = PlaceOrderRequest {
+            instrument: "BTC".into(),
+            instrument_type: InstrumentType::Spot,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            price: None,
+            quantity: Decimal::new(2, 3),
+            reduce_only: true,
+            position_side: trading_exchange::api::OrderPositionSide::Both,
+            time_in_force: Some(TimeInForce::Gtc),
+            client_order_id: order.client_order_id.clone(),
+        };
+
+        placer.place(&order, request, "default").await;
+
+        let saved = orders.get_by_cid(&order.client_order_id).unwrap();
+        assert_eq!(saved.status, OrderStatus::New);
+        assert_eq!(saved.filled_price, Decimal::from(82_950));
+        assert_eq!(saved.filled_quantity, Decimal::new(2, 3));
     }
 }

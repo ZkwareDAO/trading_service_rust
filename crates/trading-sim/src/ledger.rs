@@ -366,6 +366,8 @@ impl SimLedger {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
@@ -414,6 +416,8 @@ impl SimLedger {
                 placed_type: None,
                 placed_price: None,
                 placed_quantity: None,
+                filled_price: None,
+                filled_quantity: None,
             });
         };
         if !order.status.is_terminal() {
@@ -435,6 +439,8 @@ impl SimLedger {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
@@ -628,6 +634,8 @@ fn reject_ack(req: &PlaceOrderRequest, message: &str) -> OrderAck {
         placed_type: None,
         placed_price: None,
         placed_quantity: None,
+        filled_price: None,
+        filled_quantity: None,
     }
 }
 

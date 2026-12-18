@@ -483,6 +483,8 @@ impl ExchangeApi for BinanceUser {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
@@ -538,6 +540,8 @@ impl ExchangeApi for BinanceUser {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 

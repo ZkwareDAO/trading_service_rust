@@ -10,7 +10,7 @@
 //!
 //! Hyperliquid VenueProvider（用户数据流/行情）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,8 +25,10 @@ use crate::api::{
     OrderState, PlaceErrorKind, PlaceOrderRequest, PriceBasis, ReferencePrice,
 };
 use crate::hyperliquid::endpoint;
+use crate::hyperliquid::fills;
 use crate::hyperliquid::pricing;
 use crate::hyperliquid::signature::{self, ActionsWire};
+use crate::hyperliquid::user_stream;
 
 /// 交易所规范名 / grouping 常量。
 pub(crate) const EXCHANGE: &str = "hyperliquid";
@@ -71,6 +73,42 @@ pub(crate) fn parse_place_status(v: &Value) -> anyhow::Result<PlaceOutcome> {
     anyhow::bail!("无法识别的下单状态：{v}")
 }
 
+/// 下单状态 → OrderAck：`placed_price/placed_quantity` 只表示实际发出的 IOC/GTC
+/// 委托要素（`limit_px`/对齐后数量）；立即成交的真实 `avgPx/totalSz` 放
+/// `filled_price/filled_quantity`，两者不得混用。
+fn place_outcome_to_ack(
+    req: &PlaceOrderRequest,
+    limit_px: Decimal,
+    quantity: Decimal,
+    outcome: PlaceOutcome,
+) -> OrderAck {
+    let (oid, status, filled_price, filled_quantity) = match outcome {
+        PlaceOutcome::Resting { oid } => (oid, OrderStatus::New, None, None),
+        PlaceOutcome::Filled {
+            oid,
+            avg_px,
+            total_sz,
+        } => (
+            oid,
+            OrderStatus::Filled,
+            (avg_px > Decimal::ZERO).then_some(avg_px),
+            (total_sz > Decimal::ZERO).then_some(total_sz),
+        ),
+    };
+    OrderAck {
+        accepted: true,
+        client_order_id: req.client_order_id.clone(),
+        exchange_order_id: Some(oid.to_string()),
+        status,
+        message: None,
+        placed_type: (req.order_type == OrderType::Market).then_some(OrderType::Limit),
+        placed_price: Some(limit_px),
+        placed_quantity: Some(quantity),
+        filled_price,
+        filled_quantity,
+    }
+}
+
 /// 解析 clearinghouse `assetPositions` 单项（`{type,position}`）；0 量/畸形 → None。
 ///
 /// `mark`：由调用方（`get_positions`）按 coin 从另调的 `allMids` 取到的当前价；
@@ -105,7 +143,7 @@ pub(crate) fn map_clearing_position(
 }
 
 /// JSON 值（字符串或数字）→ Decimal；null/非法 → None。
-fn json_dec(v: Option<&Value>) -> Option<Decimal> {
+pub(crate) fn json_dec(v: Option<&Value>) -> Option<Decimal> {
     v.and_then(|x| match x {
         Value::String(s) => s.parse().ok(),
         Value::Number(_) => Decimal::from_str_exact(&x.to_string()).ok(),
@@ -164,6 +202,18 @@ pub(crate) struct HyperliquidUser {
     slippage: Decimal,
 }
 
+/// POST `/info` 到当前网络端点（公开/带 user 的只读查询）。
+async fn post_info_at(http: &Client, testnet: bool, body: Value) -> anyhow::Result<Value> {
+    let (info_url, _, _) = endpoint::user_endpoints(testnet);
+    let resp = http
+        .post(info_url)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json().await?)
+}
+
 impl HyperliquidUser {
     /// 构造：注入共享 HTTP/规则/行情、钱包地址（api_key）、十六进制私钥、
     /// 选网与市价滑点。私钥仅用于签名，user 地址一律用 `account_addr`。
@@ -220,15 +270,7 @@ impl HyperliquidUser {
 
     /// POST /info（公开/带 user 的查询），返回 JSON。
     async fn post_info(&self, body: Value) -> anyhow::Result<Value> {
-        let (info_url, _, _) = endpoint::user_endpoints(self.testnet);
-        let resp = self
-            .http
-            .post(info_url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.json().await?)
+        post_info_at(&self.http, self.testnet, body).await
     }
 
     /// 提交已签名 action 到 /exchange，返回 statuses 数组。
@@ -330,36 +372,12 @@ impl ExchangeApi for HyperliquidUser {
         let first = statuses
             .first()
             .ok_or_else(|| anyhow::anyhow!("hyperliquid 未返回下单状态：{coin}"))?;
-        match parse_place_status(first).map_err(|e| {
+        let outcome = parse_place_status(first).map_err(|e| {
             // 仅留痕：交易所拒单原因原样记录，错误继续向下传播，不改变任何业务处理。
             tracing::warn!(error = %e, coin, "hyperliquid 下单被交易所拒绝");
             e
-        })? {
-            PlaceOutcome::Resting { oid } => Ok(OrderAck {
-                accepted: true,
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: Some(oid.to_string()),
-                status: OrderStatus::New,
-                message: None,
-                placed_type: (req.order_type == OrderType::Market).then_some(OrderType::Limit),
-                placed_price: Some(limit_px),
-                placed_quantity: Some(quantity),
-            }),
-            PlaceOutcome::Filled {
-                oid,
-                avg_px,
-                total_sz,
-            } => Ok(OrderAck {
-                accepted: true,
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: Some(oid.to_string()),
-                status: OrderStatus::Filled,
-                message: None,
-                placed_type: (req.order_type == OrderType::Market).then_some(OrderType::Limit),
-                placed_price: Some(avg_px),
-                placed_quantity: Some(total_sz),
-            }),
-        }
+        })?;
+        Ok(place_outcome_to_ack(req, limit_px, quantity, outcome))
     }
 
     fn classify_place_error(&self, err: &anyhow::Error) -> PlaceErrorKind {
@@ -399,27 +417,23 @@ impl ExchangeApi for HyperliquidUser {
             placed_type: None,
             placed_price: None,
             placed_quantity: None,
+            filled_price: None,
+            filled_quantity: None,
         })
     }
 
     async fn query_order(&self, instrument: &str, order: &OrderRef) -> crate::api::OrderLookup {
-        use crate::api::OrderLookup;
-        let coin = instrument.trim();
         // 官方口径用 orderStatus（旧名 queryOrderByOid 会被服务端 422）；
         // oid 字段既接受整数交易所 oid，也接受 cloid 字符串。首选 cloid。
-        let body = serde_json::json!({
-            "type": "orderStatus",
-            "user": self.user_address(),
-            "oid": order.client_order_id,
-        });
-        match self.post_info(body).await {
-            Ok(v) if !v.is_null() => OrderLookup::Found(map_query_order(&v, coin)),
-            Ok(_) => OrderLookup::NotExists,
-            Err(e) => {
-                tracing::warn!(error = %e, "hyperliquid 查单失败");
-                OrderLookup::Unavailable
-            }
-        }
+        query_order_by_ref(
+            &self.http,
+            self.user_address(),
+            self.testnet,
+            &order.client_order_id,
+            order.exchange_order_id.as_deref(),
+            instrument.trim(),
+        )
+        .await
     }
 
     async fn get_positions(&self) -> anyhow::Result<Vec<crate::api::PositionInfo>> {
@@ -503,7 +517,309 @@ impl AccountEventStream for HyperliquidUser {
     ) -> anyhow::Result<futures_util::stream::BoxStream<'static, crate::api::AccountEvent>> {
         let address = self.user_address().to_string();
         let (_, _, ws_url) = endpoint::user_endpoints(self.testnet);
-        crate::hyperliquid::user_stream::connect(ws_url, address)
+        let resolver: Arc<dyn user_stream::FillPriceResolver> = Arc::new(HlFillResolver {
+            http: self.http.clone(),
+            address: self.address.clone(),
+            testnet: self.testnet,
+        });
+        crate::hyperliquid::user_stream::connect(ws_url, address, resolver)
+    }
+}
+
+/// WS 终态回报的真实成交均价解析：只读 `/info userFillsByTime` 按 `oid` 聚合。
+struct HlFillResolver {
+    http: Client,
+    address: String,
+    testnet: bool,
+}
+
+#[async_trait]
+impl user_stream::FillPriceResolver for HlFillResolver {
+    async fn resolve_fill_avg(
+        &self,
+        oid: u64,
+        order_ts_ms: Option<i64>,
+        expected_qty: Option<Decimal>,
+    ) -> anyhow::Result<Option<Decimal>> {
+        fetch_order_fill_avg(
+            &self.http,
+            &self.address,
+            self.testnet,
+            oid,
+            order_ts_ms,
+            expected_qty,
+        )
+        .await
+    }
+
+    async fn resolve_terminal_via_rest(&self, state: &OrderState) -> Option<OrderState> {
+        let query_oid = state
+            .client_order_id
+            .as_deref()
+            .or(state.exchange_order_id.as_deref())?;
+        match query_order_by_ref(
+            &self.http,
+            &self.address,
+            self.testnet,
+            query_oid,
+            state.exchange_order_id.as_deref(),
+            &state.instrument,
+        )
+        .await
+        {
+            crate::api::OrderLookup::Found(rest) if rest.status.is_terminal() => Some(rest),
+            _ => None,
+        }
+    }
+}
+
+/// 查询订单终态（`/info orderStatus`）：终态缺真实成交明细时返回 `Unavailable`。
+async fn query_order_by_ref(
+    http: &Client,
+    address: &str,
+    testnet: bool,
+    query_oid: &str,
+    known_eid: Option<&str>,
+    coin: &str,
+) -> crate::api::OrderLookup {
+    use crate::api::OrderLookup;
+    let body = serde_json::json!({
+        "type": "orderStatus",
+        "user": address,
+        "oid": query_oid,
+    });
+    match post_info_at(http, testnet, body).await {
+        Ok(v) if !v.is_null() => {
+            let mut state = map_query_order(&v, coin);
+            if terminal_order_needs_fill_price(&state) {
+                let oid = resolve_query_oid(&state, known_eid);
+                let fetched = match oid {
+                    Some(oid) => {
+                        let ts = query_order_ts_ms(&v);
+                        fetch_order_fill_avg(
+                            http,
+                            address,
+                            testnet,
+                            oid,
+                            ts,
+                            Some(state.filled_quantity),
+                        )
+                        .await
+                    }
+                    None => Ok(None),
+                };
+                if let Err(e) = &fetched {
+                    tracing::warn!(
+                        cid = %query_oid,
+                        error = %e,
+                        "hyperliquid 成交明细分页查询失败，拒绝用可能截断的子集计算均价"
+                    );
+                }
+                if !apply_query_fill_price(&mut state, fetched) {
+                    tracing::warn!(
+                        cid = %query_oid,
+                        exchange_order_id = ?state.exchange_order_id,
+                        "hyperliquid 查单终态缺少可核对的成交明细，暂不收敛"
+                    );
+                    return OrderLookup::Unavailable;
+                }
+            }
+            OrderLookup::Found(state)
+        }
+        Ok(_) => OrderLookup::NotExists,
+        Err(e) => {
+            tracing::warn!(error = %e, "hyperliquid 查单失败");
+            OrderLookup::Unavailable
+        }
+    }
+}
+
+/// `oid` 文本（可能带引号/空白）→ u64。
+fn parse_oid_u64(raw: &str) -> Option<u64> {
+    raw.trim().trim_matches('"').trim().parse().ok()
+}
+
+/// 解析用于成交查询的 oid：优先交易所订单号；无效时回退本地已知订单号
+/// （避免带引号/异常字符串挡住 fallback）。
+fn resolve_query_oid(state: &OrderState, fallback_eid: Option<&str>) -> Option<u64> {
+    state
+        .exchange_order_id
+        .as_deref()
+        .and_then(parse_oid_u64)
+        .or_else(|| fallback_eid.and_then(parse_oid_u64))
+}
+
+/// `userFillsByTime` 时间窗：`startTime` 取订单时间/默认早 60s 再留 1s 余量；
+/// `endTime` 省略交由服务端取当前时间，避免本机时钟偏差截掉刚成交的 fills；
+/// 不把 `startTime` 压到本机 `now`（订单时间晚于本机时钟时仍保留下界）。
+fn fill_query_window(order_ts_ms: Option<i64>, now_ms: i64) -> (i64, Option<i64>) {
+    let base = order_ts_ms.unwrap_or_else(|| now_ms.saturating_sub(60_000));
+    (base.saturating_sub(1_000), None)
+}
+
+fn fill_query_body(address: &str, start_ms: i64, end_ms: Option<i64>) -> Value {
+    let mut body = serde_json::json!({
+        "type": "userFillsByTime",
+        "user": address,
+        "startTime": start_ms,
+    });
+    if let Some(end) = end_ms {
+        body["endTime"] = serde_json::json!(end);
+    }
+    body
+}
+
+/// 查询某订单的成交均价：官方 `/info userFillsByTime`，按 `oid` 聚合 `px×sz` 的 VWAP。
+async fn fetch_order_fill_avg(
+    http: &Client,
+    address: &str,
+    testnet: bool,
+    oid: u64,
+    order_ts_ms: Option<i64>,
+    expected_qty: Option<Decimal>,
+) -> anyhow::Result<Option<Decimal>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let (start, end) = fill_query_window(order_ts_ms, now);
+    let http = http.clone();
+    fetch_order_fill_avg_with(oid, expected_qty, address, start, end, move |body| {
+        let http = http.clone();
+        async move { post_info_at(&http, testnet, body).await }
+    })
+    .await
+}
+
+/// 分页拉取完整成交后聚合 VWAP。
+///
+/// 官方 `userFillsByTime` 单页最多 2000 条、仅保留最近 10000 条且未声明排序：
+/// - 满页（`raw_len >= 2000`）时校验整页可解析、时间单调、带 tid，按时间窗
+///   重叠边界分页并用 tid 去重；
+/// - 分页无进展、乱序/缺时间、满页非法行、5 页（10000 条）仍满页、或聚合数量
+///   少于订单已知成交量时返回 Err，禁止用可能被截断的子集计算 VWAP；
+/// - 若已知订单成交量且当前累计已覆盖，可提前结束（避免无谓翻完 10000 条）。
+async fn fetch_order_fill_avg_with<F, Fut>(
+    oid: u64,
+    expected_qty: Option<Decimal>,
+    address: &str,
+    start_ms: i64,
+    end_ms: Option<i64>,
+    mut fetch_page: F,
+) -> anyhow::Result<Option<Decimal>>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Value>>,
+{
+    let mut start = start_ms;
+    let mut end = end_ms;
+    let mut all: Vec<fills::Fill> = Vec::new();
+    let mut seen_tids: HashSet<String> = HashSet::new();
+    let mut page_no = 0usize;
+    loop {
+        page_no += 1;
+        let body = fill_query_body(address, start, end);
+        let v = fetch_page(body).await?;
+        let raw_len = v.as_array().map(|a| a.len()).unwrap_or(0);
+        let page_fills = fills::parse_user_fills(&v);
+        let truncated = raw_len >= fills::FILLS_PAGE_LIMIT;
+        if truncated && page_fills.len() != raw_len {
+            anyhow::bail!("userFillsByTime 满页含非法成交行，无法保证分页完整");
+        }
+        let mut added = 0usize;
+        for fill in &page_fills {
+            match &fill.tid {
+                Some(tid) => {
+                    if !seen_tids.insert(tid.clone()) {
+                        continue;
+                    }
+                }
+                None if truncated => {
+                    anyhow::bail!("userFillsByTime 满页成交缺少 tid，无法安全分页去重");
+                }
+                None => {}
+            }
+            all.push(fill.clone());
+            added += 1;
+        }
+        if let Some(expected) = expected_qty.filter(|q| *q > Decimal::ZERO) {
+            if let Some(agg) = fills::aggregate_fill_price(&all, oid) {
+                if agg.quantity >= expected {
+                    return Ok(Some(agg.avg_price));
+                }
+            }
+        }
+        if !truncated {
+            break;
+        }
+        if added == 0 {
+            anyhow::bail!("userFillsByTime 分页无新增成交，无法保证完整");
+        }
+        if page_no >= fills::FILLS_MAX_PAGES {
+            anyhow::bail!(
+                "userFillsByTime 满页分页达上限（{} 条 / {} 页），无法保证完整",
+                fills::FILLS_TOTAL_LIMIT,
+                fills::FILLS_MAX_PAGES
+            );
+        }
+        let order = fills::fill_page_order(&page_fills)
+            .ok_or_else(|| anyhow::anyhow!("userFillsByTime 满页时间乱序或缺失，无法分页"))?;
+        let (next_start, next_end) = fills::next_fill_window(order, &page_fills, start, end)
+            .ok_or_else(|| anyhow::anyhow!("userFillsByTime 分页时间窗无法推进"))?;
+        if next_start == start && next_end == end {
+            anyhow::bail!("userFillsByTime 分页时间窗未变化，无法保证完整");
+        }
+        start = next_start;
+        end = next_end;
+    }
+    let agg = fills::aggregate_fill_price(&all, oid);
+    if let (Some(expected), Some(agg)) = (expected_qty.filter(|q| *q > Decimal::ZERO), &agg) {
+        if agg.quantity < expected {
+            anyhow::bail!(
+                "userFillsByTime 成交数量 {} 小于订单成交量 {}，可能被截断",
+                agg.quantity,
+                expected
+            );
+        }
+    }
+    Ok(agg.map(|a| a.avg_price))
+}
+
+fn json_i64(v: Option<&Value>) -> Option<i64> {
+    v.and_then(|x| match x {
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(_) => x
+            .as_i64()
+            .or_else(|| x.as_u64().and_then(|n| i64::try_from(n).ok()))
+            .or_else(|| x.to_string().parse().ok()),
+        _ => None,
+    })
+}
+
+/// 从 `orderStatus` 响应取订单时间（毫秒）：优先 `order.order.timestamp`，回退 `statusTimestamp`。
+pub(crate) fn query_order_ts_ms(v: &Value) -> Option<i64> {
+    json_i64(v.pointer("/order/order/timestamp"))
+        .or_else(|| json_i64(v.pointer("/order/statusTimestamp")))
+}
+
+/// 终态订单是否需要补真实成交均价：Filled 必有成交；Canceled/Expired 有成交量时也要。
+pub(crate) fn terminal_order_needs_fill_price(state: &OrderState) -> bool {
+    state.status == OrderStatus::Filled
+        || (matches!(state.status, OrderStatus::Canceled | OrderStatus::Expired)
+            && state.filled_quantity > Decimal::ZERO)
+}
+
+/// 将成交查询结果合并进终态订单状态；需要价格但缺失/非正/查询失败时返回 false。
+pub(crate) fn apply_query_fill_price(
+    state: &mut OrderState,
+    fetched: anyhow::Result<Option<Decimal>>,
+) -> bool {
+    if !terminal_order_needs_fill_price(state) {
+        return true;
+    }
+    match fetched {
+        Ok(Some(price)) if price > Decimal::ZERO => {
+            state.average_price = Some(price);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -535,7 +851,9 @@ fn map_query_order(v: &Value, coin: &str) -> OrderState {
         .and_then(|x| x.get("cloid"))
         .and_then(|x| x.as_str())
         .map(str::to_string);
-    let oid = order_obj.and_then(|x| x.get("oid")).map(|x| x.to_string());
+    let oid = order_obj
+        .and_then(|x| x.get("oid"))
+        .and_then(fills::oid_string);
     let instrument = order_obj
         .and_then(|x| x.get("coin"))
         .and_then(|x| x.as_str())
@@ -668,6 +986,357 @@ mod parse_tests {
             s.client_order_id.as_deref(),
             Some("0xe5ef414515074ad0a89093bd82919e3e")
         );
+        assert_eq!(s.exchange_order_id.as_deref(), Some("61391108446"));
+    }
+
+    fn market_req() -> PlaceOrderRequest {
+        PlaceOrderRequest {
+            instrument: "BTC".into(),
+            instrument_type: InstrumentType::Futures,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            price: None,
+            quantity: Decimal::from_str_exact("0.002").unwrap(),
+            reduce_only: true,
+            position_side: OrderPositionSide::Both,
+            time_in_force: None,
+            client_order_id: "0xclient".into(),
+        }
+    }
+
+    #[test]
+    fn filled_ack_separates_limit_price_from_real_avg_price() {
+        // 卖出平仓 IOC 限价 78818 与真实成交均价 82950 必须分字段存放。
+        let limit_px = Decimal::from(78_818);
+        let qty = Decimal::from_str_exact("0.002").unwrap();
+        let ack = place_outcome_to_ack(
+            &market_req(),
+            limit_px,
+            qty,
+            PlaceOutcome::Filled {
+                oid: 456,
+                avg_px: Decimal::from(82_950),
+                total_sz: qty,
+            },
+        );
+        assert_eq!(ack.status, OrderStatus::Filled);
+        assert_eq!(ack.exchange_order_id.as_deref(), Some("456"));
+        assert_eq!(ack.placed_price, Some(limit_px));
+        assert_eq!(ack.placed_quantity, Some(qty));
+        assert_eq!(ack.filled_price, Some(Decimal::from(82_950)));
+        assert_eq!(ack.filled_quantity, Some(qty));
+
+        // 挂单：无成交价/量；委托要素照旧回显。
+        let resting = place_outcome_to_ack(
+            &market_req(),
+            limit_px,
+            qty,
+            PlaceOutcome::Resting { oid: 789 },
+        );
+        assert_eq!(resting.status, OrderStatus::New);
+        assert_eq!(resting.placed_price, Some(limit_px));
+        assert_eq!(resting.filled_price, None);
+        assert_eq!(resting.filled_quantity, None);
+    }
+
+    fn filled_query_state() -> OrderState {
+        let raw = serde_json::json!({
+          "status": "order",
+          "order": {
+            "order": {
+              "coin":"BTC","side":"A","limitPx":"78818","sz":"0.0",
+              "origSz":"0.002","oid":61391108446u64,"tif":"Ioc",
+              "cloid":"0xe5ef414515074ad0a89093bd82919e3e",
+              "timestamp":1790696255000i64
+            },
+            "status":"filled",
+            "statusTimestamp":1790696255998i64
+          }
+        });
+        map_query_order(&raw, "BTC")
+    }
+
+    #[test]
+    fn terminal_query_uses_fill_vwap_and_refuses_without_real_price() {
+        let mut s = filled_query_state();
+        assert_eq!(
+            s.average_price, None,
+            "orderStatus 不含均价，不得用 limitPx"
+        );
+        assert!(terminal_order_needs_fill_price(&s));
+        assert!(apply_query_fill_price(
+            &mut s,
+            Ok(Some(Decimal::from(82_955)))
+        ));
+        assert_eq!(s.average_price, Some(Decimal::from(82_955)));
+
+        // 查不到/非正/失败：不收敛，且不得编造价格。
+        for fetched in [
+            Ok(None),
+            Ok(Some(Decimal::ZERO)),
+            Err(anyhow::anyhow!("network")),
+        ] {
+            let mut s = filled_query_state();
+            assert!(!apply_query_fill_price(&mut s, fetched));
+            assert_eq!(s.average_price, None);
+        }
+    }
+
+    #[test]
+    fn terminal_order_needs_fill_price_only_when_contracted_quantity_is_nonzero() {
+        let mut s = filled_query_state();
+        assert!(terminal_order_needs_fill_price(&s));
+
+        // 非终态无需查成交。
+        s.status = OrderStatus::New;
+        assert!(!terminal_order_needs_fill_price(&s));
+
+        // 撤单但零成交：无需成交价。
+        s.status = OrderStatus::Canceled;
+        s.filled_quantity = Decimal::ZERO;
+        assert!(!terminal_order_needs_fill_price(&s));
+
+        // 部分成交后撤单：需要真实成交均价。
+        s.filled_quantity = Decimal::from_str_exact("0.001").unwrap();
+        assert!(terminal_order_needs_fill_price(&s));
+    }
+
+    #[test]
+    fn query_order_ts_prefers_order_timestamp_then_status_timestamp() {
+        let with_order_ts = serde_json::json!({
+          "order": {
+            "order": {"timestamp": 111},
+            "statusTimestamp": 222
+          }
+        });
+        assert_eq!(query_order_ts_ms(&with_order_ts), Some(111));
+        let only_status_ts = serde_json::json!({
+          "order": {"order": {}, "statusTimestamp": "222"}
+        });
+        assert_eq!(query_order_ts_ms(&only_status_ts), Some(222));
+        assert_eq!(query_order_ts_ms(&serde_json::json!({})), None);
+    }
+
+    fn fill_row(oid: u64, px: &str, sz: &str, tid: &str, time: i64) -> Value {
+        serde_json::json!({
+            "coin": "BTC",
+            "oid": oid,
+            "px": px,
+            "sz": sz,
+            "tid": tid,
+            "time": time,
+        })
+    }
+
+    type FetchLog = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    async fn fetch_with_pages(
+        pages: Vec<Value>,
+        oid: u64,
+        expected_qty: Option<Decimal>,
+        start_ms: i64,
+    ) -> (anyhow::Result<Option<Decimal>>, FetchLog) {
+        let pages = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            pages,
+        )));
+        let log: FetchLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log2 = Arc::clone(&log);
+        let result =
+            fetch_order_fill_avg_with(oid, expected_qty, "0xuser", start_ms, None, move |body| {
+                let pages = Arc::clone(&pages);
+                let log2 = Arc::clone(&log2);
+                async move {
+                    log2.lock().unwrap().push(body);
+                    pages
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or_else(|| anyhow::anyhow!("unexpected extra page"))
+                }
+            })
+            .await;
+        (result, log)
+    }
+
+    #[test]
+    fn fill_query_window_omits_end_time_and_keeps_future_order_ts() {
+        // 订单时间晚于本机时钟：不把 start 压到 now；endTime 省略由服务端取当前时间。
+        assert_eq!(fill_query_window(Some(5_000), 1_000), (4_000, None));
+        assert_eq!(fill_query_window(None, 1_000_000), (939_000, None));
+        let body = fill_query_body("0xuser", 4_000, None);
+        assert_eq!(body["type"], "userFillsByTime");
+        assert_eq!(body["startTime"], 4_000);
+        assert!(body.get("endTime").is_none());
+        let paginated = fill_query_body("0xuser", 4_000, Some(5_000));
+        assert_eq!(paginated["endTime"], 5_000);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_paginates_ascending_truncated_page_and_dedupes() {
+        // 第 1 页 2000 条（满页）按升序；页尾边界与第 2 页重叠，靠 tid 去重。
+        let mut page1 = Vec::with_capacity(2000);
+        for i in 0..2000i64 {
+            let time = 1_000 + i;
+            if i == 500 {
+                page1.push(fill_row(456, "82950", "0.001", "t1", time));
+            } else {
+                page1.push(fill_row(1, "100", "1", &format!("p1-{i}"), time));
+            }
+        }
+        let page2 = serde_json::json!([
+            fill_row(1, "100", "1", "p1-1999", 2_999),
+            fill_row(456, "82960", "0.001", "t2", 3_000),
+        ]);
+        let expected = Some(Decimal::from_str_exact("0.002").unwrap());
+        let (result, log) =
+            fetch_with_pages(vec![Value::Array(page1), page2], 456, expected, 1_000).await;
+        let avg = result.expect("分页聚合应成功").expect("应有均价");
+        assert_eq!(avg, Decimal::from(82_955));
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["startTime"], 1_000);
+        assert!(reqs[0].get("endTime").is_none());
+        // 下一页以当前页最后时间（闭区间重叠）作为 startTime。
+        assert_eq!(reqs[1]["startTime"], 2_999);
+        assert!(reqs[1].get("endTime").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_paginates_descending_truncated_page_and_dedupes() {
+        // 降序返回：下一页用当前页最旧时间作为 endTime，重叠边界去重。
+        let mut page1 = Vec::with_capacity(2000);
+        for i in 0..2000i64 {
+            let time = 5_000 - i;
+            if i == 100 {
+                page1.push(fill_row(456, "83000", "0.001", "t1", time));
+            } else {
+                page1.push(fill_row(1, "100", "1", &format!("p1-{i}"), time));
+            }
+        }
+        let page2 = serde_json::json!([
+            fill_row(1, "100", "1", "p1-1999", 3_001),
+            fill_row(456, "82900", "0.001", "t2", 3_000),
+        ]);
+        let expected = Some(Decimal::from_str_exact("0.002").unwrap());
+        let (result, log) =
+            fetch_with_pages(vec![Value::Array(page1), page2], 456, expected, 1_000).await;
+        let avg = result.expect("分页聚合应成功").expect("应有均价");
+        assert_eq!(avg, Decimal::from(82_950));
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1]["startTime"], 1_000);
+        assert_eq!(reqs[1]["endTime"], 3_001);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_single_short_page_aggregates_vwap() {
+        let page = serde_json::json!([
+            fill_row(456, "82950", "0.001", "t1", 10),
+            fill_row(456, "82960", "0.001", "t2", 11),
+            fill_row(999, "1", "100", "t3", 12),
+        ]);
+        let (result, log) = fetch_with_pages(vec![page], 456, None, 1_000).await;
+        assert_eq!(result.unwrap(), Some(Decimal::from(82_955)));
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_rejects_incomplete_when_five_full_pages_reach_cap() {
+        // 连续 5 页满页（官方仅保留最近 10000 条）仍无法保证完整 → Err，禁止用子集。
+        let mut pages = Vec::new();
+        for p in 0..5i64 {
+            let rows: Vec<Value> = (0..2000i64)
+                .map(|i| {
+                    let time = p * 2_000 + i;
+                    fill_row(1, "100", "1", &format!("tid-{time}"), time)
+                })
+                .collect();
+            pages.push(Value::Array(rows));
+        }
+        let (result, log) = fetch_with_pages(pages, 456, None, 0).await;
+        assert!(result.is_err(), "满 5 页仍截断应报错");
+        assert_eq!(log.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_rejects_no_progress_and_malformed_full_pages() {
+        // 同一页重复返回（无新增 tid）→ Err。
+        let rows: Vec<Value> = (0..2000i64)
+            .map(|i| fill_row(1, "100", "1", &format!("tid-{i}"), 1_000 + i))
+            .collect();
+        let page = Value::Array(rows);
+        let (result, log) = fetch_with_pages(vec![page.clone(), page], 456, None, 1_000).await;
+        assert!(result.is_err());
+        assert_eq!(log.lock().unwrap().len(), 2);
+
+        // 满页含缺 px 的非法行 → Err（不能按 1999 条误判为完整页）。
+        let mut bad = Vec::with_capacity(2000);
+        for i in 0..1999i64 {
+            bad.push(fill_row(1, "100", "1", &format!("tid-{i}"), 1_000 + i));
+        }
+        bad.push(serde_json::json!({"oid": 1, "sz": "1", "tid": "bad", "time": 3_000}));
+        let (result, log) = fetch_with_pages(vec![Value::Array(bad)], 456, None, 1_000).await;
+        assert!(result.is_err());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_rejects_mixed_or_same_time_full_page() {
+        // 时间乱序混合：无法判定分页方向 → Err。
+        let mut mixed = Vec::with_capacity(2000);
+        for i in 0..2000i64 {
+            let time = if i == 1_999 { 0 } else { 1_000 + i };
+            mixed.push(fill_row(1, "100", "1", &format!("tid-{i}"), time));
+        }
+        let (result, _) = fetch_with_pages(vec![Value::Array(mixed)], 456, None, 1_000).await;
+        assert!(result.is_err());
+
+        // 全相同时间：无法安全推进时间窗 → Err。
+        let same: Vec<Value> = (0..2000i64)
+            .map(|i| fill_row(1, "100", "1", &format!("tid-{i}"), 5_000))
+            .collect();
+        let (result, log) = fetch_with_pages(vec![Value::Array(same)], 456, None, 1_000).await;
+        assert!(result.is_err());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_fills_rejects_quantity_shortfall() {
+        // 预期成交量 0.002，但只查到 0.001（可能被截断）→ Err，不用子集算 VWAP。
+        let page = serde_json::json!([fill_row(456, "82950", "0.001", "t1", 10)]);
+        let expected = Some(Decimal::from_str_exact("0.002").unwrap());
+        let (result, _) = fetch_with_pages(vec![page], 456, expected, 1_000).await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn query_oid_prefers_valid_exchange_oid_then_falls_back() {
+        let mut state = filled_query_state();
+        state.exchange_order_id = Some("abc".into());
+        assert_eq!(resolve_query_oid(&state, Some("456")), Some(456));
+        state.exchange_order_id = Some("789".into());
+        assert_eq!(resolve_query_oid(&state, Some("456")), Some(789));
+        state.exchange_order_id = Some("\"790\"".into());
+        assert_eq!(resolve_query_oid(&state, None), Some(790));
+        state.exchange_order_id = None;
+        assert_eq!(resolve_query_oid(&state, Some("456")), Some(456));
+    }
+
+    #[test]
+    fn map_query_order_normalizes_string_oid() {
+        let raw = serde_json::json!({
+          "status": "order",
+          "order": {
+            "order": {
+              "coin":"BTC","side":"A","limitPx":"78818","sz":"0.0","origSz":"0.002",
+              "oid":"61391108446","tif":"Ioc",
+              "cloid":"0xe5ef414515074ad0a89093bd82919e3e"
+            },
+            "status":"canceled",
+            "statusTimestamp":1790696255998i64
+          }
+        });
+        let s = map_query_order(&raw, "BTC");
         assert_eq!(s.exchange_order_id.as_deref(), Some("61391108446"));
     }
 }

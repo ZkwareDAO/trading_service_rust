@@ -111,6 +111,10 @@ pub struct OrderAck {
     pub placed_price: Option<Decimal>,
     /// 实际委托数量（经步长对齐）；未改写为 None。
     pub placed_quantity: Option<Decimal>,
+    /// 下单应答中已确认的成交均价（如 Hyperliquid `filled.avgPx`）；无/未成交为 None。
+    pub filled_price: Option<Decimal>,
+    /// 下单应答中已确认的累计成交量（如 Hyperliquid `filled.totalSz`）；无/未成交为 None。
+    pub filled_quantity: Option<Decimal>,
 }
 
 /// venue 私有订单流的「原生委托要素」（仅特定 venue 的订单播报需要）。
