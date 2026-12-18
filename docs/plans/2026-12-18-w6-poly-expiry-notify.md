@@ -1,0 +1,107 @@
+# W6 企微通知：Poly 持仓按到期日统计 PnL — 实现 plan
+
+- 日期：2026-12-18
+- 需求：`update-trading-service-rust-wechat-notify`（pr3f，高）
+- 代码库：`trading_service_rust`（qpw，`D:\wsl_cache\workspace\trading_service_rust`）
+- 基线：`main`/`feature/ctp-gateway` 均已 fetch；本地 main=`cec9635`，feature 已 ff 到 `cec9635`。开发分支从最新 `origin/main` 新建 `feat/w6-poly-expiry-notify`。
+- 状态：**口径已由主人 2026-12-18 确认（见 §6），本 plan 按确认口径进入实现**。
+- CRG：已对主仓 build 后增量 update 至 `cec9635`（314 文件、7797 节点、约 76039 边）；参考仓 `poly-deribit-carry` 已 build（33 文件、394 节点）。
+
+## 1. 需求与验收形态
+
+主人原话示例：如 1218 有 10 个仓位合计 PnL，1219 有 20 个仓位合计 PnL。
+
+本单要在现有企微仓位通知中增加 Polymarket 持仓按到期日聚合：每个到期日一行/一段，展示仓位数量与合计 PnL；具体计数、时区、PnL 与通知形态以 §6 待确认项为准，不自行拍板。
+
+硬边界：不向真实企微群发送测试消息，只做消息快照/ dry-run；不下真实订单；不改变实盘配置/进程；不读取、打印或提交 key/私钥/凭证；不合流 main、不部署。
+
+## 2. 复用 / 扩展 / 新建（头部结论）
+
+### 复用
+
+- `crates/trading-service/src/notify/report.rs`
+  - `PositionReporter::report_all_accounts` 每小时遍历活动账户；`ReportSource::ExchangeSnapshot` 分支已覆盖 polymarket 的 `spot` 产品。
+  - `report_exchange_snapshot` 调 `ExchangeApi::get_positions`，用 `report_item_from_info` 归一化后交给 `render_position_report`。
+  - `send` 走 `NotifyHub::post_markdown_chunked`，沿用 Position 渠道、分段与失败 warn。
+- `crates/trading-service/src/notify/message.rs`
+  - `PositionReportItem`、`render_position_report`、`fixed`、盈亏颜色与百分比格式。
+- `crates/trading-exchange/src/polymarket/mapping.rs`
+  - `map_position`/`parse_positions_body` 已解析 `token_id`、`current_size`、`avg_price`、`current_price`、`current_value`、`entry_cost_usdc`、`unrealized_pnl`，并过滤 0 量行。
+- `crates/trading-exchange/src/polymarket/venue.rs`
+  - `positions_page` 已分页读取 Data API `/v2/positions`；`get_positions` 合并最多 `POSITIONS_MAX_PAGES` 页。
+- 参考实现 `D:\wsl_cache\workspace\poly-deribit-carry`
+  - `GammaMarketRaw.end_date`、`clob_token_ids` 与 `PolymarketClient::fetch_market_by_slug` 已验证 Gamma 市场元数据含结束时间，可复用其字段语义作为调研参考，不直接复制其 f64/请求层。
+
+### 扩展
+
+- Polymarket 持仓到市场到期日的元数据链路：当前 `map_position` 只保留 token id，**原始 `condition_id` 被丢弃，也没有 title/slug/endDate**；`PositionInfo` 无到期日字段。
+- 通知渲染：在不破坏现有逐仓位明细的前提下，增加按到期日聚合的汇总段/消息（视 §6 答复）。
+- 测试：mapping、纯聚合函数、渲染快照、report 级失败降级。
+
+### 新建
+
+- 建议一个无 IO 的纯聚合模块/函数（最终位置由 dev 按模块规模定，优先 `notify/` 内）：输入持仓行 + 到期日元数据 + 口径参数，输出有序的 `{到期日, 仓位数, 合计PnL}`；排序、未知日期、重复 token、缺失 PnL 均有明确测试。
+- 若 Gamma 查询不可避免，新增小的只读元数据 client/缓存与脱敏测试 fixture；不新建数据库、不引入新依赖（优先现有 reqwest/serde_json/chrono/rust_decimal）。
+
+## 3. 调用关系与影响面（CRG）
+
+- 主链路：`PositionReporter::run_once` → `report_all_accounts` → `report_exchange_snapshot` → `PolymarketUser::get_positions` → `positions_page` → `mapping::parse_positions_body` → `report_item_from_info` → `render_position_report` → `send`。
+- `get_impact_radius` 对 `api.rs`、`polymarket/mapping.rs`、`notify/report.rs`、`notify/message.rs` 的两轮分析显示 83 个以上相关文件；主要放大点是公共 `PositionInfo`/`ExchangeApi`，不是通知渲染本身。
+- 字面量统计：`PositionInfo {` 在 13 个 Rust 文件中约 30 处（含 `positions/engine.rs` 与测试）。若直接给 `PositionInfo` 加必填字段，需同步这些构造点，回归面覆盖 binance/ctp/deribit/hyperliquid/xili/sim/translate。
+- 因此**不建议**为一个通知功能给通用 `PositionInfo` 增加必填字段。
+
+## 4. 备选设计与推荐
+
+### 方案 A（推荐）：扩展只读快照 trait，默认实现不影响其他交易所
+
+- 在 `trading-exchange` 增加轻量 `PositionMarketMeta`（至少 `token_id`、`condition_id`、`end_at`，标题可选）与 `PositionSnapshot { positions, market_meta }`。
+- `ExchangeApi` 增加一个带默认实现的 `get_position_snapshot()`：默认调用现有 `get_positions()` 并返回空 meta；只有 Polymarket 覆写，一次分页同时产出 positions 与原始 condition_id/元数据，避免重复拉取。
+- 其他交易所与约 30 处 `PositionInfo` 构造点不改；`report_exchange_snapshot` 仅在 polymarket 且拿到 meta 时生成汇总，原有明细播报保持不变。
+- 代价：公共 trait 增加一个默认方法与类型，仍需跑 trading-exchange conformance 与全量测试。
+
+### 方案 B：直接给 `PositionInfo` 加到期日/市场字段
+
+- 优点：模型直观，mapping 一处填充。
+- 代价：13 文件约 30 处构造点；影响所有 provider、持仓引擎、sim 与测试，超出本单必要范围。只有组长/主人明确要求统一持仓元数据模型时才采用。
+
+### 方案 C：通知层另行请求 Gamma，不改 trait
+
+- `report.rs` 从 `PositionInfo.instrument` 拿 token id，再查 Gamma/其他公共市场接口。
+- 问题：当前没有 token→condition/slug 的可靠映射；若按 token 查询，必须先核实 Gamma 支持的查询参数，禁止凭记忆编造。还会重复请求、把交易所元数据细节泄漏到 notify 层。仅作为 A 不可行时的备选。
+
+**推荐 A；需组长确认公共 trait 扩展是否接受。** 若不接受，则退回 C，但第一步必须验证映射与接口。
+
+## 5. 实施步骤（口径与方案批准后）
+
+1. **先核实真实字段（只读、脱敏）**：用现有测试 fixture/官方文档或既有账户只读链路确认 `/v2/positions` 是否直接含 `condition_id`、`slug`/`title`、`endDate` 等；不得打印账户地址、key 或完整持仓敏感信息。若响应已含可靠结束时间，优先直接复用，不再请求 Gamma。若需 Gamma，先在参考实现/官方文档核实按 condition_id 或 slug 查询的确切参数与响应字段，并把来源写入交付证据；查询失败按「到期日未知」降级，不阻塞现有仓位明细。
+2. 从最新 `origin/main` 建 `feat/w6-poly-expiry-notify`；新 worktree 先 `code-review-graph build`，每次 pull/commit 后 `update`。
+3. 先写失败测试（TDD 红）：同日多行合计、跨日排序、YES/NO 计数口径、未知到期日、缺失/None PnL、重复分页/重复 token、空持仓、Gamma 失败、消息长度与脱敏。
+4. 实现元数据与纯聚合/渲染（绿）；保持非 polymarket 与原有逐仓播报行为不变。
+5. 跑 `cargo fmt --check`、clippy、相关 crate 测试与全量测试（WSL）；Windows `C:\Users\qiupe\.cargo\bin\cargo-audit.exe audit`（按既有流程）。ECC：`/ecc:tdd` → `/ecc:rust-build`（如有构建错）→ `/ecc:rust-test` → `/ecc:rust-review` 或 `/ecc:code-review` → `/ecc:verify`，证据落 `.work/` 与 r2c 当日。
+6. 独立审查：优先 HarnessCoach；不在线时本机临时审查 worker，结论标「审查通过·临时」。L1 代码问题同分支修复并全量复跑；L2 方案问题回写本 plan §修订；L3 口径标「待主人拍板」。
+7. 回写「dev完成」、分支/commit、`git show --stat`、测试与审查证据；同步 r2c 进展。功能分支 push origin（先 fetch，落后 rebase，禁 force），回执带分支名与 remote 链接。**不改 wb/版本需求日期，不合流 main。**
+
+## 6. 已确认口径（主人 2026-12-18 拍板，按此实现）
+
+1. **到期日**：Polymarket 市场结束/结算时间（Gamma `endDate` 或等价元数据），展示 `MMDD` 按**北京时间（Asia/Shanghai）**；跨零点事件按北京时间落组，不使用 UTC 日期。
+2. **仓位计数**：按**市场/condition 合并算 1 个**（同一市场 YES/NO 都有余额仍算 1 个）。业务上取「同一 condition 下各 token 未实现盈亏相加作为该市场 PnL」，仓位数 = 去重后的 condition 数；未合并的 token 数作为附注展示（如「3 个市场 / 5 个 token」）。
+3. **合计 PnL**：只用当前持仓快照的 `unrealized_pnl`（USDC），不含已平仓实现盈亏、手续费、资金/冲销项。某 token 缺失 PnL 时按 0 计入并在附注标「N 个缺失」，不编造。
+4. **通知形态**：并入现有每小时 Position 播报，在同一条消息内增加「按到期日汇总」段；原逐仓位明细保留。无到期日的仓位归入「到期日未知」单列，不丢弃、不阻断整条消息。
+5. **范围**：**只对 Polymarket 生效**；binance/ctp/deribit/hyperliquid/xili 等交易所的通知内容与口径保持原样，不得顺手改动。
+
+### 实现要点（配套确认口径）
+
+- **元数据获取与缓存**：present 快照丢弃 `condition_id` 且无到期日元数据。实现时在 Polymarket 侧保留 `condition_id`（随 token 行一起返回，不改变现有 0 量过滤与游标分页逻辑），再用 condition_id → Gamma 市场 `endDate` 的内存缓存（key=`condition_id`，TTL **N=7 天**，可配置）补充到期日；同一 condition 命中缓存不重复请求。Gamma 失败/缺字段/查不到 → 记「到期日未知」，不阻塞持仓明细，也不清空已有缓存；到期日已过但仍开仓的市场照常按其结束时间分组。
+- **不破坏去重/翻页**：`get_positions` 的分页、`next_cursor` 与 0 量过滤保持不变；新增字段/元数据只读附加，不改动 token 级 `PositionInfo` 的语义与键。
+- **测试**：北京时间跨零点分组、YES/NO 合并成 1 个市场、PnL 相加与缺失标注、未知到期日单列、缓存命中与过期、Gamma 失败降级、非 Polymarket 输出逐字节不变（快照对照）。
+
+## 6.1 设计取舍结论
+
+采用 §4 方案 A 的窄化版本：Polymarket 侧新增只读元数据快照（不改通用 `PositionInfo` 必填字段），`notify/report.rs` 只在 polymarket 分支追加汇总段。若实现中发现必须改公共 trait 签名才能达成，先停下按 §4 备选 C 评估并回报，不擅自扩面。
+
+## 7. 范围外
+
+- 不改 Polymarket 下单、签名、撤单、对账与规则引擎。
+- 不做已实现盈亏日报/历史统计，不新增数据库或定时任务。
+- 不处理 W5 Hyperliquid 成交价问题；W6 收口后另写 W5 plan。
+- 不提交 `.code-review-graph/`、`.work/` 中可能含敏感信息的原始输出、`.env` 或 key 文件。
