@@ -4,7 +4,7 @@
 - 需求：`update-trading-service-rust-wechat-notify`（pr3f，高）
 - 代码库：`trading_service_rust`（qpw，`D:\wsl_cache\workspace\trading_service_rust`）
 - 基线：`main`/`feature/ctp-gateway` 均已 fetch；本地 main=`cec9635`，feature 已 ff 到 `cec9635`。开发分支从最新 `origin/main` 新建 `feat/w6-poly-expiry-notify`。
-- 状态：**dev 完成（2026-12-18），待独立审查/验收；未合流、未部署**。
+- 状态：**独立审查 0C/3I/2M 已修复（2026-12-18），待复审/验收；未合流、未部署**。
 - CRG：已对主仓 build 后增量 update 至 `cec9635`（314 文件、7797 节点、约 76039 边）；参考仓 `poly-deribit-carry` 已 build（33 文件、394 节点）。
 
 ## 1. 需求与验收形态
@@ -138,3 +138,24 @@
 - Gamma 来源与限制：2026-12-18 经 WSL 只读请求 `GET https://gamma-api.polymarket.com/markets?condition_ids=<public-condition-id>`，核实返回匹配的 `conditionId` 与 `endDate`（示例 `2027-01-01T04:59:00Z`）。未请求真实账户持仓；`condition_id` 来自仓库既有 Data API fixture/映射，真实账户响应未直接核验，缺失时按未知降级。
 - ECC/审查限制：本会话 `/ecc:tdd` 返回插件未加载（marketplace unavailable），后续 ECC 技能未能调用；已手工执行对应步骤，并用 CRG `detect_changes` 做影响分析与 dev 自审。独立审查尚未进行，不能标记「审查通过」。
 - 远端链接：`https://github.com/ZkwareDAO/trading_service_rust/tree/feat/w6-poly-expiry-notify`；未开 PR、未合流。
+
+## 9. 独立审查问题收口（2026-12-18）
+
+- 修复 commit：`58050fee2aba5e0f2a3908d3e8648f2c26ec4a19` `fix: W6 收口到期日查询与计数审查问题 [W6]`；本回写另提交 `docs: W6 回写审查修复与复审待办 [W6]`，随后 push 同一功能分支。
+- Important 1：`notify/poly_expiry.rs::resolve_many` 以 `buffer_unordered(4)` 限制并发，整批由总 deadline 包裹；默认 10000ms、可配置且上限 10000ms，配置键 `[notify] polymarket_expiry_total_budget_ms`。超时取消剩余请求，保留已完成结果，其余 condition 归未知；`report.rs::poly_expiry_rows` 一次性批量 await 后继续原消息发送与后续账户流程。新增并发上限和慢请求 deadline 测试。
+- Important 2：`ExpiryRow` 新增 `unidentified_condition_tokens`；市场数只统计可识别 condition，缺/空 condition 的 YES/NO 不再伪计为多个市场，其 token/PnL 仍保留在未知到期日组。全部缺 condition 显示「市场数未知」，部分缺失显示「可识别 N 个市场（总市场数未知）」并标注未识别 token 数；已补 YES/NO 均缺 condition 测试。
+- Important 3：Gamma 响应先规范化并匹配 `conditionId`，多条不再取第一条；匹配项的 `endDate` 可解析才按 7 天长缓存。空数组只负缓存 300 秒；缺 `endDate`、日期非法、无匹配、HTTP/网络异常均不长缓存，也不清旧缓存。已补空数组 TTL、非法/无匹配不缓存、多条选择与混写 condition 测试。
+- Minor：mapping、report、resolver 入口统一 trim，`0x/0X` EVM hex 转小写并测混写；不同年份但同 MMDD 的冲突行改用 `YYYY-MM-DD` 消歧并补测试。
+- `git show --stat 58050fe`：
+
+```text
+ crates/trading-exchange/src/polymarket/mapping.rs |  28 +-
+ crates/trading-service/src/lib.rs                 |   7 +-
+ crates/trading-service/src/notify/poly_expiry.rs  | 390 ++++++++++++++++++++--
+ crates/trading-service/src/notify/report.rs       |  18 +-
+ crates/trading-service/src/venue_config.rs        |  34 +-
+ 5 files changed, 421 insertions(+), 56 deletions(-)
+```
+
+- 验证：TDD 红/原日志与 `.work/w6-verification.md` 已更新；14 个 poly_expiry 测试及 mapping/report/config 回归通过；最终 `cargo fmt --all -- --check && cargo test --workspace` exit 0。`trading-service` 严格 clippy 通过，`trading-exchange` 在既有三类告警豁免下 clippy 通过；未改 `Cargo.lock`、未新增依赖，其他交易所分支未改。
+- 待办：独立复审；all-features 仍受本机缺 libclang 限制，audit 仍为前述存量 15 项。
