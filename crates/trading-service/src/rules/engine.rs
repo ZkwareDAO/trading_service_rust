@@ -1961,6 +1961,78 @@ mod tests {
         assert_eq!(engine.reconcile_terminal_orders().await, 0);
     }
 
+    /// REST 查单口：首次 Unavailable（如 HL 终态缺成交明细），次轮返回 FILLED+VWAP。
+    struct FlakyFilledQuerier {
+        cid: String,
+        calls: std::sync::atomic::AtomicUsize,
+        price: Decimal,
+    }
+    #[async_trait]
+    impl RuleOrderQuerier for FlakyFilledQuerier {
+        async fn query(&self, order: &Order, _account_name: &str) -> OrderLookup {
+            if order.client_order_id != self.cid {
+                return OrderLookup::Unavailable;
+            }
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return OrderLookup::Unavailable;
+            }
+            OrderLookup::Found(OrderState {
+                client_order_id: Some(order.client_order_id.clone()),
+                exchange_order_id: Some("EX-77".into()),
+                instrument: order.instrument.clone(),
+                status: OrderStatus::Filled,
+                filled_quantity: order.order_quantity,
+                average_price: Some(self.price),
+                position_side: trading_exchange::api::OrderPositionSide::Both,
+                venue_extra: None,
+            })
+        }
+    }
+
+    // REST 兜底：首轮 Unavailable（终态无价/查询失败）不推进订单；次轮查到 FILLED+
+    // 真实 VWAP 后收敛并落库，不写 0 价也不提前软删。
+    #[tokio::test]
+    async fn rest_reconcile_unavailable_then_recovers_with_fill_vwap() {
+        let h = Harness::new(false);
+        let cid = "0x".to_string() + &"c".repeat(32);
+        let mut order = Order::new(7, cid.clone(), "hyperliquid", "BTC", Side::Sell);
+        order.order_quantity = dec("0.002");
+        order.status = OrderStatus::Unknown;
+        h.orders.insert(order).unwrap();
+
+        let querier = Arc::new(FlakyFilledQuerier {
+            cid: cid.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            price: dec("82955"),
+        });
+        let engine = RuleEngine::new(
+            h.rules.clone(),
+            h.orders.clone(),
+            h.positions.clone(),
+            Arc::clone(&h.quotes),
+            Arc::new(FixedAccounts),
+            h.placer.clone(),
+            empty_registry(),
+        )
+        .with_order_querier(querier.clone());
+
+        // 首轮 Unavailable：不收敛、不软删、不写价。
+        assert_eq!(engine.reconcile_terminal_orders().await, 0);
+        let still = h.orders.get_by_cid(&cid).expect("首轮后仍活跃");
+        assert_eq!(still.status, OrderStatus::Unknown);
+        assert_eq!(still.filled_price, Decimal::ZERO);
+
+        // 次轮拿到 FILLED+VWAP：终态落库真实成交均价并软删。
+        assert_eq!(engine.reconcile_terminal_orders().await, 1);
+        let tomb = h.orders.peek_by_cid(&cid).expect("tombstone");
+        assert_eq!(tomb.status, OrderStatus::Filled);
+        assert_eq!(tomb.filled_price, dec("82955"));
+        assert!(tomb.deleted);
+        assert_eq!(querier.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 幂等：已收敛后不再查单。
+        assert_eq!(engine.reconcile_terminal_orders().await, 0);
+    }
+
     #[tokio::test]
     async fn synchronous_rejection_retires_rule() {
         let h = Harness::new(true); // 下单口模拟拒单
