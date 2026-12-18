@@ -139,6 +139,15 @@ pub(crate) fn parse_positions_body(v: &Value) -> Vec<PositionInfo> {
         .collect()
 }
 
+fn normalize_condition_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 同 [`parse_positions_body`]，额外保留通知聚合所需的 condition_id。
 pub(crate) fn parse_position_rows(v: &Value) -> Vec<(PositionInfo, Option<String>)> {
     let rows = v
@@ -154,8 +163,8 @@ pub(crate) fn parse_position_rows(v: &Value) -> Vec<(PositionInfo, Option<String
                 .get("condition_id")
                 .or_else(|| row.get("conditionId"))
                 .and_then(|x| x.as_str())
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
+                .map(normalize_condition_id)
+                .filter(|value| !value.is_empty());
             Some((position, condition_id))
         })
         .collect()
@@ -306,21 +315,24 @@ mod tests {
     fn position_rows_keep_condition_id_after_zero_filter() {
         let body = serde_json::json!({
             "data": [
-                {"token_id": "yes", "condition_id": "0xmarket", "current_size": "2", "unrealized_pnl": "1.25"},
-                {"token_id": "no", "condition_id": "0xmarket", "current_size": "1", "unrealized_pnl": null},
+                {"token_id": "yes", "condition_id": " 0xAbC ", "current_size": "2", "unrealized_pnl": "1.25"},
+                {"token_id": "no", "condition_id": "0xABC", "current_size": "1", "unrealized_pnl": null},
+                {"token_id": "blank", "condition_id": "   ", "current_size": "1"},
                 {"token_id": "zero", "condition_id": "0xmarket", "current_size": "0"}
             ]
         });
 
         let rows = parse_position_rows(&body);
 
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].0.instrument, "yes");
-        assert_eq!(rows[0].1.as_deref(), Some("0xmarket"));
+        assert_eq!(rows[0].1.as_deref(), Some("0xabc"));
         assert_eq!(rows[1].0.instrument, "no");
-        assert_eq!(rows[1].1.as_deref(), Some("0xmarket"));
+        assert_eq!(rows[1].1.as_deref(), Some("0xabc"));
+        assert_eq!(rows[2].0.instrument, "blank");
+        assert_eq!(rows[2].1, None);
         let infos = parse_positions_body(&body);
-        assert_eq!(infos.len(), 2, "原 PositionInfo 解析与 0 量过滤保持不变");
+        assert_eq!(infos.len(), 3, "原 PositionInfo 解析与 0 量过滤保持不变");
     }
 
     #[test]

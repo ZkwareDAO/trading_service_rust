@@ -492,9 +492,10 @@ pub async fn run() -> anyhow::Result<()> {
             store.position_repo().expect("position repo after recover"),
             store.rule_repo().expect("rule repo after recover"),
         )
-        .with_polymarket_expiry_cache_ttl(std::time::Duration::from_secs(
-            notify_thresholds.polymarket_expiry_cache_ttl_secs,
-        ));
+        .with_polymarket_expiry_config(
+            std::time::Duration::from_secs(notify_thresholds.polymarket_expiry_cache_ttl_secs),
+            std::time::Duration::from_millis(notify_thresholds.polymarket_expiry_total_budget_ms),
+        );
         reporter.spawn();
         info!(
             deribit_roi_alert_threshold_pct = notify_thresholds.deribit_roi_alert_threshold_pct,

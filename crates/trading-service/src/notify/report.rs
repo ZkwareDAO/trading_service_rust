@@ -182,8 +182,8 @@ impl PositionReporter {
         }
     }
 
-    pub fn with_polymarket_expiry_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.poly_expiry = Arc::new(GammaExpiryResolver::new(ttl));
+    pub fn with_polymarket_expiry_config(mut self, ttl: Duration, total_budget: Duration) -> Self {
+        self.poly_expiry = Arc::new(GammaExpiryResolver::new(ttl).with_total_budget(total_budget));
         self
     }
 
@@ -283,21 +283,17 @@ impl PositionReporter {
         let mut condition_by_token = HashMap::new();
         let mut conditions = BTreeSet::new();
         for meta in &snapshot.market_meta {
-            if meta.condition_id.is_empty() {
+            let condition_id = super::poly_expiry::normalize_condition_id(&meta.condition_id);
+            if condition_id.is_empty() {
                 continue;
             }
             condition_by_token
                 .entry(meta.token_id.clone())
-                .or_insert_with(|| meta.condition_id.clone());
-            conditions.insert(meta.condition_id.clone());
+                .or_insert_with(|| condition_id.clone());
+            conditions.insert(condition_id);
         }
 
-        let mut end_dates = HashMap::new();
-        for condition_id in conditions {
-            if let Some(end_at) = self.poly_expiry.end_at(&condition_id).await {
-                end_dates.insert(condition_id, end_at);
-            }
-        }
+        let end_dates = self.poly_expiry.resolve_many(conditions).await;
 
         let positions = snapshot
             .positions
