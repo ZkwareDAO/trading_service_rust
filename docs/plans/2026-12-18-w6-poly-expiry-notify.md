@@ -4,7 +4,7 @@
 - 需求：`update-trading-service-rust-wechat-notify`（pr3f，高）
 - 代码库：`trading_service_rust`（qpw，`D:\wsl_cache\workspace\trading_service_rust`）
 - 基线：`main`/`feature/ctp-gateway` 均已 fetch；本地 main=`cec9635`，feature 已 ff 到 `cec9635`。开发分支从最新 `origin/main` 新建 `feat/w6-poly-expiry-notify`。
-- 状态：**口径已由主人 2026-12-18 确认（见 §6），本 plan 按确认口径进入实现**。
+- 状态：**dev 完成（2026-12-18），待独立审查/验收；未合流、未部署**。
 - CRG：已对主仓 build 后增量 update 至 `cec9635`（314 文件、7797 节点、约 76039 边）；参考仓 `poly-deribit-carry` 已 build（33 文件、394 节点）。
 
 ## 1. 需求与验收形态
@@ -105,3 +105,36 @@
 - 不做已实现盈亏日报/历史统计，不新增数据库或定时任务。
 - 不处理 W5 Hyperliquid 成交价问题；W6 收口后另写 W5 plan。
 - 不提交 `.code-review-graph/`、`.work/` 中可能含敏感信息的原始输出、`.env` 或 key 文件。
+
+## 8. dev 完成与交付点（2026-12-18）
+
+- 结论：已实现 Polymarket 每小时 Position 播报追加「按到期日汇总（北京时间）」，原逐仓明细保留；其他交易所仍走原渲染，不追加段。未发真实企微消息、未下真实订单、未改实盘配置、未合流或部署。
+- 分支：`feat/w6-poly-expiry-notify`，从 `origin/main@cec96358397e622828cbf279467cc9ce0cae9caf` 新建；已 push `origin/feat/w6-poly-expiry-notify`。
+- 提交：
+  - `44b93a0` `docs: W6 实现plan [W6]`
+  - `eae463f` `feat: W6 Poly 持仓按到期日汇总 [W6]`
+  - 本次回写单独提交 `docs: W6 回写dev完成与交付点 [W6]`。
+- 实现边界：未给 `PositionInfo` 加必填字段，未修改既有 `get_positions` 签名或任何 provider；仅给 `ExchangeApi` 增加带默认实现的 `get_position_snapshot()`，默认仍调用原 `get_positions()`。Polymarket 覆写 snapshot，只读附加 `token_id → condition_id`；原 `get_positions` 分页/0 量过滤代码保留。Gamma 查询与缓存位于通知侧，TTL 配置为 `[notify] polymarket_expiry_cache_ttl_secs`，默认 604800 秒，拒绝 0。
+- 口径实现：按北京日期分组；condition 去重计市场数，token id 去重计 token 数；同 condition 的 `unrealized_pnl` 求和，缺失按 0 并逐行标注缺失 token 数；无到期日进入「到期日未知」且排最后。重复 token 在汇总层去重，原明细不去重、不改写。
+- `git show --stat eae463f`：
+
+```text
+ crates/trading-exchange/src/api.rs                |  24 ++
+ crates/trading-exchange/src/polymarket/mapping.rs |  42 +-
+ crates/trading-exchange/src/polymarket/venue.rs   |  52 ++-
+ crates/trading-service/src/lib.rs                 |   5 +-
+ crates/trading-service/src/notify/message.rs      |   6 +-
+ crates/trading-service/src/notify/mod.rs          |   1 +
+ crates/trading-service/src/notify/poly_expiry.rs  | 464 ++++++++++++++++++++++
+ crates/trading-service/src/notify/report.rs       |  75 +++-
+ crates/trading-service/src/venue_config.rs        |  29 +-
+ 9 files changed, 678 insertions(+), 20 deletions(-)
+```
+
+- 测试：TDD 红→绿证据与原始日志在 `.work/w6-tdd-red.log`、`.work/w6-green-targeted.log`、`.work/w6-verification.md`（`.work/` 不提交）。最终 `cargo fmt --all -- --check && cargo test --workspace` exit 0，36 个 test target 均 ok，包含 e2e、api、blackbox、conformance；定向覆盖北京跨零点、YES/NO 合并、PnL/缺失、未知日期、重复 token、缓存命中/过期、Gamma 失败、0 量与两页游标、非 polymarket 逐字节对照。
+- 全特性限制：`cargo test --workspace --all-features` 在 `ctp2rs` build script 阶段失败，未进入本单代码；原文为找不到 `libclang.so` 且需设置 `LIBCLANG_PATH`，当前 WSL 未找到该库。未谎报全特性全绿。
+- clippy：`trading-service --lib --no-deps -D warnings` 通过；`trading-exchange --lib --tests --no-deps` 在命令行豁免 `dead_code`、`needless_question_mark`、`needless_borrows_for_generic_args` 三类存量告警后通过。原始 `cargo clippy --workspace --all-targets -- -D warnings` 仍因未修改的 `pricing.rs`、`auth.rs`、`codec.rs`、`xili-exchange.rs` 等存量问题失败，按范围纪律未改；本单新增的 `parse_positions_body` dead_code 已修复并复跑全量。
+- audit：Windows cargo-audit exit 1，`15 vulnerabilities found`、`7 allowed warnings found`，与项目档案存量一致；未改 `Cargo.lock`、未新增依赖。
+- Gamma 来源与限制：2026-12-18 经 WSL 只读请求 `GET https://gamma-api.polymarket.com/markets?condition_ids=<public-condition-id>`，核实返回匹配的 `conditionId` 与 `endDate`（示例 `2027-01-01T04:59:00Z`）。未请求真实账户持仓；`condition_id` 来自仓库既有 Data API fixture/映射，真实账户响应未直接核验，缺失时按未知降级。
+- ECC/审查限制：本会话 `/ecc:tdd` 返回插件未加载（marketplace unavailable），后续 ECC 技能未能调用；已手工执行对应步骤，并用 CRG `detect_changes` 做影响分析与 dev 自审。独立审查尚未进行，不能标记「审查通过」。
+- 远端链接：`https://github.com/ZkwareDAO/trading_service_rust/tree/feat/w6-poly-expiry-notify`；未开 PR、未合流。
