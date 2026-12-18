@@ -6,6 +6,7 @@
 
 mod channel;
 mod message;
+pub(crate) mod poly_expiry;
 pub mod profile;
 pub mod report;
 

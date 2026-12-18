@@ -198,6 +198,22 @@ pub struct PositionInfo {
     pub update_ms: Option<i64>,
 }
 
+/// 持仓行的交易所市场标识；仅需要额外通知元数据的适配器填充。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionMarketMeta {
+    /// outcome token id，与 [`PositionInfo::instrument`] 对应。
+    pub token_id: String,
+    /// Polymarket condition id；其他交易所留空。
+    pub condition_id: String,
+}
+
+/// 持仓快照及可选市场元数据，不改变原有 token 级持仓语义。
+#[derive(Debug, Clone, Default)]
+pub struct PositionSnapshot {
+    pub positions: Vec<PositionInfo>,
+    pub market_meta: Vec<PositionMarketMeta>,
+}
+
 /// 账户余额快照（一行一个结算币种）。
 ///
 /// 单币种所（Binance 永续 USDT、CTP 人民币、Hyperliquid USDC）恒返回一行；
@@ -371,6 +387,14 @@ pub trait ExchangeApi: Send + Sync {
 
     /// 查询账户持仓（仅返回数量非零者）。
     async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>>;
+
+    /// 持仓快照附加上下文；默认仍只调用原 `get_positions`，其他 provider 无需实现。
+    async fn get_position_snapshot(&self) -> anyhow::Result<PositionSnapshot> {
+        Ok(PositionSnapshot {
+            positions: self.get_positions().await?,
+            market_meta: Vec::new(),
+        })
+    }
 
     /// 查询账户**当前**余额（即查即返，不缓存、不落盘）。
     ///

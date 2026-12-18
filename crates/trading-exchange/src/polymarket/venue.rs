@@ -28,7 +28,7 @@ use trading_models::{Instrument, MarketKind, OrderStatus, OrderType, Side, Venue
 
 use crate::api::{
     AccountEventStream, ExchangeApi, OrderAck, OrderLookup, OrderRef, PlaceDefer, PlaceErrorKind,
-    PlaceOrderRequest, PriceBasis, ReferencePrice,
+    PlaceOrderRequest, PositionMarketMeta, PositionSnapshot, PriceBasis, ReferencePrice,
 };
 use crate::polymarket::auth;
 use crate::polymarket::codec;
@@ -874,6 +874,28 @@ impl ExchangeApi for PolymarketUser {
             }
         }
         Ok(out)
+    }
+
+    async fn get_position_snapshot(&self) -> Result<PositionSnapshot> {
+        let mut snapshot = PositionSnapshot::default();
+        let mut cursor: Option<String> = None;
+        for _ in 0..POSITIONS_MAX_PAGES {
+            let v = self.positions_page(cursor.as_deref()).await?;
+            for (position, condition_id) in mapping::parse_position_rows(&v) {
+                if let Some(condition_id) = condition_id {
+                    snapshot.market_meta.push(PositionMarketMeta {
+                        token_id: position.instrument.clone(),
+                        condition_id,
+                    });
+                }
+                snapshot.positions.push(position);
+            }
+            cursor = mapping::next_cursor(&v);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(snapshot)
     }
 
     /// CLOB L2 `GET /balance-allowance`（抵押品 USDC 余额；SDK fetchBalanceAllowance 同源）。
@@ -2006,14 +2028,15 @@ mod rest_tests {
     #[tokio::test]
     async fn positions_paginates_with_cursor() {
         let page1 = serde_json::json!({
-            "data": [{"token_id": "1075", "current_size": "125.5", "avg_price": "0.42",
+            "data": [{"token_id": "1075", "condition_id": "0xmarket", "current_size": "125.5", "avg_price": "0.42",
                        "entry_cost_usdc": "52.71", "current_price": "0.49", "current_value": "61.5",
-                       "unrealized_pnl": "8.79", "status": "OPEN"}],
+                       "unrealized_pnl": "8.79", "status": "OPEN"},
+                      {"token_id": "zero", "condition_id": "0xmarket", "current_size": "0"}],
             "pagination": {"limit": 500, "has_more": true, "next_cursor": "CURSOR2"}
         })
         .to_string();
         let page2 = serde_json::json!({
-            "data": [{"token_id": "777", "current_size": "20", "avg_price": "0.6",
+            "data": [{"token_id": "777", "condition_id": "0xmarket", "current_size": "20", "avg_price": "0.6",
                        "entry_cost_usdc": "12", "current_price": "0.5", "current_value": "10",
                        "status": "OPEN"}],
             "pagination": {"limit": 500, "has_more": false, "next_cursor": ""}
@@ -2023,7 +2046,12 @@ mod rest_tests {
         // 顺序化 mock：第一次回 page1、第二次回 page2。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let bodies = Arc::new(std::sync::Mutex::new(vec![page1, page2]));
+        let bodies = Arc::new(std::sync::Mutex::new(vec![
+            page1.clone(),
+            page2.clone(),
+            page1,
+            page2,
+        ]));
         let seen2: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
         let bodies_task = Arc::clone(&bodies);
         let seen_task = Arc::clone(&seen2);
@@ -2075,15 +2103,25 @@ mod rest_tests {
         assert_eq!(rows[1].instrument, "777");
         assert_eq!(rows[0].entry_price, dec("0.42"));
         assert_eq!(rows[0].margin, Some(dec("52.71")));
-        // 第二页请求必须带 cursor。
+
+        let snapshot = u.get_position_snapshot().await.expect("snapshot");
+        assert_eq!(snapshot.positions.len(), 2);
+        assert_eq!(snapshot.market_meta.len(), 2, "0 量行不产生市场元数据");
+        assert!(snapshot
+            .market_meta
+            .iter()
+            .all(|meta| meta.condition_id == "0xmarket"));
+        // 第二页请求必须带 cursor；get_positions 与 snapshot 两条路径各翻一轮。
         let seen = seen2.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 4);
         assert!(!seen[0].path.contains("cursor="), "首屏不带游标");
         assert!(
             seen[1].path.contains("cursor=CURSOR2"),
             "翻页带游标：{}",
             seen[1].path
         );
+        assert!(!seen[2].path.contains("cursor="));
+        assert!(seen[3].path.contains("cursor=CURSOR2"));
     }
 
     #[tokio::test]

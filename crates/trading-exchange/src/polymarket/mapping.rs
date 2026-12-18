@@ -133,13 +133,32 @@ pub(crate) fn map_position(row: &Value) -> Option<PositionInfo> {
 /// 解析 `/v2/positions` 信封（`{data:[...], pagination:{next_cursor}}`）→ 行列表。
 /// 非信封（裸数组）也接受，向前兼容。
 pub(crate) fn parse_positions_body(v: &Value) -> Vec<PositionInfo> {
+    parse_position_rows(v)
+        .into_iter()
+        .map(|(position, _)| position)
+        .collect()
+}
+
+/// 同 [`parse_positions_body`]，额外保留通知聚合所需的 condition_id。
+pub(crate) fn parse_position_rows(v: &Value) -> Vec<(PositionInfo, Option<String>)> {
     let rows = v
         .get("data")
         .and_then(|x| x.as_array())
         .or_else(|| v.as_array())
         .cloned()
         .unwrap_or_default();
-    rows.iter().filter_map(map_position).collect()
+    rows.iter()
+        .filter_map(|row| {
+            let position = map_position(row)?;
+            let condition_id = row
+                .get("condition_id")
+                .or_else(|| row.get("conditionId"))
+                .and_then(|x| x.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            Some((position, condition_id))
+        })
+        .collect()
 }
 
 /// 分页游标：`pagination.next_cursor`（无/空 → None）。
@@ -281,6 +300,27 @@ mod tests {
         assert_eq!(p.margin, Some(dec("52.71")));
         assert_eq!(p.leverage, Some(1));
         assert_eq!(next_cursor(&body), None, "空游标视为无下一页");
+    }
+
+    #[test]
+    fn position_rows_keep_condition_id_after_zero_filter() {
+        let body = serde_json::json!({
+            "data": [
+                {"token_id": "yes", "condition_id": "0xmarket", "current_size": "2", "unrealized_pnl": "1.25"},
+                {"token_id": "no", "condition_id": "0xmarket", "current_size": "1", "unrealized_pnl": null},
+                {"token_id": "zero", "condition_id": "0xmarket", "current_size": "0"}
+            ]
+        });
+
+        let rows = parse_position_rows(&body);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.instrument, "yes");
+        assert_eq!(rows[0].1.as_deref(), Some("0xmarket"));
+        assert_eq!(rows[1].0.instrument, "no");
+        assert_eq!(rows[1].1.as_deref(), Some("0xmarket"));
+        let infos = parse_positions_body(&body);
+        assert_eq!(infos.len(), 2, "原 PositionInfo 解析与 0 量过滤保持不变");
     }
 
     #[test]
