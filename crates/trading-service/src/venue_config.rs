@@ -110,6 +110,10 @@ pub struct NotifyConfig {
     pub deribit_roi_alert_threshold_pct: f64,
     /// CTP ROI 告警阈值（**百分数**，默认 -20；比率 = 该值 / 100）。
     pub ctp_roi_alert_threshold_pct: f64,
+    /// Polymarket condition_id → Gamma 到期日的内存缓存 TTL（秒）。
+    pub polymarket_expiry_cache_ttl_secs: u64,
+    /// 单轮 Gamma 批量查询总 deadline（毫秒，最大 10000）。
+    pub polymarket_expiry_total_budget_ms: u64,
 }
 
 impl Default for NotifyConfig {
@@ -117,6 +121,10 @@ impl Default for NotifyConfig {
         Self {
             deribit_roi_alert_threshold_pct: DEFAULT_ROI_ALERT_THRESHOLD_PCT,
             ctp_roi_alert_threshold_pct: DEFAULT_CTP_ROI_ALERT_THRESHOLD_PCT,
+            polymarket_expiry_cache_ttl_secs:
+                crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS,
+            polymarket_expiry_total_budget_ms:
+                crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_TOTAL_BUDGET_MS,
         }
     }
 }
@@ -154,9 +162,25 @@ impl NotifyConfig {
         if !ctp.is_finite() {
             anyhow::bail!("[notify] ctp_roi_alert_threshold_pct 必须是有限数值，实际 {ctp}");
         }
+        let polymarket_expiry_cache_ttl_secs = s
+            .polymarket_expiry_cache_ttl_secs
+            .unwrap_or(crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS);
+        if polymarket_expiry_cache_ttl_secs == 0 {
+            anyhow::bail!("[notify] polymarket_expiry_cache_ttl_secs 必须大于 0");
+        }
+        let polymarket_expiry_total_budget_ms = s
+            .polymarket_expiry_total_budget_ms
+            .unwrap_or(crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_TOTAL_BUDGET_MS);
+        if !(1..=crate::notify::poly_expiry::MAX_POLY_EXPIRY_TOTAL_BUDGET_MS)
+            .contains(&polymarket_expiry_total_budget_ms)
+        {
+            anyhow::bail!("[notify] polymarket_expiry_total_budget_ms 必须在 1..=10000 毫秒内");
+        }
         Ok(Self {
             deribit_roi_alert_threshold_pct: deribit,
             ctp_roi_alert_threshold_pct: ctp,
+            polymarket_expiry_cache_ttl_secs,
+            polymarket_expiry_total_budget_ms,
         })
     }
 }
@@ -395,6 +419,10 @@ struct NotifySection {
     deribit_roi_alert_threshold_pct: Option<f64>,
     /// CTP ROI 告警阈值（百分数，缺省 -20）。
     ctp_roi_alert_threshold_pct: Option<f64>,
+    /// Polymarket 到期日元数据缓存 TTL（秒，缺省 7 天）。
+    polymarket_expiry_cache_ttl_secs: Option<u64>,
+    /// 单轮 Gamma 查询总 deadline（毫秒，缺省/上限 10000）。
+    polymarket_expiry_total_budget_ms: Option<u64>,
 }
 
 /// `[kline]` 段（backfill / flush 子表）。
@@ -683,6 +711,11 @@ mod tests {
             cfg.notify.ctp_roi_alert_threshold_pct,
             DEFAULT_CTP_ROI_ALERT_THRESHOLD_PCT
         );
+        assert_eq!(
+            cfg.notify.polymarket_expiry_cache_ttl_secs,
+            7 * 24 * 60 * 60
+        );
+        assert_eq!(cfg.notify.polymarket_expiry_total_budget_ms, 10_000);
     }
 
     #[test]
@@ -690,6 +723,8 @@ mod tests {
         let profiles = NotifyConfig {
             deribit_roi_alert_threshold_pct: -15.0,
             ctp_roi_alert_threshold_pct: -35.0,
+            polymarket_expiry_cache_ttl_secs: 604800,
+            polymarket_expiry_total_budget_ms: 10_000,
         }
         .to_profiles();
         assert_eq!(
@@ -708,12 +743,36 @@ mod tests {
         let path = dir.path().join("venue.toml");
         std::fs::write(
             &path,
-            "[notify]\nderibit_roi_alert_threshold_pct = -15\nctp_roi_alert_threshold_pct = -35\n",
+            "[notify]\nderibit_roi_alert_threshold_pct = -15\nctp_roi_alert_threshold_pct = -35\npolymarket_expiry_cache_ttl_secs = 123\npolymarket_expiry_total_budget_ms = 250\n",
         )
         .unwrap();
         let cfg = load(&path).expect("ok");
         assert_eq!(cfg.notify.deribit_roi_alert_threshold_pct, -15.0);
         assert_eq!(cfg.notify.ctp_roi_alert_threshold_pct, -35.0);
+        assert_eq!(cfg.notify.polymarket_expiry_cache_ttl_secs, 123);
+        assert_eq!(cfg.notify.polymarket_expiry_total_budget_ms, 250);
+    }
+
+    #[test]
+    fn polymarket_expiry_ttl_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("venue.toml");
+        std::fs::write(&path, "[notify]\npolymarket_expiry_cache_ttl_secs = 0\n").unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn polymarket_expiry_total_budget_is_bounded() {
+        for value in [0, 10_001] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("venue.toml");
+            std::fs::write(
+                &path,
+                format!("[notify]\npolymarket_expiry_total_budget_ms = {value}\n"),
+            )
+            .unwrap();
+            assert!(load(&path).is_err(), "budget {value} 必须拒绝");
+        }
     }
 
     #[test]

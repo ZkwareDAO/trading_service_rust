@@ -11,12 +11,12 @@
 //! 与 [`super::NotifyHub`] 同风格：fire-and-forget，任何失败只 `warn!`，
 //! 绝不影响交易路径；URL 未配置则整轮静默（零外联）。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rust_decimal::Decimal;
-use trading_exchange::api::{OrderPositionSide, PositionInfo};
+use trading_exchange::api::{OrderPositionSide, PositionInfo, PositionSnapshot};
 use trading_exchange::registry::ExchangeRegistry;
 use trading_models::Side;
 use trading_store::positions::PositionRepo;
@@ -27,6 +27,10 @@ use super::channel::NotifyChannel;
 use super::message::{
     render_no_rule_positions, render_position_report, render_roi_alert, LeverageDisplay,
     NoRuleItem, PositionReportItem,
+};
+use super::poly_expiry::{
+    aggregate_expiry_positions, append_expiry_summary, ExpiryPosition, ExpiryRow,
+    GammaExpiryResolver, DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS,
 };
 use super::profile::{NotifyProfiles, ReportLeverageLine, ReportSource};
 use super::NotifyHub;
@@ -155,6 +159,7 @@ pub struct PositionReporter {
     accounts: AccountManager,
     positions: PositionRepo,
     rules: RuleRepo,
+    poly_expiry: Arc<GammaExpiryResolver>,
 }
 
 impl PositionReporter {
@@ -171,7 +176,15 @@ impl PositionReporter {
             accounts,
             positions,
             rules,
+            poly_expiry: Arc::new(GammaExpiryResolver::new(Duration::from_secs(
+                DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS,
+            ))),
         }
+    }
+
+    pub fn with_polymarket_expiry_config(mut self, ttl: Duration, total_budget: Duration) -> Self {
+        self.poly_expiry = Arc::new(GammaExpiryResolver::new(ttl).with_total_budget(total_budget));
+        self
     }
 
     /// 启动 1h 定时任务；**整点对齐**（对齐 Go 版 crontab 语义）：
@@ -236,14 +249,21 @@ impl PositionReporter {
                 tracing::warn!(account = %brief.name, exchange = %brief.exchange, product, "仓位播报：构建交易所主体失败，跳过该产品");
                 continue;
             };
-            match api.get_positions().await {
-                Ok(list) if !list.is_empty() => {
-                    let items: Vec<PositionReportItem> =
-                        list.iter().filter_map(report_item_from_info).collect();
+            match api.get_position_snapshot().await {
+                Ok(snapshot) if !snapshot.positions.is_empty() => {
+                    let items: Vec<PositionReportItem> = snapshot
+                        .positions
+                        .iter()
+                        .filter_map(report_item_from_info)
+                        .collect();
                     if items.is_empty() {
                         continue;
                     }
-                    let content = render_position_report(&brief.name, &brief.exchange, &items);
+                    let mut content = render_position_report(&brief.name, &brief.exchange, &items);
+                    if brief.exchange == "polymarket" {
+                        let rows = self.poly_expiry_rows(&snapshot).await;
+                        append_expiry_summary(&mut content, &brief.exchange, &rows);
+                    }
                     self.send(
                         url,
                         content,
@@ -256,6 +276,37 @@ impl PositionReporter {
                 }
             }
         }
+    }
+
+    /// 解析本轮 Polymarket 到期日并聚合；任何 Gamma 失败都在 resolver 内降级。
+    async fn poly_expiry_rows(&self, snapshot: &PositionSnapshot) -> Vec<ExpiryRow> {
+        let mut condition_by_token = HashMap::new();
+        let mut conditions = BTreeSet::new();
+        for meta in &snapshot.market_meta {
+            let condition_id = super::poly_expiry::normalize_condition_id(&meta.condition_id);
+            if condition_id.is_empty() {
+                continue;
+            }
+            condition_by_token
+                .entry(meta.token_id.clone())
+                .or_insert_with(|| condition_id.clone());
+            conditions.insert(condition_id);
+        }
+
+        let end_dates = self.poly_expiry.resolve_many(conditions).await;
+
+        let positions = snapshot
+            .positions
+            .iter()
+            .map(|position| {
+                ExpiryPosition::new(
+                    position.instrument.clone(),
+                    condition_by_token.get(&position.instrument).cloned(),
+                    position.unrealized_pnl,
+                )
+            })
+            .collect::<Vec<_>>();
+        aggregate_expiry_positions(&positions, &end_dates)
     }
 
     /// 本地仓位播报：CTP 持仓查询无实时 mark，走已由行情驱动重估的活跃仓位。
@@ -958,6 +1009,12 @@ mod tests {
         assert!(first.contains("pm1"), "报文原文：{first}");
         assert!(first.contains("polymarket"), "报文原文：{first}");
         assert!(first.contains("1075"), "报文原文：{first}");
+        assert!(first.contains("盈亏金额"), "原逐仓明细必须保留：{first}");
+        assert!(first.contains("按到期日汇总"), "应追加汇总段：{first}");
+        assert!(
+            first.contains("到期日未知"),
+            "缺 condition 时归未知：{first}"
+        );
     }
 
     /// 告警 1：本地 polymarket 仓位 roi ≤ 档案阈值 → 告警 markdown，标题取真实所名。

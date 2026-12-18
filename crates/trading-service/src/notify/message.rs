@@ -8,7 +8,7 @@ use serde::Deserialize;
 use trading_models::{InstrumentType, Order, Side};
 
 /// 价格 / 数量 / 盈亏值的固定小数位。
-const MONEY_SCALE: u32 = 6;
+pub(super) const MONEY_SCALE: u32 = 6;
 /// 盈亏百分比的固定小数位（百分比已 ×100）。
 const PCT_SCALE: u32 = 4;
 
@@ -52,7 +52,7 @@ fn close_direction(side: Side) -> &'static str {
 ///
 /// 注意：Decimal 的 `format!("{:.n}")` 是**截断**而非四舍五入，故必须先
 /// [`Decimal::round_dp`] 再格式化补零，否则会出现 1.34338→1.3433 这类少一的误差。
-fn fixed(value: Decimal, scale: u32) -> String {
+pub(super) fn fixed(value: Decimal, scale: u32) -> String {
     let rounded = value.round_dp(scale);
     let places = scale as usize;
     format!("{rounded:.places$}")
@@ -367,7 +367,7 @@ pub struct PositionReportItem<'a> {
 }
 
 /// 企微 `<font>` 着色：盈利/多头 info（绿），亏损/空头 warning（红）。
-fn color_font(value: &str, positive: bool) -> String {
+pub(super) fn color_font(value: &str, positive: bool) -> String {
     if positive {
         format!("<font color=\"info\">{value}</font>")
     } else {
