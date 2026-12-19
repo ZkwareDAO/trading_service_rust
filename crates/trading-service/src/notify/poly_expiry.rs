@@ -186,13 +186,14 @@ pub(super) fn render_expiry_summary(rows: &[ExpiryRow]) -> String {
     lines.join("\n")
 }
 
-/// 只给 Polymarket 追加汇总；其他交易所保持原消息字符串完全不变。
-pub(super) fn append_expiry_summary(content: &mut String, exchange: &str, rows: &[ExpiryRow]) {
-    if exchange != "polymarket" || rows.is_empty() {
-        return;
+/// Polymarket 定时播报正文：标题 + 按到期日汇总段，不含逐 token 明细。
+/// 无有效汇总行时返回空串，调用方据此跳过发送，避免只发标题。
+pub(super) fn render_polymarket_expiry_report(user_name: &str, rows: &[ExpiryRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
     }
-    content.push_str("\n\n");
-    content.push_str(&render_expiry_summary(rows));
+    let summary = render_expiry_summary(rows);
+    format!("## 仓位播报 ({user_name} - polymarket)\n\n{summary}")
 }
 
 #[derive(Clone)]
@@ -613,28 +614,64 @@ mod tests {
     }
 
     #[test]
-    fn non_polymarket_content_is_byte_for_byte_unchanged() {
-        use crate::notify::message::{render_position_report, LeverageDisplay, PositionReportItem};
+    fn polymarket_report_renders_only_expiry_summary_with_known_and_unknown() {
+        let positions = vec![
+            position("tok-yes", Some("c1"), Some(dec("1.25"))),
+            position("tok-no", Some("c1"), Some(dec("-0.25"))),
+            position("tok-c2", Some("c2"), Some(dec("2"))),
+            position("tok-nocond", None, Some(dec("3"))),
+        ];
+        let end_dates = ends(&[("c1", "2026-12-18T12:00:00Z")]);
+        let rows = aggregate_expiry_positions(&positions, &end_dates);
 
-        let item = PositionReportItem {
-            instrument: "BTCUSDT",
-            side: trading_models::Side::Buy,
-            market_price: dec("50000"),
-            entry_price: dec("49000"),
-            quantity: dec("0.1"),
-            leverage: Some(LeverageDisplay::Multiple(3)),
-            pnl: dec("100"),
-            roi: dec("0.02"),
-        };
-        let original = render_position_report("acct", "binance", &[item]);
-        let positions = vec![position("yes", Some("c1"), Some(dec("1")))];
-        let rows = aggregate_expiry_positions(&positions, &ends(&[("c1", "2026-12-18T12:00:00Z")]));
-        let mut content = original.clone();
+        let text = render_polymarket_expiry_report("pm1", &rows);
 
-        append_expiry_summary(&mut content, "binance", &rows);
+        assert_eq!(
+            text,
+            "## 仓位播报 (pm1 - polymarket)\n\n\
+             **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
+             1218: 1 个市场 / 2 个 token，合计 PnL: <font color=\"info\">1.000000</font>\n\
+             到期日未知: 可识别 1 个市场（总市场数未知） / 2 个 token，合计 PnL: <font color=\"info\">5.000000</font>（1 个 token 缺 condition，未计入市场数）"
+        );
+        for forbidden in [
+            "tok-yes",
+            "tok-no",
+            "tok-c2",
+            "tok-nocond",
+            "c1",
+            "c2",
+            "方向",
+            "市场价",
+            "成本价",
+            "代币数量",
+            "盈亏金额",
+            "盈亏百分比",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "不得出现逐 token 明细 {forbidden}: {text}"
+            );
+        }
+    }
 
-        assert_eq!(content, original);
-        assert!(!content.contains("按到期日汇总"));
+    #[test]
+    fn polymarket_report_unknown_only_still_renders_summary() {
+        let positions = vec![position("tok", Some("c2"), None)];
+        let rows = aggregate_expiry_positions(&positions, &HashMap::new());
+
+        let text = render_polymarket_expiry_report("pm1", &rows);
+
+        assert_eq!(
+            text,
+            "## 仓位播报 (pm1 - polymarket)\n\n\
+             **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
+             到期日未知: 1 个市场 / 1 个 token，合计 PnL: <font color=\"info\">0.000000</font>（1 个 token 缺 PnL，按 0 计）"
+        );
+    }
+
+    #[test]
+    fn polymarket_report_empty_rows_returns_empty_for_skip() {
+        assert_eq!(render_polymarket_expiry_report("pm1", &[]), "");
     }
 
     async fn spawn_gamma() -> (String, Arc<AtomicUsize>) {

@@ -29,7 +29,7 @@ use super::message::{
     NoRuleItem, PositionReportItem,
 };
 use super::poly_expiry::{
-    aggregate_expiry_positions, append_expiry_summary, ExpiryPosition, ExpiryRow,
+    aggregate_expiry_positions, render_polymarket_expiry_report, ExpiryPosition, ExpiryRow,
     GammaExpiryResolver, DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS,
 };
 use super::profile::{NotifyProfiles, ReportLeverageLine, ReportSource};
@@ -229,7 +229,8 @@ impl PositionReporter {
         }
     }
 
-    /// 交易所快照播报：逐产品拉取只读持仓（deribit/binance 现状）。
+    /// 交易所快照播报：逐产品拉取只读持仓；Polymarket 仅发按到期日汇总，
+    /// 其余交易所保持逐仓明细。
     async fn report_exchange_snapshot(&self, url: &str, brief: &AccountBrief) {
         // 各所 build_api 按产品路由：binance/HL 仅 futures、deribit 仅 option。
         // 播报要覆盖多产品账户，逐产品尝试（不支持的所/产品报错即跳过）。
@@ -251,6 +252,21 @@ impl PositionReporter {
             };
             match api.get_position_snapshot().await {
                 Ok(snapshot) if !snapshot.positions.is_empty() => {
+                    // Polymarket 只发标题 + 按到期日汇总，不逐 token 输出明细。
+                    if brief.exchange == "polymarket" {
+                        let rows = self.poly_expiry_rows(&snapshot).await;
+                        let content = render_polymarket_expiry_report(&brief.name, &rows);
+                        if content.is_empty() {
+                            tracing::debug!(account = %brief.name, "仓位播报：Polymarket 无有效到期日汇总，跳过");
+                            continue;
+                        }
+                        self.send(
+                            url,
+                            content,
+                            &format!("{} - {}", brief.name, brief.exchange),
+                        );
+                        continue;
+                    }
                     let items: Vec<PositionReportItem> = snapshot
                         .positions
                         .iter()
@@ -259,11 +275,7 @@ impl PositionReporter {
                     if items.is_empty() {
                         continue;
                     }
-                    let mut content = render_position_report(&brief.name, &brief.exchange, &items);
-                    if brief.exchange == "polymarket" {
-                        let rows = self.poly_expiry_rows(&snapshot).await;
-                        append_expiry_summary(&mut content, &brief.exchange, &rows);
-                    }
+                    let content = render_position_report(&brief.name, &brief.exchange, &items);
                     self.send(
                         url,
                         content,
@@ -882,6 +894,15 @@ mod tests {
         panic!("sink 超时未收到 {n} 条，实际 {}", got.lock().unwrap().len());
     }
 
+    /// 取企微请求体中的 markdown 正文，便于逐字节对照渲染结果。
+    fn markdown_content(body: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(body).expect("企微请求体应为 JSON");
+        v["markdown"]["content"]
+            .as_str()
+            .expect("markdown.content 应为字符串")
+            .to_string()
+    }
+
     /// stub provider：polymarket 名下返回固定份额持仓（播报 C 的交易所侧仿真）。
     struct PmStubProvider;
     struct PmStubApi;
@@ -952,6 +973,73 @@ mod tests {
         }
     }
 
+    /// 非 Polymarket 交易所快照 stub：固定返回一条持仓，用于逐字节对照。
+    struct SnapshotStubProvider {
+        exchange: &'static str,
+        position: PositionInfo,
+    }
+
+    struct SnapshotStubApi {
+        exchange: &'static str,
+        position: PositionInfo,
+    }
+
+    #[async_trait::async_trait]
+    impl trading_exchange::api::ExchangeApi for SnapshotStubApi {
+        fn exchange(&self) -> &str {
+            self.exchange
+        }
+        async fn place_order(
+            &self,
+            _: &trading_exchange::api::PlaceOrderRequest,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn cancel_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn query_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> trading_exchange::api::OrderLookup {
+            trading_exchange::api::OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(vec![self.position.clone()])
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<trading_exchange::api::ReferencePrice> {
+            anyhow::bail!("stub")
+        }
+    }
+
+    impl trading_exchange::provider::VenueProvider for SnapshotStubProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange.trim() == self.exchange
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn trading_exchange::api::ExchangeApi>> {
+            Ok(Arc::new(SnapshotStubApi {
+                exchange: self.exchange,
+                position: self.position.clone(),
+            }))
+        }
+    }
+
     /// 测试装配：polymarket 账户 + 注入 sink URL 的 NotifyHub + stub 注册表。
     async fn pm_reporter() -> (
         PositionReporter,
@@ -997,24 +1085,172 @@ mod tests {
     struct TestAppKeep(crate::api::test_support::TestApp);
 
     /// 播报 C：经 stub get_positions 拉份额 → Position 通道出 markdown。
+    /// W13：Polymarket 定时播报只保留标题 + 按到期日汇总，不再逐 token 明细。
     #[tokio::test]
     async fn pm_broadcast_report_delivers_markdown() {
         let (reporter, got, _repo, _keep) = pm_reporter().await;
         reporter.run_once().await;
         wait_frames(&got, 1).await;
         let first = got.lock().unwrap()[0].clone();
-        // 企业微信 markdown 包体 + 播报标题带账户与所名 + token id 与价格。
+        // 企业微信 markdown 包体 + 标题带账户与所名 + 只有按到期日汇总。
         assert!(first.contains("markdown"), "报文原文：{first}");
-        assert!(first.contains("仓位播报"), "报文原文：{first}");
-        assert!(first.contains("pm1"), "报文原文：{first}");
-        assert!(first.contains("polymarket"), "报文原文：{first}");
-        assert!(first.contains("1075"), "报文原文：{first}");
-        assert!(first.contains("盈亏金额"), "原逐仓明细必须保留：{first}");
-        assert!(first.contains("按到期日汇总"), "应追加汇总段：{first}");
-        assert!(
-            first.contains("到期日未知"),
-            "缺 condition 时归未知：{first}"
+        assert_eq!(
+            markdown_content(&first),
+            "## 仓位播报 (pm1 - polymarket)\n\n\
+             **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
+             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color=\"info\">7.000000</font>（1 个 token 缺 condition，未计入市场数）"
         );
+        for forbidden in [
+            "1075",
+            "方向",
+            "市场价",
+            "成本价",
+            "代币数量",
+            "盈亏金额",
+            "盈亏百分比",
+        ] {
+            assert!(
+                !first.contains(forbidden),
+                "不得出现逐仓明细字段 {forbidden}：{first}"
+            );
+        }
+    }
+
+    /// 非 Polymarket（binance 交易所快照）播报逐字节不变：仍是逐仓明细，不追加汇总。
+    #[tokio::test]
+    async fn non_pm_exchange_snapshot_broadcast_is_byte_for_byte_unchanged() {
+        let app = crate::api::test_support::app_with_accounts("0,bn1,binance,0xbbb,0,0,0\n").await;
+        let (url, got) = spawn_sink().await;
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            url.clone(),
+        );
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            app.state.store.position_repo().unwrap(),
+            app.state.store.rule_repo().unwrap(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        let registry = Arc::new(
+            trading_exchange::registry::ExchangeRegistry::from_providers(vec![Arc::new(
+                SnapshotStubProvider {
+                    exchange: "binance",
+                    position: PositionInfo {
+                        instrument: "BTCUSDT".into(),
+                        instrument_type: trading_models::InstrumentType::Futures,
+                        position_side: OrderPositionSide::Both,
+                        signed_quantity: dec("2"),
+                        entry_price: dec("100"),
+                        mark_price: Some(dec("101")),
+                        unrealized_pnl: Some(dec("2")),
+                        leverage: Some(1),
+                        multiplier: None,
+                        notional: None,
+                        margin: None,
+                        update_ms: None,
+                    },
+                },
+            )]),
+        );
+        let reporter = PositionReporter::new(
+            hub,
+            registry,
+            app.state.accounts.inner().clone(),
+            app.state.store.position_repo().unwrap(),
+            app.state.store.rule_repo().unwrap(),
+        );
+
+        reporter.report_all_accounts().await;
+        wait_frames(&got, 1).await;
+
+        let first = got.lock().unwrap()[0].clone();
+        assert_eq!(
+            markdown_content(&first),
+            "## 仓位播报 (bn1 - binance)\n\n\
+             **BTCUSDT**\n\
+             方向: <font color=\"info\">多单</font>\n\
+             市场价: 101.000000\n\
+             成本价: 100.000000\n\
+             代币数量: 2.0000\n\
+             杠杆倍数: 1\n\
+             盈亏金额: <font color=\"info\">2.000000</font>\n\
+             盈亏百分比: <font color=\"info\">+1.00%</font>"
+        );
+        assert!(!first.contains("按到期日汇总"), "报文原文：{first}");
+        drop(app);
+    }
+
+    /// 非 Polymarket（CTP 本地仓位）播报逐字节不变：保证金比例行 + 逐仓明细。
+    #[tokio::test]
+    async fn non_pm_local_positions_broadcast_is_byte_for_byte_unchanged() {
+        let app = crate::api::test_support::app_with_accounts("0,ctp1,ctp,0xccc,0,0,0\n").await;
+        let account_id = app
+            .state
+            .accounts
+            .inner()
+            .account_id_by_name("ctp1")
+            .expect("账户名应能查到 id");
+        let positions = app.state.store.position_repo().unwrap();
+        let mut p = trading_models::Position::new(account_id, "ctp", "rb2612", Side::Buy);
+        p.quantity = dec("1");
+        p.pos_price = dec("4000");
+        p.current_price = dec("4100");
+        p.multiplier = dec("10");
+        p.margin = dec("4000");
+        p.leverage = 10;
+        positions
+            .apply_diffs(trading_models::diff_positions(vec![p], vec![], 1))
+            .unwrap();
+
+        let (url, got) = spawn_sink().await;
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            url.clone(),
+        );
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            positions.clone(),
+            app.state.store.rule_repo().unwrap(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        let registry =
+            Arc::new(trading_exchange::registry::ExchangeRegistry::from_providers(vec![]));
+        let reporter = PositionReporter::new(
+            hub,
+            registry,
+            app.state.accounts.inner().clone(),
+            positions,
+            app.state.store.rule_repo().unwrap(),
+        );
+
+        reporter.report_all_accounts().await;
+        wait_frames(&got, 1).await;
+
+        let first = got.lock().unwrap()[0].clone();
+        assert_eq!(
+            markdown_content(&first),
+            "## 仓位播报 (ctp1 - ctp)\n\n\
+             **rb2612**\n\
+             方向: <font color=\"info\">多单</font>\n\
+             市场价: 4100.000000\n\
+             成本价: 4000.000000\n\
+             代币数量: 1.0000\n\
+             保证金比例: 10.00%\n\
+             盈亏金额: <font color=\"info\">1000.000000</font>\n\
+             盈亏百分比: <font color=\"info\">+25.00%</font>"
+        );
+        assert!(!first.contains("按到期日汇总"), "报文原文：{first}");
+        drop(app);
     }
 
     /// 告警 1：本地 polymarket 仓位 roi ≤ 档案阈值 → 告警 markdown，标题取真实所名。
@@ -1094,5 +1330,408 @@ mod tests {
             .find(|b| b.contains("新风控下单"))
             .expect("平仓成交应走既有风控平仓文案");
         assert!(close_msg.contains("平仓价格"));
+    }
+
+    // ---- W13 mock 场景回归（item 99：脱敏合成数据，仅本机 mock sink/Gamma）----
+
+    fn w13_markdown_content(body: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(body).expect("企微请求体应为 JSON");
+        v["markdown"]["content"]
+            .as_str()
+            .expect("markdown.content 应为字符串")
+            .to_string()
+    }
+
+    /// 本机 mock Gamma：按 condition_ids 返回配置的 endDate（closed=true 时为空）。
+    async fn w13_spawn_gamma_map(
+        dates: std::collections::HashMap<String, String>,
+    ) -> (String, Arc<StdMutex<Vec<String>>>) {
+        type State = (
+            std::collections::HashMap<String, String>,
+            Arc<StdMutex<Vec<String>>>,
+        );
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let state: State = (dates, Arc::clone(&calls));
+        let app = axum::Router::new()
+            .route(
+                "/markets",
+                axum::routing::get(
+                    |axum::extract::State(st): axum::extract::State<State>,
+                     axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        let raw = query.unwrap_or_default();
+                        let ids: Vec<String> = raw
+                            .split('&')
+                            .filter_map(|pair| pair.strip_prefix("condition_ids="))
+                            .map(str::to_string)
+                            .collect();
+                        st.1.lock().unwrap().extend(ids.iter().cloned());
+                        let closed = raw.split('&').any(|pair| pair == "closed=true");
+                        let markets: Vec<serde_json::Value> = if closed {
+                            Vec::new()
+                        } else {
+                            ids.iter()
+                                .filter_map(|id| {
+                                    st.0.get(id).map(|end| {
+                                        serde_json::json!({
+                                            "conditionId": id,
+                                            "endDate": end,
+                                        })
+                                    })
+                                })
+                                .collect()
+                        };
+                        axum::Json(serde_json::json!(markets))
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    struct W13PmSnapProvider {
+        snapshot: PositionSnapshot,
+    }
+
+    struct W13PmSnapApi {
+        snapshot: PositionSnapshot,
+    }
+
+    #[async_trait::async_trait]
+    impl trading_exchange::api::ExchangeApi for W13PmSnapApi {
+        fn exchange(&self) -> &str {
+            "polymarket"
+        }
+        async fn place_order(
+            &self,
+            _: &trading_exchange::api::PlaceOrderRequest,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn cancel_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> anyhow::Result<trading_exchange::api::OrderAck> {
+            anyhow::bail!("stub")
+        }
+        async fn query_order(
+            &self,
+            _: &str,
+            _: &trading_exchange::api::OrderRef,
+        ) -> trading_exchange::api::OrderLookup {
+            trading_exchange::api::OrderLookup::Unavailable
+        }
+        async fn get_positions(&self) -> anyhow::Result<Vec<PositionInfo>> {
+            Ok(self.snapshot.positions.clone())
+        }
+        async fn get_position_snapshot(&self) -> anyhow::Result<PositionSnapshot> {
+            Ok(self.snapshot.clone())
+        }
+        async fn set_leverage(&self, _: &str, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_reference_price(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<trading_exchange::api::ReferencePrice> {
+            anyhow::bail!("stub")
+        }
+    }
+
+    impl trading_exchange::provider::VenueProvider for W13PmSnapProvider {
+        fn matches(&self, exchange: &str) -> bool {
+            exchange.trim() == "polymarket"
+        }
+        fn build_api(
+            &self,
+            _exchange: &str,
+            _instrument_type: Option<&str>,
+            _account: &str,
+        ) -> anyhow::Result<Arc<dyn trading_exchange::api::ExchangeApi>> {
+            Ok(Arc::new(W13PmSnapApi {
+                snapshot: self.snapshot.clone(),
+            }))
+        }
+    }
+
+    /// mock 回归：Polymarket 多到期日（0110/0115 + 跨北京零点 0116）、同市场
+    /// YES/NO 多 token 合并、部分缺 mark_price、缺 condition 未知行，经真实
+    /// `report_all_accounts` + mock Gamma + 本机 webhook sink 只发标题 + 汇总。
+    #[tokio::test]
+    async fn w13_pm_multi_expiry_broadcast_matches_mock_matrix() {
+        let app =
+            crate::api::test_support::app_with_accounts("0,pm1,polymarket,0xaaa,0,0,0\n").await;
+        let (url, got) = spawn_sink().await;
+        let gamma_dates = std::collections::HashMap::from([
+            (
+                "0xcond0110a".to_string(),
+                "2027-01-10T15:59:59Z".to_string(),
+            ),
+            (
+                "0xcond0110b".to_string(),
+                "2027-01-10T02:30:00Z".to_string(),
+            ),
+            (
+                "0xcond0115a".to_string(),
+                "2027-01-15T15:59:59Z".to_string(),
+            ),
+            (
+                "0xcond0115x".to_string(),
+                "2027-01-15T16:00:00Z".to_string(),
+            ),
+        ]);
+        let (gamma_base, gamma_calls) = w13_spawn_gamma_map(gamma_dates).await;
+
+        let pm_item =
+            |token: &str, qty: &str, entry: &str, mark: Option<&str>, pnl: &str| PositionInfo {
+                instrument: token.to_string(),
+                instrument_type: trading_models::InstrumentType::Spot,
+                position_side: OrderPositionSide::Both,
+                signed_quantity: dec(qty),
+                entry_price: dec(entry),
+                mark_price: mark.map(dec),
+                unrealized_pnl: Some(dec(pnl)),
+                leverage: Some(1),
+                multiplier: None,
+                notional: None,
+                margin: None,
+                update_ms: None,
+            };
+        let pm_meta = |token: &str, condition: &str| trading_exchange::api::PositionMarketMeta {
+            token_id: token.to_string(),
+            condition_id: condition.to_string(),
+        };
+        let snapshot = PositionSnapshot {
+            positions: vec![
+                pm_item(
+                    "pm-yes-0110a",
+                    "134284.99",
+                    "0.3033",
+                    Some("0.3200"),
+                    "2245.50",
+                ),
+                pm_item(
+                    "pm-no-0110a",
+                    "40728.94",
+                    "0.6800",
+                    Some("0.6700"),
+                    "-407.29",
+                ),
+                pm_item("pm-0110b", "15000", "0.4200", None, "0"),
+                pm_item("pm-0115a", "9328.949", "0.1500", Some("0.1900"), "373.16"),
+                pm_item("pm-0115x", "5000", "0.5500", Some("0.5000"), "-250.00"),
+                pm_item("pm-nocond", "3000", "0.5000", Some("0.4800"), "3.5"),
+            ],
+            market_meta: vec![
+                pm_meta("pm-yes-0110a", "0xcond0110a"),
+                pm_meta("pm-no-0110a", "0xcond0110a"),
+                pm_meta("pm-0110b", "0xcond0110b"),
+                pm_meta("pm-0115a", "0xcond0115a"),
+                pm_meta("pm-0115x", "0xcond0115x"),
+            ],
+        };
+
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            url.clone(),
+        );
+        let positions = app.state.store.position_repo().unwrap();
+        let rules = app.state.store.rule_repo().unwrap();
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            positions.clone(),
+            rules.clone(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![Arc::new(
+            W13PmSnapProvider { snapshot },
+        )]));
+        let mut reporter = PositionReporter::new(
+            hub,
+            registry,
+            app.state.accounts.inner().clone(),
+            positions,
+            rules,
+        );
+        reporter.poly_expiry = Arc::new(
+            GammaExpiryResolver::for_test(gamma_base, std::time::Duration::from_secs(60))
+                .with_total_budget(std::time::Duration::from_secs(2)),
+        );
+
+        reporter.report_all_accounts().await;
+        wait_frames(&got, 1).await;
+
+        let first = got.lock().unwrap()[0].clone();
+        let text = w13_markdown_content(&first);
+        assert_eq!(
+            text,
+            "## 仓位播报 (pm1 - polymarket)\n\n\
+             **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
+             0110: 2 个市场 / 3 个 token，合计 PnL: <font color=\"info\">1838.210000</font>\n\
+             0115: 1 个市场 / 1 个 token，合计 PnL: <font color=\"info\">373.160000</font>\n\
+             0116: 1 个市场 / 1 个 token，合计 PnL: <font color=\"warning\">-250.000000</font>\n\
+             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color=\"info\">3.500000</font>（1 个 token 缺 condition，未计入市场数）"
+        );
+        for forbidden in [
+            "pm-yes-0110a",
+            "pm-no-0110a",
+            "pm-0110b",
+            "pm-0115a",
+            "pm-0115x",
+            "pm-nocond",
+            "方向",
+            "市场价",
+            "成本价",
+            "代币数量",
+            "盈亏金额",
+            "盈亏百分比",
+        ] {
+            assert!(!text.contains(forbidden), "不得出现 {forbidden}：{text}");
+        }
+        let mut calls = gamma_calls.lock().unwrap().clone();
+        calls.sort();
+        assert_eq!(
+            calls,
+            vec![
+                "0xcond0110a".to_string(),
+                "0xcond0110b".to_string(),
+                "0xcond0115a".to_string(),
+                "0xcond0115x".to_string(),
+            ]
+        );
+        drop(app);
+    }
+
+    /// mock 回归：非 Polymarket 与告警路径不受 W13 影响；未登记/ctp-leg 不告警。
+    #[tokio::test]
+    async fn w13_run_once_keeps_non_pm_alerts_and_skips_unregistered_venues() {
+        let app = crate::api::test_support::app_with_accounts(
+            "0,der1,deribit,0xaaa,0,0,0\n\
+             0,ctp1,ctp,0xbbb,0,0,0\n\
+             0,bn1,binance,0xccc,0,0,0\n\
+             0,leg1,ctp-leg,0xddd,0,0,0\n",
+        )
+        .await;
+        let positions = app.state.store.position_repo().unwrap();
+        let rules = app.state.store.rule_repo().unwrap();
+        let accounts = app.state.accounts.inner().clone();
+        let der_id = accounts.account_id_by_name("der1").unwrap();
+        let ctp_id = accounts.account_id_by_name("ctp1").unwrap();
+        let bn_id = accounts.account_id_by_name("bn1").unwrap();
+
+        // deribit：roi=-0.25（保证金 0 时重估保留输入 roi）→ 告警 1 + 告警 2。
+        let mut der =
+            trading_models::Position::new(der_id, "deribit", "BTC-27MAR26-100000-C", Side::Buy);
+        der.instrument_type = trading_models::InstrumentType::Futures;
+        der.quantity = dec("12");
+        der.pos_price = dec("0.0525");
+        der.current_price = dec("0.0712");
+        der.multiplier = dec("1");
+        der.leverage = 0;
+        der.roi = dec("-0.25");
+        // ctp：roi = -6000/10700 ≈ -0.56 → 本地播报 + 告警 1 + 告警 2。
+        let mut ctp = trading_models::Position::new(ctp_id, "ctp", "rb2612", Side::Buy);
+        ctp.instrument_type = trading_models::InstrumentType::Futures;
+        ctp.quantity = dec("10");
+        ctp.pos_price = dec("3560");
+        ctp.current_price = dec("3500");
+        ctp.multiplier = dec("10");
+        ctp.margin = dec("10700");
+        ctp.leverage = 10;
+        // binance：roi=-0.90，但档案未登记阈值 → 不告警、不播报。
+        let mut bn = trading_models::Position::new(bn_id, "binance", "BTCUSDT", Side::Buy);
+        bn.instrument_type = trading_models::InstrumentType::Futures;
+        bn.quantity = dec("1");
+        bn.pos_price = dec("100");
+        bn.current_price = dec("10");
+        bn.multiplier = dec("1");
+        bn.margin = dec("100");
+        bn.leverage = 1;
+        // ctp-leg 物理腿仓位：阈值 None → 不告警、不混入 ctp 本地播报。
+        let mut leg = trading_models::Position::new(ctp_id, "ctp-leg", "leg-inst", Side::Buy);
+        leg.instrument_type = trading_models::InstrumentType::Futures;
+        leg.quantity = dec("1");
+        leg.pos_price = dec("100");
+        leg.current_price = dec("10");
+        leg.multiplier = dec("1");
+        leg.margin = dec("100");
+        leg.leverage = 1;
+        positions
+            .apply_diffs(trading_models::diff_positions(
+                vec![der, ctp, bn, leg],
+                vec![],
+                1,
+            ))
+            .unwrap();
+
+        let (url, got) = spawn_sink().await;
+        let channels = super::super::ChannelUrls::new(
+            url.clone(),
+            url.clone(),
+            String::new(),
+            String::new(),
+            url.clone(),
+        );
+        let hub = NotifyHub::new(
+            reqwest::Client::new(),
+            positions.clone(),
+            rules.clone(),
+            Arc::new(app.state.accounts.clone()),
+            channels,
+            Arc::new(profiles("-0.20", "-0.20")),
+        );
+        let registry = Arc::new(ExchangeRegistry::from_providers(vec![]));
+        let reporter = PositionReporter::new(
+            hub,
+            registry,
+            app.state.accounts.inner().clone(),
+            positions,
+            rules,
+        );
+
+        reporter.run_once().await;
+        wait_frames(&got, 5).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let bodies = got.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5, "实际投递：{bodies:?}");
+        let texts: Vec<String> = bodies.iter().map(|b| w13_markdown_content(b)).collect();
+        let find = |prefix: &str| -> String {
+            texts
+                .iter()
+                .find(|t| t.starts_with(prefix))
+                .unwrap_or_else(|| panic!("缺少消息 {prefix}：{texts:?}"))
+                .clone()
+        };
+        let broadcast = find("## 仓位播报 (ctp1 - ctp)");
+        assert!(broadcast.contains("rb2612"), "{broadcast}");
+        assert!(broadcast.contains("保证金比例: 3.01%"), "{broadcast}");
+        let alert1_der = find("## 告警仓位(der1 - deribit)");
+        assert!(
+            alert1_der.contains("盈亏百分比: <font color=\"warning\">-25.00%</font>"),
+            "{alert1_der}"
+        );
+        let alert1_ctp = find("## 告警仓位(ctp1 - ctp)");
+        assert!(alert1_ctp.contains("rb2612"), "{alert1_ctp}");
+        let alert2_der = find("## 未设置盯盘规则仓位(der1 - deribit)");
+        assert!(alert2_der.contains("BTC-27MAR26-100000-C"), "{alert2_der}");
+        let alert2_ctp = find("## 未设置盯盘规则仓位(ctp1 - ctp)");
+        assert!(alert2_ctp.contains("rb2612"), "{alert2_ctp}");
+        for text in &texts {
+            assert!(!text.contains("binance"), "binance 不应告警/播报：{text}");
+            assert!(!text.contains("ctp-leg"), "ctp-leg 不应告警/播报：{text}");
+            assert!(!text.contains("leg-inst"), "ctp-leg 仓位不应混入：{text}");
+            assert!(!text.contains("BTCUSDT"), "binance 仓位不应混入：{text}");
+        }
+        drop(app);
     }
 }
