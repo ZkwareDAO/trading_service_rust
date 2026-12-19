@@ -63,3 +63,66 @@
 - 无阻塞口径。实现细节（helper 命名/放置、rows 为空 skip 日志级别）由 dev 定，不影响验收。
 - 旧 `append_expiry_summary` 若被移除，要同步更新 W6 既有单测引用或保留兼容测试；不得让 `poly_expiry` W6 回归测试变红。
 - 不涉及真实企微；不把真实账户/fixture 数据写入分支。
+
+## 7. dev完成与交付点（2026-12-19）
+
+### 交付清单
+
+- 分支：`feat/w13-poly-expiry-only`，从 `origin/main` @ `b8a693bd124e054cdb80543751e151552ad39681`（`b8a693b`）新建；`git fetch origin` 后确认基线最新。未合流 main、未开 PR、未改 wb/版本需求/zkprojects plan 镜像。
+- 提交：
+  - `447f779` `docs: W13 实现plan [W13]`
+  - `672902d` `feat: W13 Polymarket 定时播报仅保留按到期日汇总 [W13]`
+  - 本回写提交：`docs: W13 回写dev完成与交付点 [W13]`
+- 实现范围：
+  - `crates/trading-service/src/notify/report.rs::report_exchange_snapshot`：`polymarket` 分支在快照持仓非空时直接 `poly_expiry_rows` → `render_polymarket_expiry_report`；正文为空（`rows` 为空）时 `debug!` 记录并 `continue` 跳过发送；非 Polymarket 分支保持 `report_item_from_info` → `render_position_report` 原路径与发送标签不变。
+  - `crates/trading-service/src/notify/poly_expiry.rs`：移除已不再使用的 `append_expiry_summary`（避免死代码）；新增 `render_polymarket_expiry_report(user_name, rows)`：`rows` 为空返回空串（供调用方跳过），否则输出 `## 仓位播报 ({user_name} - polymarket)` + 空行 + `render_expiry_summary(rows)`；`render_expiry_summary`、`aggregate_expiry_positions`、Gamma 缓存/批量/closed 回退/降级逻辑均未改动。
+  - 未改告警 1（ROI 告警）、告警 2（未设置盯盘规则仓位，W14 另做）、本地持仓路径、`profile.rs`、其他交易所/其他分支；未新增依赖，`Cargo.lock` 无改动，未提交 `.code-review-graph/`、`.work/`，未改 `.gitignore`。
+- 测试（TDD 红→绿）：
+  - 红：更新 `pm_broadcast_report_delivers_markdown` 后运行 `cargo test -p trading-service --lib notify::report::tests::pm_broadcast_report_delivers_markdown -- --exact` 失败，原日志显示旧消息仍含 `**1075**`、`方向`、`市场价`、`成本价`、`代币数量`、`盈亏金额`、`盈亏百分比`（`panicked at crates/trading-service/src/notify/report.rs:1026:13: 不得出现逐仓明细字段 1075`）。
+  - 绿：`pm_broadcast_report_delivers_markdown` 改为解析 mock sink 的 `markdown.content` 做整段精确相等断言（标题 + 汇总段 + 到期日未知，且不含 `1075`/方向/市场价/成本价/代币数量/盈亏金额/盈亏百分比）；新增 `poly_expiry` 纯渲染测试（已知+未知到期日精确整段、仅未知仍渲染、空 rows 返回空串）与 `report.rs` 非 Polymarket 逐字节对照测试（binance ExchangeSnapshot、CTP 本地仓位，均与旧逐仓明细整段精确相等且无汇总段）；W6 既有 `poly_expiry` 测试全部保留通过。
+  - 定向：`cargo test -p trading-service --lib notify::` → `107 passed; 0 failed; 2 ignored`。
+  - 全量（WSL）：`cargo fmt --all -- --check` exit 0；`cargo test --workspace --no-fail-fast` exit 0，36 个 test target 合计 `passed=1514 failed=0 ignored=4`。
+- clippy（WSL）：
+  - `cargo clippy -p trading-service --lib --no-deps -- -D warnings` exit 0（本单改动无新增告警；命令顺带编译依赖时仅见 `trading-exchange` 存量 dead_code 告警：`shares_from_cash`、`maker_address`、`ids`，非本单引入）。
+  - `cargo clippy -p trading-exchange --lib --tests --no-deps -- -D warnings -A dead_code -A clippy::needless_question_mark -A clippy::needless_borrows_for_generic_args` exit 0。
+- all-features 环境缺口：`cargo check --workspace --all-features` 在 `third_party/ctp2rs/ctp-dyn` build script 失败，原文：`thread 'main' panicked at third_party/ctp2rs/ctp-dyn/build.rs:205:23: couldn't find any valid shared libraries matching: ['libclang.so', 'libclang-*.so', 'libclang.so.*', 'libclang-*.so.*'], set the LIBCLANG_PATH environment variable`；为 WSL 缺 libclang，未进入本单代码。
+- cargo-audit：Windows audit 按约束未因本单重跑；`Cargo.lock` 与基线逐字节无变化、未新增依赖，依赖面与基线一致。
+- ECC：本 worker 会话无 `/ecc:*` 插件命令（可用 skills 列表不含 ECC），已手工执行等价步骤：plan 解读 → TDD 红/绿 → 全量 fmt/test/clippy → CRG 影响面自查。CRG 在 worktree 无图，先 `code-review-graph build`（316 files / 7978 nodes / 80624 edges），提交后 `code-review-graph update`（6 files updated）；用 `semantic_search_nodes_tool` 定位、`query_graph_tool callers_of` 确认 `append_expiry_summary` 仅被 report/test 引用，`get_impact_radius_tool`（changed 2 files）仅见 `crates/trading-service/src/lib.rs` 受影响。
+
+### `git show --stat 672902d`
+
+```text
+ crates/trading-service/src/notify/poly_expiry.rs |  91 +++++---
+ crates/trading-service/src/notify/report.rs      | 270 +++++++++++++++++++++--
+ 2 files changed, 317 insertions(+), 44 deletions(-)
+```
+
+### 脱敏输出样例
+
+以下均来自本地 mock webhook 单测 fixture（非真实账户/非真实企微发送）：
+
+`pm_broadcast_report_delivers_markdown` 实际消息正文（stub 无 condition，归到期日未知）：
+
+```text
+## 仓位播报 (pm1 - polymarket)
+
+**按到期日汇总（北京时间，PnL 单位 USDC）**
+到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color="info">7.000000</font>（1 个 token 缺 condition，未计入市场数）
+```
+
+纯渲染 fixture（已知到期日 + 未知/缺 condition）示意：
+
+```text
+## 仓位播报 (pm1 - polymarket)
+
+**按到期日汇总（北京时间，PnL 单位 USDC）**
+1218: 1 个市场 / 2 个 token，合计 PnL: <font color="info">1.000000</font>
+到期日未知: 可识别 1 个市场（总市场数未知） / 2 个 token，合计 PnL: <font color="info">5.000000</font>（1 个 token 缺 condition，未计入市场数）
+```
+
+单条消息不含 token id/方向/市场价/成本价/代币数量/盈亏金额/盈亏百分比；非 Polymarket 样例以 `non_pm_exchange_snapshot_broadcast_is_byte_for_byte_unchanged`、`non_pm_local_positions_broadcast_is_byte_for_byte_unchanged` 的整段精确相等断言为准。
+
+### 剩余事项
+
+- 本回写提交后执行 fetch + push 自有分支 `feat/w13-poly-expiry-only`（禁 force）。
+- 独立临时复审待安排；如复审提出问题，在同一分支修复并复跑全量验证。
