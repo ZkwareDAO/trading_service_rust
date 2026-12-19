@@ -5,8 +5,8 @@
 //!    本地仓位账户（CTP，持仓查询无实时 mark）直接读已重估的活跃仓位——
 //!    按账户渲染一条 markdown；
 //! 2. **告警 1**：档案登记阈值的交易所，活跃仓位 `roi <= 阈值`（默认 -0.20）；
-//! 3. **告警 2**：档案登记阈值的交易所，按「账户 × 标的」查是否存在 active 的
-//!    risk 类型规则（规则按 position_id 绑定仓位），未覆盖者播报。
+//! 3. **告警 2**：仅 deribit、ctp（且档案登记阈值），按「账户 × 标的」查是否存在
+//!    active 的 risk 类型规则（规则按 position_id 绑定仓位），未覆盖者播报。
 //!
 //! 与 [`super::NotifyHub`] 同风格：fire-and-forget，任何失败只 `warn!`，
 //! 绝不影响交易路径；URL 未配置则整轮静默（零外联）。
@@ -110,7 +110,12 @@ fn roi_alert_groups<'a>(
     groups
 }
 
-/// 告警 2 过滤 + 分组（纯函数）：仅档案参与告警的交易所（有阈值）；
+/// 告警 2 允许的交易所白名单（精准匹配；`ctp-leg` 等来源不参与）。
+fn in_no_rule_alert_scope(exchange: &str) -> bool {
+    exchange == "deribit" || exchange == "ctp"
+}
+
+/// 告警 2 过滤 + 分组（纯函数）：仅 deribit/ctp 且档案登记阈值（Some）的交易所参与；
 /// 已被 active risk 规则覆盖的持仓（按 position_id 优先、instrument 兜底）跳过；
 /// 同账户同交易所同标的只保留一条。
 fn no_rule_alert_groups<'a>(
@@ -120,7 +125,10 @@ fn no_rule_alert_groups<'a>(
 ) -> AlertGroups<'a> {
     let mut groups = AlertGroups::new();
     for p in active {
-        // 是否参与告警统一由档案决定（当前以「登记阈值」为参与标志）。
+        if !in_no_rule_alert_scope(&p.exchange) {
+            continue;
+        }
+        // 参与告警仍要求档案登记阈值：deribit/ctp 未登记阈值也不参与。
         if profiles.get(&p.exchange).alert_threshold.is_none() {
             continue;
         }
@@ -366,10 +374,10 @@ impl PositionReporter {
         }
     }
 
-    // ---- 告警 2：档案登记的交易所未设置 active risk 规则的仓位 ----
+    // ---- 告警 2：deribit/ctp 未设置 active risk 规则的仓位 ----
 
     /// 按「账户 × 仓位」维度：活跃仓位若不存在任何 active 的 risk 类型规则，
-    /// 则播报（同标的多仓位只报一次）；交易所范围由档案决定。
+    /// 则播报（同标的多仓位只报一次）；交易所范围仅限 deribit、ctp（且档案登记阈值）。
     fn alert_positions_without_rule(&self) {
         let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
             return;
@@ -748,8 +756,8 @@ mod tests {
 
     #[test]
     fn no_rule_alert_groups_filters_by_alert_profile_and_dedups_instrument() {
-        // deribit 已被规则覆盖 → 跳过；binance 未登记 → 跳过；
-        // ctp 同账户同标的两条仓位 → 只报一次。
+        // deribit 已被规则覆盖 → 跳过；binance 未登记、polymarket 有阈值档案但不在白名单
+        // → 均跳过；ctp 同账户同标的两条仓位 → 只报一次。
         let coverage = RuleCoverage::from_risk_rules(&[watch_rule(
             trading_models::WatchRuleType::Risk,
             1,
@@ -759,6 +767,8 @@ mod tests {
         let active = vec![
             position("deribit", "BTC-P", 1),
             position("binance", "BTCUSDT", 1),
+            position("polymarket", "1075", 1),
+            position("ctp-leg", "rb2612", 1),
             position("ctp", "rb2612", 1),
             position("ctp", "rb2612", 1),
         ];
@@ -768,6 +778,25 @@ mod tests {
         let ctp = &groups[&(1u64, "ctp".to_string())];
         assert_eq!(ctp.len(), 1);
         assert_eq!(ctp[0].instrument, "rb2612");
+    }
+
+    #[test]
+    fn no_rule_alert_groups_only_deribit_and_ctp_participate() {
+        // 告警 2 仅限 deribit、ctp：其余交易所即使未设规则也不播报。
+        let coverage = RuleCoverage::from_risk_rules(&[]);
+        let active = vec![
+            position("deribit", "BTC-P", 1),
+            position("ctp", "rb2612", 1),
+            position("polymarket", "1075", 1),
+            position("ctp-leg", "TA701", 1),
+            position("binance", "BTCUSDT", 1),
+            position("unknown-venue", "X", 1),
+        ];
+        let groups = no_rule_alert_groups(&active, &coverage, &profiles("-0.20", "-0.20"));
+
+        assert_eq!(groups.len(), 2, "实际: {groups:?}");
+        assert_eq!(groups[&(1u64, "deribit".to_string())].len(), 1);
+        assert_eq!(groups[&(1u64, "ctp".to_string())].len(), 1);
     }
 
     #[test]
@@ -1268,17 +1297,19 @@ mod tests {
             .unwrap();
 
         reporter.run_once().await;
-        // 告警 1 + 告警 2（无 risk 规则覆盖同样播报）至少两帧。
+        // 播报 C + 告警 1 共两帧；polymarket 不再出「未设置盯盘规则仓位」告警。
         wait_frames(&got, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let bodies = got.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "实际：{bodies:?}");
         let hit = bodies
             .iter()
             .any(|b| b.contains("告警仓位") && b.contains("polymarket"));
         assert!(hit, "应见 polymarket 口径 ROI 告警，实际：{bodies:?}");
-        let norule = bodies
-            .iter()
-            .any(|b| b.contains("未设置盯盘规则仓位") && b.contains("polymarket"));
-        assert!(norule, "未设规则告警也应登记生效，实际：{bodies:?}");
+        assert!(
+            !bodies.iter().any(|b| b.contains("未设置盯盘规则仓位")),
+            "polymarket 不应触发未设规则告警，实际：{bodies:?}"
+        );
     }
 
     /// 开/平仓成交：spot 形状订单走既有渲染（现货文案 + 合约代币行），
