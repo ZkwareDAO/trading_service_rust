@@ -54,3 +54,11 @@
 - 作用域仅本策略（同 get_order）；W22 若需同账号全策略/手工单需拍板。
 - 缺省页 100 与 REST 缺省 50 不同（依规格假设）。
 - 未成交是否含 `PLACING`/`UNKNOWN`：默认不含，若 W22 需要待确认。
+
+## 修订（2026-12-23 dev 完成）
+
+- 交付：`feat/w24-get-orders-endpoint@2e259c3`（基线 807d326、plan 756b738 之上 ff），5 文件 +544/−4（protocol 28、strategy-client 3、service 403 含 8 用例、docs×2 114）。
+- 门禁：fmt exit 0；`cargo test` exit 0（36 个 test result: ok、0 failed、get_orders 8 用例全过）；clippy `--all-targets -D warnings` exit 101——3 条全在未改动 `crates/trading-exchange/src/polymarket/`（pricing.rs:85 dead_code、venue.rs:323 dead_code、auth.rs:166 needless_question_mark；stable 1.98 vs rust-version 1.80 漂移），改动文件零新增；`--all-features` 门禁本机不可跑（ctp2rs build script 缺 CTP 库）。cargo-audit(Windows) exit 1 = 存量 15 vulns + 7 allowed，无新增。
+- CRG：build 316 文件/8012 节点 → update 8023/79412、detect_changes 3 文件 14 符号 0 removed，图对齐 2e259c3。
+- 证据：`.work/w24-get-orders-evidence.md` + `.work/w24-audit.log`（worker worktree `D:/orcaworkspaces/trading_service_rust/W24-get_orders-worker/`）。
+- 待办：clippy 3 条存量 lint 口径待组长拍板；L2 交 开发-test。
