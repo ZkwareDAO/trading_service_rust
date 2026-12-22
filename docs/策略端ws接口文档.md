@@ -132,6 +132,7 @@ asyncio.run(main())
 | `place_order`  | `place`                       | 下单（开仓）               |
 | `cancel_order` | `cancel`                      | 撤销订单                   |
 | `get_order`    | —                             | 查询单笔订单（活动/终态/历史）|
+| `get_orders`   | —                             | 查询未成交委托列表（按账户枚举，分页）|
 | `get_positions` | —                            | 查询**本地**持仓（不调交易所）|
 | `create_rule`  | `create_watch_rule`           | 创建盯盘/风控规则（含平仓）|
 | `subscribe_kline` | `subscribe_klines`         | 订阅 1 分钟 K线推送（`kline_1m_batch`），见第 10 节 |
@@ -157,7 +158,7 @@ asyncio.run(main())
 
 | 字段                | 事件                         | 说明                                                |
 | ------------------- | ---------------------------- | --------------------------------------------------- |
-| `type`              | 全部                         | `ack` / `order_event` / `order` / `error` / `positions` / `kline_1m` / `kline_1m_batch` |
+| `type`              | 全部                         | `ack` / `order_event` / `order` / `orders` / `error` / `positions` / `kline_1m` / `kline_1m_batch` |
 | `status`            | 全部                         | 订单状态串或 `OK` / `REJECTED`，见 3.4              |
 | `client_order_id`   | ack/order_event/部分 error   | `0x`+32hex，下单后关联命令与回报的首选键            |
 | `signal_id`         | ack/order_event/部分 error   | 原样回传下单时的来源信号 id，供策略据此识别回报；规则单为 null |
@@ -186,6 +187,7 @@ asyncio.run(main())
   - `create_rule` 成功：纯文本 `ack`，`status="OK"`，`message` 描述规则（本期不回 `rule_id`）。
 - **`order_event`**：订单状态被交易所用户数据流推进，体为订单快照，`status` 为新状态。
 - **`order`**：`get_order` 的应答，体为该订单快照（字段与下单回报完全同形，见第 7 节）。
+- **`orders`**：`get_orders` 的应答，`status="OK"`，未成交委托在 `orders` 数组（元素字段与 REST `OrderDTO` 同口径，见 7.1）。
 - **`error`**：前置校验失败、无法连接交易所、建单失败等；`status="REJECTED"`，原因在 `message`。
 - **`positions`**：`get_positions` 的应答，`status="OK"`，本地持仓在 `positions` 数组（字段完整，见 3.5）。
 - **`kline_1m`**：定稿 1 分钟 K线**服务端主动推送**（不是某条命令的应答），载荷在 `kline` 对象。**12 个公共字段四所一致**：`venue`/`symbol`/`interval`（固定 `1m`）/`trading_day`（YYYYMMDD，CTP 夜盘归次日）/`start_time`/`end_time`（UTC 毫秒，[start,end)）/`open`/`high`/`low`/`close`/`volume`（周期内增量）/`quote_volume`（周期内计价货币成交额增量；原 `turnover` 已更名）。各所差异指标以**同层平铺字段（extras）**追加，不另开嵌套对象：CTP 出 `exchange_id`（SHFE/DCE/… 真实交易所代码，`venue` 仍是 `ctp`）+ `open_interest`（周期末持仓量）；Binance 出 `trade_num`（成交笔数）/`active_buy_volume`/`active_buy_quote_volume`；deribit/hyperliquid 当前无 extras。extras 键集合按所固定，未来新增所/键为向后兼容的额外字段，**客户端勿开启 deny_unknown_fields**。只推定稿、不补历史；断开期间不补发。
@@ -658,6 +660,58 @@ new + order_cash 示例（BTCUSDT 市价买，金额 100 USDT）：
 - 缺 `exchange` / `account`、或 cid 与 signal_id 都不传：`error`。
 
 > REST 等价查询：`GET /api/v1/orders?account=&signal_id=&strategy_name=`。两条入口共用同一个查询核心，行为一致。
+
+### 7.1 未成交委托列表：get_orders
+
+按 `exchange`+`account` 枚举**未成交委托**（固定 `NEW`+`PARTIAL`，不含 `PLACING`/`UNKNOWN`/终态），
+支持 `page`/`page_size` 分页；只读本地订单 store（含当日 tombstone），**不调用交易所 API**。
+元素字段与 REST `OrderDTO` 完全同口径；作用域为握手策略身份，只查得到本策略的单（同 `get_order`）。
+
+| 字段         | 必填 | 类型    | 说明                                                       |
+| ------------ | ---- | ------- | ---------------------------------------------------------- |
+| `option`     | 是   | string  | 固定 `get_orders`                                          |
+| `exchange`   | 是   | string  | 交易所精确名（大小写敏感），如 `binance`                  |
+| `account`    | 是   | string  | 账户名（服务据此解析所/账户归属）                          |
+| `instrument` | 否   | string  | 标的，精确匹配                                             |
+| `side`       | 否   | string  | 方向，`long`/`buy`（买）或 `short`/`sell`（卖）             |
+| `page`       | 否   | integer | 页码，>=1，缺省 `1`；`0` 非法                              |
+| `page_size`  | 否   | integer | 每页条数，缺省 `100`，上限 `500`（超出钳制）；`0` 非法     |
+
+- 状态固定仅 `NEW`+`PARTIAL`（即"未成交"，含部分成交剩余量），不开放 `status` 入参。
+- `page` 超出总页数：回空 `orders:[]` 且 `total` 仍为全量（非错误）。
+- 未知账户/所、参数非法（如 `page=0`）：回 `error` 帧，`message` 带原因；空结果回空列表（非错误）。
+
+```json
+{ "option": "get_orders", "exchange": "binance", "account": "test_binance",
+  "instrument": "BTCUSDT", "page": 1, "page_size": 100 }
+```
+
+应答（`type="orders"`，元素字段与 REST `OrderDTO` 同口径）：
+
+```json
+{
+  "type": "orders",
+  "status": "OK",
+  "total": 2,
+  "page": 1,
+  "page_size": 100,
+  "orders": [
+    {
+      "id": 118, "client_order_id": "0x0123456789abcdef0123456789abcdef",
+      "account_id": 1, "signal_id": "sig_c143d1e7af13b2e2", "rule_id": 0,
+      "strategy_name": "sar_supertrend", "exchange": "binance",
+      "instrument_type": "futures", "test_net": false, "instrument": "BTCUSDT",
+      "side": "BUY", "order_type": "limit", "time_in_force": "GTC",
+      "order_price": 85000, "order_quantity": 0.002, "order_cash": 0,
+      "trigger_price": 0, "reduce_only": false, "leverage": 1,
+      "exchange_order_id": "28598855743", "exchange_order_ref": null,
+      "status": "NEW", "filled_price": 0, "filled_quantity": 0,
+      "deleted": false, "exchange_update_time": 0,
+      "created_at": 1730000000000, "updated_at": 1730000000000
+    }
+  ]
+}
+```
 
 ---
 

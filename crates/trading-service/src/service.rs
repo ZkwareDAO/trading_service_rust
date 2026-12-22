@@ -622,6 +622,7 @@ pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
         "cancel_order" | "cancel" => cancel_order(state, strategy, cmd).await,
         "get_positions" => get_positions(state, strategy, cmd).await,
         "get_order" => get_order(state, strategy, cmd).await,
+        "get_orders" => get_orders(state, strategy, cmd).await,
         "get_klines" => get_klines(state, strategy, cmd).await,
         "create_rule" | "create_watch_rule" => create_rule(state, strategy, cmd).await,
         "subscribe_kline" | "subscribe_klines" => subscribe_kline(state, strategy, cmd).await,
@@ -1073,6 +1074,72 @@ async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
 
     let ev = ClientEvent::order_snapshot("order", order.status.wire(), &order);
     send_event(&state, &strategy, &ev).await;
+}
+
+/// get_orders：按 exchange+account 枚举未成交委托（固定 NEW+PARTIAL），分页返回。
+///
+/// 只读本地订单 store（含当日 tombstone），复用 [`crate::order_query::query_orders`]，
+/// 不调交易所 API、无下单/撤单出口。作用域为握手策略身份（与 get_order 同口径）。
+/// 元素字段复用 REST [`crate::api::dto::order::OrderDTO`]；空结果回空 `orders:[]`（非错误）。
+async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
+    let exchange = match cmd.exchange() {
+        Some(e) => e.to_string(),
+        None => return reject(&state, &strategy, None, None, "缺少 exchange").await,
+    };
+    let account = match cmd
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(a) => a.to_string(),
+        None => return reject(&state, &strategy, None, None, "缺少 account").await,
+    };
+
+    // 分页沿用 REST 工具的 0 校验与 500 钳制；缺省每页 100（规格假设，page 缺省 1）。
+    let params =
+        match crate::api::envelope::page_params(cmd.page, Some(cmd.page_size.unwrap_or(100))) {
+            Ok(p) => p,
+            Err(e) => {
+                let ev = ClientEvent::error(e.message, Some(strategy.clone()));
+                return send_event(&state, &strategy, &ev).await;
+            }
+        };
+
+    // 状态固定仅未成交（NEW+PARTIAL），不开放 status 入参；side 透传由 core 校验合法性。
+    let q = OrderQuery {
+        account: Some(account),
+        exchange: Some(exchange),
+        instrument: cmd.instrument().map(str::to_string),
+        side: cmd.side.clone(),
+        status: vec!["NEW".to_string(), "PARTIAL".to_string()],
+        strategy_name: Some(strategy.clone()),
+        ..Default::default()
+    };
+    let orders = match crate::order_query::query_orders(&state, q).await {
+        Ok(rows) => rows,
+        // 账户/所无法解析、参数非法：统一回 error 帧（WS 不细分错误码）。
+        Err(e) => {
+            let ev = ClientEvent::error(e.0, Some(strategy.clone()));
+            return send_event(&state, &strategy, &ev).await;
+        }
+    };
+
+    // 业务载荷复用 REST 投影（完整字段），再按 id 倒序分页。
+    let dtos: Vec<crate::api::dto::order::OrderDTO> = orders
+        .iter()
+        .map(crate::api::dto::order::OrderDTO::from)
+        .collect();
+    let (page, total) = crate::api::envelope::paginate(dtos, params, |d| d.id);
+    let frame = serde_json::json!({
+        "type": "orders",
+        "status": "OK",
+        "orders": page,
+        "total": total,
+        "page": params.page,
+        "page_size": params.page_size,
+    });
+    send_value(&state, &strategy, &frame).await;
 }
 
 async fn cancel_order(state: AppState, strategy: String, cmd: SouthCommand) {
@@ -1925,6 +1992,342 @@ mod tests {
         assert!(choose_client_order_id(Some("0x123")).starts_with("0x"));
         // 两次生成不应相同。
         assert_ne!(choose_client_order_id(None), choose_client_order_id(None));
+    }
+
+    // ---- get_orders：南向 WS 未成交委托列表（只读/分页/过滤/隔离/错误）----
+
+    /// 发一条 get_orders 命令并读回一帧应答（body 自带上 exchange/account 等字段）。
+    async fn send_get_orders(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        body: &str,
+    ) -> serde_json::Value {
+        use futures_util::{SinkExt, StreamExt};
+        let cmd = format!(r#"{{"option":"get_orders",{body}}}"#);
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(cmd.into()))
+            .await
+            .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    /// 装配一条指定状态/软删标记、归属指定策略的订单（默认 BTCUSDT 买入）。
+    fn order_with_status(
+        account_id: u64,
+        cid: &str,
+        strategy: &str,
+        status: OrderStatus,
+        deleted: bool,
+    ) -> Order {
+        let mut o = Order::new(account_id, cid, "binance", "BTCUSDT", Side::Buy);
+        o.strategy_name = Some(strategy.to_string());
+        o.status = status;
+        o.deleted = deleted;
+        o
+    }
+
+    /// 仅未成交（NEW+PARTIAL）：PLACING 与终态（含 tombstone）不返回；元素字段与 REST OrderDTO 同口径。
+    #[tokio::test]
+    async fn get_orders_returns_only_unfilled() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        let repo = app.state.store.order_repo().unwrap();
+        repo.insert(order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000b101",
+            "s1",
+            OrderStatus::New,
+            false,
+        ))
+        .unwrap();
+        repo.insert(order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000b102",
+            "s1",
+            OrderStatus::Partial,
+            false,
+        ))
+        .unwrap();
+        repo.insert(order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000b103",
+            "s1",
+            OrderStatus::Placing,
+            false,
+        ))
+        .unwrap();
+        repo.insert(order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000b104",
+            "s1",
+            OrderStatus::Filled,
+            true,
+        ))
+        .unwrap();
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(&mut ws, r#""exchange":"binance","account":"alice""#).await;
+
+        assert_eq!(v["type"], "orders");
+        assert_eq!(v["status"], "OK");
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["page"], 1);
+        assert_eq!(v["page_size"], 100);
+        let orders = v["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2);
+        // 元素状态只可能是 NEW/PARTIAL，PLACING 与终态单不出现。
+        assert!(orders.iter().all(|o| {
+            let s = o["status"].as_str().unwrap();
+            s == "NEW" || s == "PARTIAL"
+        }));
+        assert!(!orders
+            .iter()
+            .any(|o| o["client_order_id"] == "0x0000000000000000000000000000b103"));
+        // 字段与 REST OrderDTO 同口径：至少含 instrument/side/created_at。
+        assert!(orders[0].get("instrument").is_some());
+        assert!(orders[0].get("side").is_some());
+        assert!(orders[0].get("created_at").is_some());
+    }
+
+    /// 分页：缺省每页 100、page 缺省 1；显式 page=2 取第二页；total 为全量。
+    #[tokio::test]
+    async fn get_orders_paginates_and_reports_total() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        let repo = app.state.store.order_repo().unwrap();
+        for i in 0..150u64 {
+            let cid = format!("0x{:032x}", i + 1);
+            repo.insert(order_with_status(
+                acct_id,
+                &cid,
+                "s1",
+                OrderStatus::New,
+                false,
+            ))
+            .unwrap();
+        }
+        let mut ws = connect_south(&url, "s1").await;
+
+        let first = send_get_orders(&mut ws, r#""exchange":"binance","account":"alice""#).await;
+        assert_eq!(first["total"], 150);
+        assert_eq!(first["page"], 1);
+        assert_eq!(first["page_size"], 100);
+        assert_eq!(first["orders"].as_array().unwrap().len(), 100);
+
+        let second = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","page":2"#,
+        )
+        .await;
+        assert_eq!(second["total"], 150);
+        assert_eq!(second["page"], 2);
+        assert_eq!(second["orders"].as_array().unwrap().len(), 50);
+    }
+
+    /// page_size 超上限钳到 500。
+    #[tokio::test]
+    async fn get_orders_clamps_page_size() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        app.state
+            .store
+            .order_repo()
+            .unwrap()
+            .insert(order_with_status(
+                acct_id,
+                "0x0000000000000000000000000000c101",
+                "s1",
+                OrderStatus::New,
+                false,
+            ))
+            .unwrap();
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","page_size":1000"#,
+        )
+        .await;
+        assert_eq!(v["type"], "orders");
+        assert_eq!(v["page_size"], 500);
+    }
+
+    /// 空结果：返回空 orders 列表（非错误）。
+    #[tokio::test]
+    async fn get_orders_empty_is_not_error() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(&mut ws, r#""exchange":"binance","account":"alice""#).await;
+        assert_eq!(v["type"], "orders");
+        assert_eq!(v["total"], 0);
+        assert!(v["orders"].as_array().unwrap().is_empty());
+    }
+
+    /// 可选 instrument/side 透传过滤。
+    #[tokio::test]
+    async fn get_orders_filters_by_instrument_and_side() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        let repo = app.state.store.order_repo().unwrap();
+        let mut btc_buy = order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000d101",
+            "s1",
+            OrderStatus::New,
+            false,
+        );
+        btc_buy.instrument = "BTCUSDT".into();
+        btc_buy.side = Side::Buy;
+        let mut eth_buy = order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000d102",
+            "s1",
+            OrderStatus::New,
+            false,
+        );
+        eth_buy.instrument = "ETHUSDT".into();
+        eth_buy.side = Side::Buy;
+        let mut btc_sell = order_with_status(
+            acct_id,
+            "0x0000000000000000000000000000d103",
+            "s1",
+            OrderStatus::New,
+            false,
+        );
+        btc_sell.instrument = "BTCUSDT".into();
+        btc_sell.side = Side::Sell;
+        repo.insert(btc_buy).unwrap();
+        repo.insert(eth_buy).unwrap();
+        repo.insert(btc_sell).unwrap();
+        let mut ws = connect_south(&url, "s1").await;
+
+        let by_instrument = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","instrument":"BTCUSDT""#,
+        )
+        .await;
+        assert_eq!(by_instrument["total"], 2);
+
+        let by_side = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","instrument":"BTCUSDT","side":"buy""#,
+        )
+        .await;
+        assert_eq!(by_side["total"], 1);
+    }
+
+    /// 越权隔离：他策略（s2）的未成交单，s1 查不到。
+    #[tokio::test]
+    async fn get_orders_isolates_other_strategy() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        app.state
+            .store
+            .order_repo()
+            .unwrap()
+            .insert(order_with_status(
+                acct_id,
+                "0x0000000000000000000000000000e101",
+                "s2",
+                OrderStatus::New,
+                false,
+            ))
+            .unwrap();
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(&mut ws, r#""exchange":"binance","account":"alice""#).await;
+        assert_eq!(v["type"], "orders");
+        assert_eq!(v["total"], 0);
+    }
+
+    /// 缺 exchange/account、page/page_size 为 0、未知账户：一律 error 帧带原因。
+    #[tokio::test]
+    async fn get_orders_rejects_invalid_params() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        let missing_exchange = send_get_orders(&mut ws, r#""account":"alice""#).await;
+        assert_eq!(missing_exchange["type"], "error");
+        assert!(missing_exchange["message"]
+            .as_str()
+            .unwrap()
+            .contains("exchange"));
+
+        let missing_account = send_get_orders(&mut ws, r#""exchange":"binance""#).await;
+        assert_eq!(missing_account["type"], "error");
+        assert!(missing_account["message"]
+            .as_str()
+            .unwrap()
+            .contains("account"));
+
+        let zero_page = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","page":0"#,
+        )
+        .await;
+        assert_eq!(zero_page["type"], "error");
+
+        let zero_page_size = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","page_size":0"#,
+        )
+        .await;
+        assert_eq!(zero_page_size["type"], "error");
+
+        let unknown_account =
+            send_get_orders(&mut ws, r#""exchange":"binance","account":"ghost""#).await;
+        assert_eq!(unknown_account["type"], "error");
+        assert!(!unknown_account["message"].as_str().unwrap().is_empty());
     }
 
     // ---- get_positions：南向 WS 查本地仓位（不调交易所 API / 过滤 / 完整字段 / 空）----

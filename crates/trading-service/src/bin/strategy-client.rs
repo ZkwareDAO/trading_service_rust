@@ -217,6 +217,9 @@ fn build_command(args: &Args) -> anyhow::Result<SouthCommand> {
         min_roi: None,
         max_roi: None,
         deleted: None,
+        // get_orders 分页项：本 CLI 暂不下发，保持缺省（由 WS 客户端直接发）。
+        page: None,
+        page_size: None,
         // K线订阅为独立 WS 客户端用法，本 CLI 暂不下发，保持缺省。
         symbols: Vec::new(),
         interval: None,

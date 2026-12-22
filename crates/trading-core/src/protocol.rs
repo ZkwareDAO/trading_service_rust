@@ -4,7 +4,9 @@
 //!   `place_order` / `cancel_order` / `get_order` / `get_positions` / `create_rule`
 //!   （create_rule 的规则字段见结构体尾部；place_order/new 规则可选 `leverage`；
 //!   get_order 必填 account/exchange/client_order_id，返回订单与下单回报同形；
-//!   get_positions 只读本地仓位、参数全部可选，与 REST `GET /positions` 同逻辑）；
+//!   get_positions 只读本地仓位、参数全部可选，与 REST `GET /positions` 同逻辑；
+//!   get_orders 按 exchange+account 枚举未成交（NEW+PARTIAL）、page/page_size 分页，
+//!   元素字段与 REST OrderDTO 同口径）；
 //! * 北向（交易所 -> trading-service）：[`NorthMessage`]，
 //!   `type=register` 注册 REST 基址，`type=order_event` 推送订单回报；
 //! * 交易所 REST（trading-service -> 交易所）：[`RestPlaceOrder`] /
@@ -106,6 +108,12 @@ pub struct SouthCommand {
     /// get_positions 过滤：0=仅活跃、1=已平仓、不传=全部（与 REST 一致）。
     #[serde(default)]
     pub deleted: Option<i64>,
+    /// get_orders 分页：页码（>=1，缺省 1；0 非法）。其余命令忽略。
+    #[serde(default)]
+    pub page: Option<usize>,
+    /// get_orders 分页：每页条数（缺省 100、上限 500 钳制；0 非法）。其余命令忽略。
+    #[serde(default)]
+    pub page_size: Option<usize>,
 
     // —— create_rule 专用（place_order 等命令忽略；全部可选，服务层按 rule_type 校验）——
     /// 规则类型：new（开仓）/ risk（风控）。缺省 risk。
@@ -691,6 +699,24 @@ mod tests {
         let cmd: SouthCommand = serde_json::from_str(raw).unwrap();
         assert!(!cmd.reduce_only);
         assert_eq!(cmd.position_id, None);
+    }
+
+    #[test]
+    fn get_orders_page_params_are_optional_and_backward_compatible() {
+        // 旧报文（无 page/page_size）照常解析，两字段缺省 None（向后兼容）。
+        let old: SouthCommand = serde_json::from_str(
+            r#"{"option":"get_order","exchange":"binance","account":"alice","client_order_id":"0xabc"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.page, None);
+        assert_eq!(old.page_size, None);
+        // get_orders 新字段可解析。
+        let new: SouthCommand = serde_json::from_str(
+            r#"{"option":"get_orders","exchange":"binance","account":"alice","page":2,"page_size":100}"#,
+        )
+        .unwrap();
+        assert_eq!(new.page, Some(2));
+        assert_eq!(new.page_size, Some(100));
     }
 
     #[test]
