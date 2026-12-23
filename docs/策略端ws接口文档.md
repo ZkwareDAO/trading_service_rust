@@ -34,7 +34,7 @@
 ### 2.1 连接 URL
 
 ```
-ws://<south-addr>/ws?strategy_name=<策略名>&nonce=<32hex>&signature=<64hex>
+ws://<south-addr>/ws?strategy_name=<策略名>&nonce=<32hex>&signature=<64hex>[&role=observer]
 ```
 
 | Query 参数      | 必填 | 说明                                                                 |
@@ -42,6 +42,7 @@ ws://<south-addr>/ws?strategy_name=<策略名>&nonce=<32hex>&signature=<64hex>
 | `strategy_name` | 是   | 策略身份，同时是回报路由键；非空。也兼容旧参数名 `strategy`。        |
 | `nonce`         | 是   | 客户端**每次连接随机生成**的一次性随机数，128-bit 的 32 位小写 hex。 |
 | `signature`     | 是   | HMAC 签名，64 位小写 hex，算法见下。                                 |
+| `role`          | 否   | 连接角色：省略或 `strategy` = 在线策略连接（默认，行为不变）；`observer` = 只读观测连接；其他值（含空值）升级前统一 401。**不参与签名**，见 2.2 / 2.6。 |
 
 ### 2.2 签名算法
 
@@ -57,6 +58,10 @@ signature = hex_lower( HMAC_SHA256( key = SECRET_KEY,
   任一失败统一返回 HTTP **401 `unauthorized`**（不区分原因、不回显策略名/签名），握手无法完成。
 - **nonce 防重放**：同一 nonce 在 **5 分钟 TTL** 内只能使用一次，重复即拒（长度不足 32 hex 也拒）。
   因此**每次重连都必须重新随机生成 nonce 并重新签名**。
+- **`role` 不入签名**：签名消息始终只有 `strategy_name || nonce`，加 `role` 不改变 HMAC 计算，既有客户端零改动。
+  共享密钥下 `role` 只能收窄权限（`observer` 是只读子集，不能提权），恶意改成 `observer` 只会更受限；
+  若改签名口径反而破坏存量客户端，且单一共享密钥下也提供不了更强隔离（独立 observer 密钥/连接上限另开需求）。
+- `role` 同样在升级前校验：非法值统一 401，且不消耗 nonce。
 
 ### 2.3 连接示例（Python）
 
@@ -102,13 +107,62 @@ asyncio.run(main())
 
 服务端以 `--south-dev-insecure` 启动时，连接只需带 `strategy_name`，可省略 `nonce`/`signature`
 （参考客户端加 `--insecure`）。**该模式不验签，严禁用于生产**，服务端启动时会显著告警。
+旁路同样按 `role` 分流：省略/`strategy` 为在线策略，`observer` 为只读观测，其他值仍 401。
 
 ### 2.5 连接生命周期与重连
 
-- 同名策略的**新连接会覆盖旧连接**；旧连接随后被读循环关闭并按令牌摘除，不会误删新连接。
+- 同名策略的**新在线策略连接会覆盖旧在线连接**；旧连接随后被读循环关闭并按令牌摘除，不会误删新连接。
+- 同一 `strategy_name` 可同时存在 **1 条在线策略连接 + 任意条 observer 连接**：observer 不注册 `StrategyHub`，
+  不覆盖在线连接、不接收推送，其退出也不影响在线策略（见 2.6）。
 - 断线期间该策略的回报会被**丢弃**（服务端只在连接存活时写帧）。重连后不会补推历史事件，
   需要时改用管理 REST（`GET /api/v1/orders?client_order_id=…`、`GET /api/v1/positions`）对账。
 - 重连请重新走一遍 2.1/2.2（新 nonce + 新签名）。
+
+### 2.6 只读观测连接（observer）
+
+在 2.1 的握手 URL 追加 `&role=observer`（`role` 不入签名），供监控/看板等只读消费端接入：
+
+- **隔离**：observer 不注册 `StrategyHub`，不覆盖同名的在线策略连接，也不接收 `ack`/`order_event`/
+  `kline_1m_batch` 等推送；同策略名可并存 1 条在线策略 + 多条 observer（进程内不设上限，部署层自行限流）。
+- **可用命令（仅 4 个只读查询）**：`get_order`、`get_orders`、`get_positions`、`get_klines`。
+  应答（`order`/`orders`/`positions`/`kline_history`/`error`）**直连回发起命令的那条 observer 连接**，不经 hub、在线策略不可见。
+- **禁止命令**：`place_order`/`place`、`cancel_order`/`cancel`、`create_rule`/`create_watch_rule`、
+  `subscribe_kline`/`subscribe_klines`、`unsubscribe_kline`/`unsubscribe_klines`，以及任何未知 option。
+  一律直连回 `error` 帧（``只读观测连接不支持命令 `<option>` ``），无任何状态变更/交易所调用。
+- **退出语义**：observer 断开只结束自身连接循环，不调 `unregister`、不断开在线策略的 K 线订阅；在线策略断开时仍按其自身规则清理。
+- **数据作用域**：仍按握手绑定的 `strategy_name`（如 `get_order`/`get_orders` 仅返回该策略的单），不扩大权限。
+- **坏报文**：非法 JSON 直连回 `error`（`报文解析失败: …`），连接保持。
+
+示例（Python，只读查询）：
+
+```python
+import asyncio, hmac, hashlib, secrets, json
+import websockets
+
+SOUTH = "ws://127.0.0.1:9100/ws"
+SECRET = open("data/south.key").read().strip()
+STRATEGY = "test_strategy"
+
+def observer_url() -> str:
+    nonce = secrets.token_hex(16)                 # 32 hex
+    signature = hmac.new(
+        SECRET.encode(),
+        (STRATEGY + nonce).encode(),             # role 不入签名
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{SOUTH}?strategy_name={STRATEGY}&nonce={nonce}&signature={signature}&role=observer"
+
+async def main():
+    async with websockets.connect(observer_url()) as ws:
+        await ws.send(json.dumps({
+            "option": "get_orders",
+            "exchange": "binance",
+            "account": "test_binance",
+        }))
+        print("<<", await ws.recv())             # 只回本 observer 连接
+
+asyncio.run(main())
+```
 
 ---
 
@@ -125,19 +179,19 @@ asyncio.run(main())
 > **身份不采信报文体**：即使在对象里填了 `strategy_name`/`strategy`，服务端也只以**握手绑定**的身份为准，
 > 命令无需、也不应依赖在体里重复传策略名。
 
-`option` 取值（别名在括号内）：
+`option` 取值（别名在括号内；`observer` 列标 `可用` 者仅只读观测连接可发，其余一律直连回 error，见 2.6）：
 
-| option         | 别名                          | 用途                       |
-| -------------- | ----------------------------- | -------------------------- |
-| `place_order`  | `place`                       | 下单（开仓）               |
-| `cancel_order` | `cancel`                      | 撤销订单                   |
-| `get_order`    | —                             | 查询单笔订单（活动/终态/历史）|
-| `get_orders`   | —                             | 查询未成交委托列表（按账户枚举，分页）|
-| `get_positions` | —                            | 查询**本地**持仓（不调交易所）|
-| `create_rule`  | `create_watch_rule`           | 创建盯盘/风控规则（含平仓）|
-| `subscribe_kline` | `subscribe_klines`         | 订阅 1 分钟 K线推送（`kline_1m_batch`），见第 10 节 |
-| `unsubscribe_kline` | `unsubscribe_klines`     | 退订 1 分钟 K线，见第 10 节 |
-| `get_klines` | — | 查询本地历史 1 分钟 K线（应答 `kline_history` 帧），见 10.4 |
+| option         | 别名                          | 用途                       | observer |
+| -------------- | ----------------------------- | -------------------------- | -------- |
+| `place_order`  | `place`                       | 下单（开仓）               | 禁止 |
+| `cancel_order` | `cancel`                      | 撤销订单                   | 禁止 |
+| `get_order`    | —                             | 查询单笔订单（活动/终态/历史）| 可用 |
+| `get_orders`   | —                             | 查询未成交委托列表（按账户枚举，分页）| 可用 |
+| `get_positions` | —                            | 查询**本地**持仓（不调交易所）| 可用 |
+| `create_rule`  | `create_watch_rule`           | 创建盯盘/风控规则（含平仓）| 禁止 |
+| `subscribe_kline` | `subscribe_klines`         | 订阅 1 分钟 K线推送（`kline_1m_batch`），见第 10 节 | 禁止 |
+| `unsubscribe_kline` | `unsubscribe_klines`     | 退订 1 分钟 K线，见第 10 节 | 禁止 |
+| `get_klines` | — | 查询本地历史 1 分钟 K线（应答 `kline_history` 帧），见 10.4 | 可用 |
 
 ### 3.2 数据格式
 
@@ -945,7 +999,7 @@ Binance 同信封、同 12 个公共字段，差异只在 bar 根平铺的 extra
 
 1. **握手 401**：检查密钥是否与服务端 `data/south.key` 一致、nonce 是否 32hex、拼接顺序是否为 `strategy_name||nonce`、nonce 是否在 5 分钟内被复用。
 2. **解析失败**：报文不是合法 `SouthCommand` JSON 时回 `error`（`报文解析失败: …`），连接保持，可继续发命令。
-3. **未知 option**：回 `error`（`未知命令 …`）。
+3. **未知 option**：回 `error`（`未知命令 …`）；`observer` 连接对写/订阅/未知 option 一律直连回 `error`（``只读观测连接不支持命令 `<option>` ``），无副作用。
 4. **断线**：指数退避重连，**每次用新 nonce 重新签名**；断线期间回报不补推，必要时用 REST 对账。
 5. **关联命令与回报**：下单必带唯一 `signal_id`（一个信号一笔单，重复 signal_id 被静默忽略、无回调，切勿据此重发同一 id）；如需自行掌控订单幂等键可另带合法 `client_order_id`（`0x`+32hex），否则记录服务端在 `ack/NEW` 中返回的值。
    - 金额下单：不给 `quantity` 改给 `order_cash`；现金口径市价单依赖行情就绪，换算失败会收到 REJECTED，可稍后重试。
