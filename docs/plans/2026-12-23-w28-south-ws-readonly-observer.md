@@ -37,7 +37,7 @@
 | 3 | 只读端点可用；无下单/撤单出口 | 4 只读白名单直连；写/订阅/未知 error |
 | 4 | 兼容；文档；fmt/build/clippy/test；CRG；ECC；证据≤4KB | 无 role 原路径；两 docs；WSL 门禁；`.work/` |
 | 5 | 红线：不读写交易所/链上、凭证、不部署、不合流 main | 仅本地只读；无密钥；未部署未合流 |
-| 6 | L2 独立复核 | 待开发-test |
+| 6 | L2 独立复核 | 通过（0C/0M/2m） |
 
 ## 验证命令
 
@@ -54,7 +54,7 @@
 
 - 交付（`feat/w28-south-ws-observer`）：`e91062b` 5 文件 +843/−80（service.rs +150/−42、south.rs +209/−21、south_ws.rs +400/−2、连接.md +15、ws接口文档.md +69/−15；4 新集成+2 单测）；plan 回写本提交。
 - 改动：south.rs `role` 前置校验+observer 分流（不注册/零清理）；service.rs `ReplyRoute` 直连只读 4 handler/`dispatch_observer` 白名单；两 docs 补 role/observer/威胁模型。
-- 验收：#1 并存+8 并发：observer 不入 hub、ack 仅在线、查询仅本人；#2 observer 退出保留在线 hub+ctp 订阅、在线退出归零（单测+集成）；#3 4 读直连可用，写/订阅/别名/未知 error 且订单/规则/kline 无副作用；#4 无 role 严格/dev 回归、两 docs、WSL 门禁 exit0、CRG update/detect exit0、audit 存量 15+7、Cargo.lock 0 diff；#5 未读写交易所/凭证、未部署未合流；#6 待 L2。
+- 验收：#1 并存+8 并发：不入 hub、ack 仅在线、查询仅本人；#2 observer 退出保留在线 hub+ctp 订阅、在线退出归零；#3 4 读直连可用，写/订阅/未知 error 且订单/规则/kline 无副作用；#4 无 role dev 回归、两 docs、WSL 门禁 exit0、CRG update/detect exit0、audit 存量 15+7、Cargo.lock 0 diff；#5 未读写交易所/凭证、未部署未合流；#6 L2 通过（0C/0M/2m）（报告 r2c W28-复核-2026-12-23.md）。
 - 门禁（e91062b）：fmt/build/clippy/test 全 exit0；south_ws 6 passed、south::tests 2 passed、余套件 0 failed；audit exit1=存量 15 vuln+7 allowed；`--all-features` 不跑。
 - 证据：`.work/`（w28-evidence.md、w28-verify.log、w28-audit.log、w28-tdd-red.log、w28-crg.log，不提交）。
 - 注：`guard_count()` 是 attach 凭证不随客户端断开变化，改用 `source_for()`/registry+`hub.send()`；`cargo-audit` 需 `audit` 子命令（`0.23.0` 是版本）。
