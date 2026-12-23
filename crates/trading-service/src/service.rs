@@ -15,10 +15,18 @@ use trading_models::{
 };
 
 use crate::api::filters::OrderQuery;
+use crate::hub::ClientSink;
 use crate::rules::{build_rule, RuleCreateInput};
 
 use crate::state::AppState;
 use trading_exchange::api::{OrderRef, PlaceErrorKind, PlaceOrderRequest};
+
+/// 南向应答出口：在线策略按身份路由到 StrategyHub；只读 observer 直连本人连接。
+#[derive(Clone)]
+pub(crate) enum ReplyRoute {
+    Hub,
+    Direct(ClientSink),
+}
 
 /// 选定客户单号：客户端提供且合法（`0x`+32hex）则沿用（压测/幂等配对用），否则服务端生成。
 fn choose_client_order_id(provided: Option<&str>) -> String {
@@ -503,7 +511,7 @@ where
     let Some(strategy) = callback.strategy() else {
         return;
     };
-    send_event(state, strategy, &build(strategy)).await;
+    send_event(state, strategy, &ReplyRoute::Hub, &build(strategy)).await;
 }
 
 // =====================================================================
@@ -617,20 +625,46 @@ fn instrument_type_of(raw: Option<&str>) -> InstrumentType {
 
 /// 分发一条已通过连接层解析的南向命令。`strategy` 为该连接绑定的策略身份。
 pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
+    let route = ReplyRoute::Hub;
     match cmd.option_kind().as_str() {
         "place_order" | "place" => place_order(state, strategy, cmd).await,
         "cancel_order" | "cancel" => cancel_order(state, strategy, cmd).await,
-        "get_positions" => get_positions(state, strategy, cmd).await,
-        "get_order" => get_order(state, strategy, cmd).await,
-        "get_orders" => get_orders(state, strategy, cmd).await,
-        "get_klines" => get_klines(state, strategy, cmd).await,
+        "get_positions" => get_positions(state, strategy, cmd, &route).await,
+        "get_order" => get_order(state, strategy, cmd, &route).await,
+        "get_orders" => get_orders(state, strategy, cmd, &route).await,
+        "get_klines" => get_klines(state, strategy, cmd, &route).await,
         "create_rule" | "create_watch_rule" => create_rule(state, strategy, cmd).await,
         "subscribe_kline" | "subscribe_klines" => subscribe_kline(state, strategy, cmd).await,
         "unsubscribe_kline" | "unsubscribe_klines" => unsubscribe_kline(state, strategy, cmd).await,
         other => {
             warn!(option = %other, "unknown south command");
             let ev = ClientEvent::error(format!("未知命令 `{other}`"), Some(strategy.clone()));
-            send_event(&state, &strategy, &ev).await;
+            send_event(&state, &strategy, &route, &ev).await;
+        }
+    }
+}
+
+/// 分发一条只读观测连接（observer）的命令：仅放行只读查询，应答直连发起命令的
+/// observer 连接；写/订阅/未知命令一律直连回 error 帧，无任何状态副作用。
+pub async fn dispatch_observer(
+    state: AppState,
+    strategy: String,
+    sink: ClientSink,
+    cmd: SouthCommand,
+) {
+    let route = ReplyRoute::Direct(sink);
+    match cmd.option_kind().as_str() {
+        "get_order" => get_order(state, strategy, cmd, &route).await,
+        "get_orders" => get_orders(state, strategy, cmd, &route).await,
+        "get_positions" => get_positions(state, strategy, cmd, &route).await,
+        "get_klines" => get_klines(state, strategy, cmd, &route).await,
+        other => {
+            warn!(strategy = %strategy, option = %other, "observer command rejected");
+            let ev = ClientEvent::error(
+                format!("只读观测连接不支持命令 `{other}`"),
+                Some(strategy.clone()),
+            );
+            send_event(&state, &strategy, &route, &ev).await;
         }
     }
 }
@@ -657,6 +691,7 @@ async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
         send_event(
             &state,
             &strategy,
+            &ReplyRoute::Hub,
             &ClientEvent::error(err, Some(strategy.clone())),
         )
         .await;
@@ -668,6 +703,7 @@ async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
         send_event(
             &state,
             &strategy,
+            &ReplyRoute::Hub,
             &ClientEvent::error(
                 "subscribe_kline 需要 symbols[] 或 symbol",
                 Some(strategy.clone()),
@@ -693,6 +729,7 @@ async fn subscribe_kline(state: AppState, strategy: String, cmd: SouthCommand) {
     send_event(
         &state,
         &strategy,
+        &ReplyRoute::Hub,
         &ClientEvent::ack(msg, Some(strategy.clone())),
     )
     .await;
@@ -704,6 +741,7 @@ async fn unsubscribe_kline(state: AppState, strategy: String, cmd: SouthCommand)
         send_event(
             &state,
             &strategy,
+            &ReplyRoute::Hub,
             &ClientEvent::error(err, Some(strategy.clone())),
         )
         .await;
@@ -722,6 +760,7 @@ async fn unsubscribe_kline(state: AppState, strategy: String, cmd: SouthCommand)
     send_event(
         &state,
         &strategy,
+        &ReplyRoute::Hub,
         &ClientEvent::ack(msg, Some(strategy.clone())),
     )
     .await;
@@ -751,16 +790,46 @@ async fn place_order(state: AppState, strategy: String, cmd: SouthCommand) {
     // —— WS 专属前置（dispatch 契约不变）：缺字段直接 REJECTED 回调 ——
     let exchange = match cmd.exchange() {
         Some(e) => e.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 exchange").await,
+        None => {
+            return reject(
+                &state,
+                &strategy,
+                &ReplyRoute::Hub,
+                None,
+                None,
+                "缺少 exchange",
+            )
+            .await
+        }
     };
     let account = cmd.account.clone().unwrap_or_else(|| "default".to_string());
     let instrument = match cmd.instrument() {
         Some(s) => s.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 instrument/symbol").await,
+        None => {
+            return reject(
+                &state,
+                &strategy,
+                &ReplyRoute::Hub,
+                None,
+                None,
+                "缺少 instrument/symbol",
+            )
+            .await
+        }
     };
     let side: Side = match cmd.side() {
         Some(s) => s,
-        None => return reject(&state, &strategy, None, None, "side 非法（long/short）").await,
+        None => {
+            return reject(
+                &state,
+                &strategy,
+                &ReplyRoute::Hub,
+                None,
+                None,
+                "side 非法（long/short）",
+            )
+            .await
+        }
     };
     let order_type: OrderType = cmd.order_type();
     let instrument_type = instrument_type_of(cmd.instrument_type.as_deref());
@@ -775,7 +844,17 @@ async fn place_order(state: AppState, strategy: String, cmd: SouthCommand) {
         .filter(|s| !s.is_empty())
     {
         Some(s) => s.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 signal_id").await,
+        None => {
+            return reject(
+                &state,
+                &strategy,
+                &ReplyRoute::Hub,
+                None,
+                None,
+                "缺少 signal_id",
+            )
+            .await
+        }
     };
     if orders.get_active_by_signal(&strategy, &signal_id).is_some() {
         warn!(%signal_id, strategy = %strategy, "duplicate in-flight signal_id, command ignored");
@@ -811,6 +890,7 @@ async fn place_order(state: AppState, strategy: String, cmd: SouthCommand) {
             reject(
                 &state,
                 &strategy,
+                &ReplyRoute::Hub,
                 reason.client_order_id.as_deref(),
                 Some(&signal_id),
                 &reason.message,
@@ -995,7 +1075,7 @@ async fn create_rule(state: AppState, strategy: String, cmd: SouthCommand) {
                 format!("规则创建成功（{} {}）", type_wire, stored.condition_name()),
                 Some(strategy.clone()),
             );
-            send_event(&state, &strategy, &ev).await;
+            send_event(&state, &strategy, &ReplyRoute::Hub, &ev).await;
         }
         Err(e) => rule_error(&state, &strategy, &format!("规则落库失败: {e}")).await,
     }
@@ -1005,7 +1085,7 @@ async fn create_rule(state: AppState, strategy: String, cmd: SouthCommand) {
 async fn rule_error(state: &AppState, strategy: &str, msg: &str) {
     warn!(strategy = %strategy, msg, "create_rule rejected");
     let ev = ClientEvent::error(msg.to_string(), Some(strategy.to_string()));
-    send_event(state, strategy, &ev).await;
+    send_event(state, strategy, &ReplyRoute::Hub, &ev).await;
 }
 
 /// get_order：查询单笔订单，返回与下单回报同形的快照。
@@ -1014,10 +1094,10 @@ async fn rule_error(state: &AppState, strategy: &str, msg: &str) {
 /// 业务查询（活动内存 → 当日 tombstone → 历史归档 CSV）统一走
 /// `crate::order_query::query_orders`，与 REST `GET /orders` 共用；本函数只做
 /// WS 入参校验与应答封装。
-async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
+async fn get_order(state: AppState, strategy: String, cmd: SouthCommand, route: &ReplyRoute) {
     let exchange = match cmd.exchange() {
         Some(e) => e.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 exchange").await,
+        None => return reject(&state, &strategy, route, None, None, "缺少 exchange").await,
     };
     let account = match cmd
         .account
@@ -1026,7 +1106,7 @@ async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
         .filter(|s| !s.is_empty())
     {
         Some(a) => a.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 account").await,
+        None => return reject(&state, &strategy, route, None, None, "缺少 account").await,
     };
     let cid = cmd
         .client_order_id
@@ -1046,6 +1126,7 @@ async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
         return reject(
             &state,
             &strategy,
+            route,
             cid.as_deref(),
             None,
             "缺少 client_order_id 或 signal_id",
@@ -1065,15 +1146,15 @@ async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
     };
     let order = match crate::order_query::query_orders(&state, q).await {
         // core 报错（账户/所无法解析）→ 带回错误原因。
-        Err(e) => return reject(&state, &strategy, None, None, &e.0).await,
+        Err(e) => return reject(&state, &strategy, route, None, None, &e.0).await,
         Ok(rows) => rows.into_iter().next(),
     };
     let Some(order) = order else {
-        return reject(&state, &strategy, None, None, "订单不存在").await;
+        return reject(&state, &strategy, route, None, None, "订单不存在").await;
     };
 
     let ev = ClientEvent::order_snapshot("order", order.status.wire(), &order);
-    send_event(&state, &strategy, &ev).await;
+    send_event(&state, &strategy, route, &ev).await;
 }
 
 /// get_orders：按 exchange+account 枚举未成交委托（固定 NEW+PARTIAL），分页返回。
@@ -1081,10 +1162,10 @@ async fn get_order(state: AppState, strategy: String, cmd: SouthCommand) {
 /// 只读本地订单 store（含当日 tombstone），复用 [`crate::order_query::query_orders`]，
 /// 不调交易所 API、无下单/撤单出口。作用域为握手策略身份（与 get_order 同口径）。
 /// 元素字段复用 REST [`crate::api::dto::order::OrderDTO`]；空结果回空 `orders:[]`（非错误）。
-async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
+async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand, route: &ReplyRoute) {
     let exchange = match cmd.exchange() {
         Some(e) => e.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 exchange").await,
+        None => return reject(&state, &strategy, route, None, None, "缺少 exchange").await,
     };
     let account = match cmd
         .account
@@ -1093,7 +1174,7 @@ async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
         .filter(|s| !s.is_empty())
     {
         Some(a) => a.to_string(),
-        None => return reject(&state, &strategy, None, None, "缺少 account").await,
+        None => return reject(&state, &strategy, route, None, None, "缺少 account").await,
     };
 
     // 分页沿用 REST 工具的 0 校验与 500 钳制；缺省每页 100（规格假设，page 缺省 1）。
@@ -1102,7 +1183,7 @@ async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
             Ok(p) => p,
             Err(e) => {
                 let ev = ClientEvent::error(e.message, Some(strategy.clone()));
-                return send_event(&state, &strategy, &ev).await;
+                return send_event(&state, &strategy, route, &ev).await;
             }
         };
 
@@ -1121,7 +1202,7 @@ async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
         // 账户/所无法解析、参数非法：统一回 error 帧（WS 不细分错误码）。
         Err(e) => {
             let ev = ClientEvent::error(e.0, Some(strategy.clone()));
-            return send_event(&state, &strategy, &ev).await;
+            return send_event(&state, &strategy, route, &ev).await;
         }
     };
 
@@ -1139,7 +1220,7 @@ async fn get_orders(state: AppState, strategy: String, cmd: SouthCommand) {
         "page": params.page,
         "page_size": params.page_size,
     });
-    send_value(&state, &strategy, &frame).await;
+    send_value(&state, &strategy, route, &frame).await;
 }
 
 async fn cancel_order(state: AppState, strategy: String, cmd: SouthCommand) {
@@ -1160,6 +1241,7 @@ async fn cancel_order(state: AppState, strategy: String, cmd: SouthCommand) {
             reject(
                 &state,
                 &strategy,
+                &ReplyRoute::Hub,
                 reason.client_order_id.as_deref(),
                 None,
                 &reason.message,
@@ -1167,7 +1249,15 @@ async fn cancel_order(state: AppState, strategy: String, cmd: SouthCommand) {
             .await;
         }
         Err(CancelCoreError::NotFound(cid)) => {
-            reject(&state, &strategy, Some(&cid), None, "订单不存在").await;
+            reject(
+                &state,
+                &strategy,
+                &ReplyRoute::Hub,
+                Some(&cid),
+                None,
+                "订单不存在",
+            )
+            .await;
         }
     }
 }
@@ -1175,7 +1265,7 @@ async fn cancel_order(state: AppState, strategy: String, cmd: SouthCommand) {
 /// WS 获取仓位：**只读本地仓位表**（不调交易所 API），与 REST `GET /positions`
 /// 走同一个 [`crate::position_query::query_positions`]。参数全部可选——传了筛选、
 /// 不传不处理；返回元素字段与 REST `PositionDTO` 完全一致，仅外层帧封装不同。
-async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand) {
+async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand, route: &ReplyRoute) {
     // SouthCommand -> 中性 PositionQuery（不传的字段保持 None=不筛选）。
     // account 是账户名；先取借用/拷贝字段、最后再 move 它，避免部分移动后再借用。
     let query = crate::api::filters::PositionQuery {
@@ -1197,7 +1287,7 @@ async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand) {
         // 账户/所无法解析、参数非法：统一回 error 帧（WS 不细分错误码）。
         Err(e) => {
             let ev = ClientEvent::error(e.message().to_string(), Some(strategy.clone()));
-            return send_event(&state, &strategy, &ev).await;
+            return send_event(&state, &strategy, route, &ev).await;
         }
     };
 
@@ -1213,16 +1303,16 @@ async fn get_positions(state: AppState, strategy: String, cmd: SouthCommand) {
         "status": "OK",
         "positions": dtos,
     });
-    send_value(&state, &strategy, &frame).await;
+    send_value(&state, &strategy, route, &frame).await;
 }
 
 /// get_klines：只读本地（内存保留窗 + 归档 CSV），应答自定义 `kline_history` 帧。
 /// 不调交易所（三家现场回补是后续 P4）；非法参数/未知所回 error，无数据回空数组。
-async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
+async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand, route: &ReplyRoute) {
     // 复用 K线命令公共校验（exchange 必填且四所白名单、interval 仅 1m）。
     if let Some(err) = validate_kline(&state, &cmd) {
         let ev = ClientEvent::error(err, Some(strategy.clone()));
-        return send_event(&state, &strategy, &ev).await;
+        return send_event(&state, &strategy, route, &ev).await;
     }
     let exchange = cmd.exchange().unwrap_or_default().to_string();
     let Some(symbol) = cmd.instrument() else {
@@ -1230,7 +1320,7 @@ async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
             "get_klines 需要 symbol（或 instrument）".to_string(),
             Some(strategy.clone()),
         );
-        return send_event(&state, &strategy, &ev).await;
+        return send_event(&state, &strategy, route, &ev).await;
     };
     // 区间非法（start≥end）：回 error。
     if let (Some(s), Some(e)) = (cmd.start_time, cmd.end_time) {
@@ -1239,7 +1329,7 @@ async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
                 format!("get_klines 非法区间：start_time({s}) 必须 < end_time({e})"),
                 Some(strategy.clone()),
             );
-            return send_event(&state, &strategy, &ev).await;
+            return send_event(&state, &strategy, route, &ev).await;
         }
     }
 
@@ -1252,7 +1342,7 @@ async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
         Err(e) => {
             // 冷读 IO 异常等：WS 不细分错误码，回 error 帧。
             let ev = ClientEvent::error(format!("get_klines 失败：{e}"), Some(strategy.clone()));
-            return send_event(&state, &strategy, &ev).await;
+            return send_event(&state, &strategy, route, &ev).await;
         }
     };
 
@@ -1274,12 +1364,13 @@ async fn get_klines(state: AppState, strategy: String, cmd: SouthCommand) {
         "has_more": page.has_more,
         "klines": klines,
     });
-    send_value(&state, &strategy, &frame).await;
+    send_value(&state, &strategy, route, &frame).await;
 }
 
 async fn reject(
     state: &AppState,
     strategy: &str,
+    route: &ReplyRoute,
     client_order_id: Option<&str>,
     signal_id: Option<&str>,
     msg: &str,
@@ -1289,7 +1380,7 @@ async fn reject(
     ev.client_order_id = client_order_id.map(str::to_string);
     // 回传 signal_id，便于策略侧把被拒回报关联回原信号。
     ev.signal_id = signal_id.map(str::to_string);
-    send_event(state, strategy, &ev).await;
+    send_event(state, strategy, route, &ev).await;
 }
 
 fn with_cid(mut ev: ClientEvent, cid: &str) -> ClientEvent {
@@ -1298,7 +1389,7 @@ fn with_cid(mut ev: ClientEvent, cid: &str) -> ClientEvent {
 }
 
 /// 序列化事件并路由到策略连接；无连接时仅记录（策略可能已断线）。
-async fn send_event(state: &AppState, strategy: &str, ev: &ClientEvent) {
+async fn send_event(state: &AppState, strategy: &str, route: &ReplyRoute, ev: &ClientEvent) {
     let value = match serde_json::to_value(ev) {
         Ok(v) => v,
         Err(e) => {
@@ -1306,15 +1397,32 @@ async fn send_event(state: &AppState, strategy: &str, ev: &ClientEvent) {
             return;
         }
     };
-    send_value(state, strategy, &value).await
+    send_value(state, strategy, route, &value).await
 }
 
 /// 把已构造好的 JSON 帧路由到策略连接（positions 等非 ClientEvent 强类型帧复用）。
-async fn send_value(state: &AppState, strategy: &str, value: &serde_json::Value) {
-    if !state.hub.send(strategy, value).await {
-        warn!(strategy = %strategy, event = ?value, "no live strategy connection, event dropped");
-    } else {
-        info!(strategy = %strategy, event = ?value, "callback sent to strategy");
+async fn send_value(
+    state: &AppState,
+    strategy: &str,
+    route: &ReplyRoute,
+    value: &serde_json::Value,
+) {
+    match route {
+        ReplyRoute::Hub => {
+            if !state.hub.send(strategy, value).await {
+                warn!(strategy = %strategy, event = ?value, "no live strategy connection, event dropped");
+            } else {
+                info!(strategy = %strategy, event = ?value, "callback sent to strategy");
+            }
+        }
+        ReplyRoute::Direct(sink) => {
+            let text = value.to_string();
+            if let Err(e) = sink.send_text(text).await {
+                warn!(strategy = %strategy, error = %e, "observer direct reply failed");
+            } else {
+                info!(strategy = %strategy, event = ?value, "observer reply sent");
+            }
+        }
     }
 }
 
