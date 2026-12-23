@@ -228,7 +228,8 @@ where
     let mut ordered = rows;
     // id 倒序（最新创建在前）；sort_by_key 稳定，行为确定。
     ordered.sort_by_key(|r| std::cmp::Reverse(id_of(r)));
-    let start = (params.page - 1) * params.page_size;
+    // saturating_mul：超大 page 时避免 debug 溢出 panic，溢出处退化为空页（正常范围不变）。
+    let start = (params.page - 1).saturating_mul(params.page_size);
     if start >= total {
         return (Vec::new(), total);
     }

@@ -2330,6 +2330,58 @@ mod tests {
         assert!(!unknown_account["message"].as_str().unwrap().is_empty());
     }
 
+    /// page 越界（total=1、page=2）：回空 orders 且 total 仍为全量（非错误）。
+    #[tokio::test]
+    async fn get_orders_page_out_of_range_returns_empty() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let acct_id = app
+            .state
+            .resolve_trading_account("binance", "alice")
+            .unwrap()
+            .id;
+        app.state
+            .store
+            .order_repo()
+            .unwrap()
+            .insert(order_with_status(
+                acct_id,
+                "0x0000000000000000000000000000f101",
+                "s1",
+                OrderStatus::New,
+                false,
+            ))
+            .unwrap();
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(
+            &mut ws,
+            r#""exchange":"binance","account":"alice","page":2"#,
+        )
+        .await;
+        assert_eq!(v["type"], "orders");
+        assert_eq!(v["total"], 1);
+        assert!(v["orders"].as_array().unwrap().is_empty());
+    }
+
+    /// 未知交易所：不 panic，回 error 帧，message 带原因（未知/无法解析）。
+    #[tokio::test]
+    async fn get_orders_unknown_exchange_errors() {
+        let app = crate::api::test_support::app_with_accounts(
+            "1,alice,binance,\"{\"\"api_key\"\":\"\"K\"\",\"\"api_secret\"\":\"\"s\"\"}\",0,0,0\n",
+        )
+        .await;
+        let url = crate::api::test_support::serve_south_ws(&app.state).await;
+        let mut ws = connect_south(&url, "s1").await;
+
+        let v = send_get_orders(&mut ws, r#""exchange":"bogus","account":"alice""#).await;
+        assert_eq!(v["type"], "error");
+        assert!(v["message"].as_str().unwrap().contains("未知"));
+    }
+
     // ---- get_positions：南向 WS 查本地仓位（不调交易所 API / 过滤 / 完整字段 / 空）----
 
     /// 发一条 get_positions 命令并读回一帧应答（body 为 JSON 片段，可空）。
