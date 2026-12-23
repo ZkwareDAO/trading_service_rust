@@ -62,5 +62,5 @@
 - 收口 m1–m3（4f982a8）：envelope.rs:231 `(page-1).saturating_mul(page_size)` 防 debug 溢出（正常范围不变）｜接口文档 §3.3 type 补 `order`｜get_orders 新增 page 越界（orders 空、total 保留）与未知所 error 2 用例。
 - 门禁（4f982a8 实跑）：fmt 0；test 0（36 suites、0 failed、含 2 新用例）；clippy `--all-targets -D warnings` 0；audit(Windows) 存量 15+7 allowed 无新增；`--all-features` 不可跑（ctp2rs 缺 CTP 库）。
 - CRG：build 316/8012、update 8023/79412、detect_changes 3 文件/14 符号/0 removed（对齐 2e259c3）。
-- L2：2e259c3 除 #4 全通过（0C/0M/4m）→ f661aca 闭环 #4；R1（f661aca→cca97a4）通过；m1–m3 待小增量复核。报告 `r2c/2026-12-23/W24-复核-2026-12-23.md@b4a4345`；m4 tombstone 交 W22。
+- L2：2e259c3 除 #4 全通过（0C/0M/4m）→ f661aca 闭环 #4；R1（f661aca→cca97a4）通过；R2（4f982a8）通过（1527 passed/0 failed/4 ignored）。报告 `r2c/2026-12-23/W24-复核-2026-12-23.md`（R1@b4a4345、R2@f2e93ee）；m4 tombstone 交 W22。
 - 证据：`D:/orcaworkspaces/trading_service_rust/W24-get_orders-worker/.work/`（evidence.md、audit*.log）。
