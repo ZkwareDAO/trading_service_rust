@@ -57,11 +57,11 @@
 
 ## 修订（2026-12-23）
 
-- dev：`feat/w24-get-orders-endpoint`：功能 `2e259c3`（5 文件 +544/−4；protocol 28 / strategy-client 3 / service 403 含 8 用例 / docs×2 114）；存量 lint 清理 `f661aca`（7 文件 +16/−11，行为不变，组长 A+ 裁定）；plan `756b738`→`f17dd86`→本文件。
-- 8 处存量 lint（f661aca，均未改公共接口/语义）：
+- dev：`feat/w24-get-orders-endpoint`：功能 `2e259c3`（5 文件 +544/−4；protocol 28 / strategy-client 3 / service 403 含 8 用例 / docs×2 114）；存量 lint 清理 `f661aca`（7 文件 +16/−11，行为不变）。
+- 8 处存量 lint（f661aca，未改接口/语义）：
   - exchange/polymarket：pricing.rs:85 dead_code→allow+注释｜venue.rs:323/333 dead_code→allow×2｜auth.rs:166 needless_question_mark→去 Ok(?)｜services.rs:114 dead_code→allow（测试桩）｜codec.rs:169 needless_borrows→删借用
   - service：notify/poly_expiry.rs:859 type_complexity→type 别名｜bin/xili-exchange.rs:459/480 let-else→? 重写
 - 门禁（f661aca 实跑）：fmt 0；test 0（36 个 test result ok、0 failed、get_orders 8 用例过）；clippy `--all-targets -D warnings` 0（改动文件零新增、存量 8 处已修）；audit(Windows) 存量 15 vulns + 7 allowed 无新增；`--all-features` 本机不可跑（ctp2rs build 缺 CTP 库）。
 - CRG：build 316 文件/8012 节点、update 8023/79412、detect_changes 3 文件 14 符号 0 removed（对齐 2e259c3）。
-- L2（开发-test 实跑 2e259c3）：0 Critical / 0 Major / 4 Minor；#4 唯一阻塞（存量 clippy）已由 f661aca 闭环，待增量复核；报告 `r2c/2026-12-23/W24-复核-2026-12-23.md@6986930`。Minor 待组长裁定：m1 paginate saturating_mul｜m2 docs type 行补 order｜m3 page 越界/未知所断言｜m4 tombstone 口径。
-- 证据：worker `.work/w24-get-orders-evidence.md`、`.work/w24-audit*.log`（`D:/orcaworkspaces/trading_service_rust/W24-get_orders-worker/`）。
+- L2（开发-test 实跑 2e259c3）：0C / 0M / 4 Minor；#4 唯一阻塞（存量 clippy）已由 f661aca 闭环，待增量复核；报告 `r2c/2026-12-23/W24-复核-2026-12-23.md@6986930`。Minor 待组长裁定：m1 paginate 溢出｜m2 docs type 行｜m3 边界断言｜m4 tombstone。
+- 证据：`D:/orcaworkspaces/trading_service_rust/W24-get_orders-worker/.work/`（evidence.md、audit*.log）。
