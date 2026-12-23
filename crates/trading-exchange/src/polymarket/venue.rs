@@ -320,6 +320,8 @@ impl PolymarketUser {
         })
     }
 
+    // 当前仅单测引用，生产未接入；保留供后续直连签名使用。
+    #[allow(dead_code)]
     pub(crate) fn maker_address(&self) -> &str {
         &self.maker
     }
@@ -330,6 +332,8 @@ impl PolymarketUser {
     }
 
     /// id 映射句柄（用户流共享登记）。
+    // 当前仅单测引用，生产未接入；保留供用户流共享登记使用。
+    #[allow(dead_code)]
     pub(crate) fn ids(&self) -> Arc<IdMap> {
         Arc::clone(&self.ids)
     }

@@ -82,6 +82,8 @@ pub(crate) fn round_usd(value: Decimal, amount_dp: u32) -> Decimal {
 }
 
 /// 现金(USDC) → 份额：÷参考价后向下对齐 2 位小数（预算上限，绝不超支）。
+// 当前仅单测引用，生产下单路径未接入；保留供后续直连预算换算。
+#[allow(dead_code)]
 pub(crate) fn shares_from_cash(cash: Decimal, price: Decimal) -> Result<Decimal> {
     if price <= Decimal::ZERO {
         anyhow::bail!("参考价须为正：{price}");

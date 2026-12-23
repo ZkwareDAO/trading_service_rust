@@ -166,7 +166,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            format!("0x{}", hex::encode(&id)),
+            format!("0x{}", hex::encode(id)),
             "0xedae2c5ff8b48e0855e82793b494cab468f87b2974b1432930d549f0665874d1"
         );
         // 超 uint256（78 个 9）必须报错而非截断。

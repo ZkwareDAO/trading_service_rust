@@ -111,6 +111,8 @@ mod tests {
     use super::*;
     use crate::port::MarketInterest;
 
+    // 测试辅助桩：仅用于覆盖 MarketInterest 接口，部分用例未直接构造。
+    #[allow(dead_code)]
     struct Fixed(Vec<InterestKey>);
     impl MarketInterest for Fixed {
         fn interests(&self) -> Vec<InterestKey> {

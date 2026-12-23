@@ -456,9 +456,7 @@ struct LoadedMember {
 fn load_member(state: &AppState, plan: &GroupMemberPlan) -> Option<LoadedMember> {
     let mut bars = BTreeMap::new();
     let ticks = if plan.from_tick {
-        let Some(index) = state.tick_index.as_ref() else {
-            return None;
-        };
+        let index = state.tick_index.as_ref()?;
         let ticks = match index.load(&plan.symbol) {
             Ok(ticks) => ticks,
             Err(e) => {
@@ -477,9 +475,7 @@ fn load_member(state: &AppState, plan: &GroupMemberPlan) -> Option<LoadedMember>
         }
         Some(ticks)
     } else {
-        let Some(index) = state.kline_index.as_ref() else {
-            return None;
-        };
+        let index = state.kline_index.as_ref()?;
         match index.load(&plan.symbol) {
             Ok(loaded) => {
                 for bar in loaded {

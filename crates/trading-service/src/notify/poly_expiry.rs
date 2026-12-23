@@ -843,6 +843,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    // 测试辅助：Gamma 桩共享状态（调用数/并发数/峰值并发数）。
+    type GammaState = Arc<(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>;
+
     async fn spawn_delayed_gamma() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let current = Arc::new(AtomicUsize::new(0));
@@ -856,9 +859,7 @@ mod tests {
             .route(
                 "/markets",
                 get(
-                    |State(state): State<
-                        Arc<(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>,
-                    >,
+                    |State(state): State<GammaState>,
                      axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
                         let conditions = query
                             .as_deref()

@@ -163,7 +163,7 @@ pub(crate) fn sign_order(key: &SigningKey, f: &OrderFields) -> Result<String> {
 
     let domain = domain_separator_4("Polymarket CTF Exchange", f.domain_version, &contract);
     let digest = eip712_digest(domain, struct_hash);
-    Ok(sign_prehash(key, &digest)?)
+    sign_prehash(key, &digest)
 }
 
 /// 签 L1 ClobAuth：返回 `0x`+r+s+v。`timestamp_secs` 为 Unix 秒（string 类型字段）。
