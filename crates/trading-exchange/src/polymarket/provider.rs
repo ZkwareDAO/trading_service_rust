@@ -274,6 +274,14 @@ mod tests {
                 spread_threshold: "0.005".parse().unwrap(),
             },
             hyperliquid: crate::hyperliquid::provider::HyperliquidConfig::default_config(),
+            #[cfg(feature = "ctp")]
+            ctp: crate::ctp::config::CtpConfig::for_tests(),
+            #[cfg(feature = "ctp")]
+            ctp_ticks: Arc::new(trading_core::kline::TickTable::new()),
+            #[cfg(feature = "ctp")]
+            ctp_last_stats: Arc::new(trading_core::kline::LastTickStatTable::new()),
+            #[cfg(feature = "ctp")]
+            ctp_dominants: Arc::new(trading_core::kline::DominantTable::new()),
             polymarket: PolymarketConfig::default(),
             market_interest: None,
             persist_bar_sink: None,

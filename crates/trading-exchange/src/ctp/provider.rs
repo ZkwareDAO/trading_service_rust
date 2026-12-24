@@ -476,6 +476,7 @@ mod tests {
                 spread_threshold: rust_decimal::Decimal::new(5, 3),
             },
             hyperliquid: crate::hyperliquid::provider::HyperliquidConfig::default_config(),
+            polymarket: crate::polymarket::provider::PolymarketConfig::default(),
             market_interest: None,
             quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
             ctp: test_config(),
