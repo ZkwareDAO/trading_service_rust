@@ -342,7 +342,7 @@ mod tests {
         );
         // 末条（末页可能无数据行）：必须发 QueryEnd 释放合约预热闸门。
         spi.on_rsp_qry_instrument(None, None, 1, true);
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd)));
+        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
     }
 
     #[test]
@@ -366,7 +366,7 @@ mod tests {
 
         // 末条（末页可能无数据行）：必须发 QueryEnd。
         spi.on_rsp_qry_trading_account(None, None, 1, true);
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd)));
+        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
     }
 
     #[test]
@@ -386,7 +386,7 @@ mod tests {
             rx.try_recv(),
             Ok(CtpEvent::Error { code: 31, .. })
         ));
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd)));
+        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
     }
 
     #[test]
@@ -536,7 +536,7 @@ mod tests {
 
         // Assert
         assert!(matches!(rx.try_recv(), Ok(CtpEvent::OrderQuery(_))));
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd)));
+        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
     }
 
     #[test]
@@ -607,11 +607,169 @@ mod tests {
         spi.on_err_rtn_order_action(None, Some(&rsp));
 
         match rx.try_recv() {
-            Ok(CtpEvent::Error { code, msg }) => {
+            Ok(CtpEvent::Error { code, msg, .. }) => {
                 assert_eq!(code, 25);
                 assert_eq!(msg, "找不到报单");
             }
             other => panic!("应收到撤单拒绝错误事件，实际 {other:?}"),
         }
+    }
+
+    // ---- W35 查询闸门：错误帧必须携带 request_id 并补发 QueryEnd ----
+
+    /// ① OnRspError 携带 request_id 发 Error + QueryEnd，供会话线程按 id 匹配释放闸门。
+    #[test]
+    fn rsp_error_emits_error_and_queryend_with_id() {
+        // Arrange
+        let (mut spi, rx) = setup();
+
+        // Act：非末帧错误也必须补 QueryEnd。
+        spi.on_rsp_error(Some(&rsp_error(31)), 7, false);
+
+        // Assert：先 Error（code/request_id 对齐），再 QueryEnd 同 id，且仅此两条。
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::Error {
+                code: 31,
+                request_id: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 7 })
+        ));
+        assert!(rx.try_recv().is_err(), "错误帧不得产生额外事件");
+    }
+
+    /// ② 持仓查询错误（is_last=false）立即 Error + QueryEnd，且不转发脏 Position 行。
+    #[test]
+    fn qry_position_error_releases_without_is_last() {
+        // Arrange：柜台拒答持仓查询（code=50 流控），is_last=false 且回显 position 字段。
+        let (mut spi, rx) = setup();
+
+        // Act
+        spi.on_rsp_qry_investor_position(
+            Some(&ctp2rs::v1alpha1::CThostFtdcInvestorPositionField::default()),
+            Some(&rsp_error(50)),
+            9,
+            false,
+        );
+
+        // Assert：Error + QueryEnd 同 id，无 Position 行。
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::Error {
+                code: 50,
+                request_id: 9,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 9 })
+        ));
+        assert!(rx.try_recv().is_err(), "错误应答不得发出脏 Position 行");
+    }
+
+    /// ③ 合约查询错误（非末帧）也必须释放闸门，且不写脏 Instrument 行。
+    #[test]
+    fn qry_instrument_error_releases() {
+        // Arrange
+        let (mut spi, rx) = setup();
+
+        // Act
+        spi.on_rsp_qry_instrument(
+            Some(&ctp2rs::v1alpha1::CThostFtdcInstrumentField::default()),
+            Some(&rsp_error(31)),
+            4,
+            false,
+        );
+
+        // Assert
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::Error {
+                code: 31,
+                request_id: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 4 })
+        ));
+        assert!(rx.try_recv().is_err(), "错误应答不得发出脏 Instrument 行");
+    }
+
+    /// ④ 错误帧且 is_last=true 时只发一次 Error + 一次 QueryEnd（不重复释放）。
+    #[test]
+    fn qry_position_error_is_last_single_queryend() {
+        // Arrange
+        let (mut spi, rx) = setup();
+
+        // Act
+        spi.on_rsp_qry_investor_position(None, Some(&rsp_error(50)), 11, true);
+
+        // Assert：仅 Error、QueryEnd 两条，无第二个 QueryEnd。
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::Error {
+                code: 50,
+                request_id: 11,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 11 })
+        ));
+        assert!(rx.try_recv().is_err(), "错误 + is_last 不得发两次 QueryEnd");
+    }
+
+    /// ⑤ 委托查询错误（非末帧）立即 Error + QueryEnd，且不转发脏 OrderQuery 行。
+    #[test]
+    fn qry_order_error_releases() {
+        // Arrange
+        let (mut spi, rx) = setup();
+
+        // Act
+        spi.on_rsp_qry_order(
+            Some(&ctp2rs::v1alpha1::CThostFtdcOrderField::default()),
+            Some(&rsp_error(31)),
+            5,
+            false,
+        );
+
+        // Assert
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::Error {
+                code: 31,
+                request_id: 5,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 5 })
+        ));
+        assert!(rx.try_recv().is_err(), "错误应答不得发出脏 OrderQuery 行");
+    }
+
+    /// 成功路径 QueryEnd 必须携带请求发起时的 request_id。
+    #[test]
+    fn qry_success_queryend_carries_request_id() {
+        // Arrange
+        let (mut spi, rx) = setup();
+
+        // Act：空末页成功应答。
+        spi.on_rsp_qry_investor_position(None, None, 42, true);
+
+        // Assert
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 42 })
+        ));
     }
 }

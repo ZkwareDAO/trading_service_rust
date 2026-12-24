@@ -2826,6 +2826,7 @@ mod tests {
                 CtpEvent::Error {
                     code,
                     msg: "撤单出错".to_string(),
+                    request_id: 0,
                 },
                 &h,
                 &ctx,
@@ -4211,9 +4212,40 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::sync::oneshot::{error::TryRecvError, Receiver as OneRx};
 
+    /// 构造 ActiveQuery（默认 request_id=1、刚发起、无错误）。
+    fn active_query(kind: ActiveQueryKind) -> ActiveQuery {
+        ActiveQuery::new(kind, 1, Instant::now())
+    }
+
+    /// 构造带指定元数据的 ActiveQuery（看门狗/匹配测试用）。
+    fn active_query_with(
+        kind: ActiveQueryKind,
+        request_id: i32,
+        started_at: Instant,
+        error: Option<QueryFailure>,
+    ) -> ActiveQuery {
+        ActiveQuery {
+            kind,
+            request_id,
+            started_at,
+            error,
+        }
+    }
+
+    /// 构造缺省匹配（request_id=1）的 QueryEnd 事件。
+    fn q_end(request_id: i32) -> CtpEvent {
+        CtpEvent::QueryEnd { request_id }
+    }
+
     /// 构造不触 FFI 的事件上下文 + 桥接收端。
     fn ctx_and_rx() -> (Arc<EventContext>, mpsc::Receiver<BridgeEvent>) {
-        let (tx, rx) = mpsc::channel(16);
+        ctx_and_rx_with_capacity(16)
+    }
+
+    fn ctx_and_rx_with_capacity(
+        capacity: usize,
+    ) -> (Arc<EventContext>, mpsc::Receiver<BridgeEvent>) {
+        let (tx, rx) = mpsc::channel(capacity);
         let ctx = Arc::new(EventContext {
             account: "acct".into(),
             order_refs: Arc::new(OrderRefRegistry::new()),
@@ -4225,6 +4257,7 @@ mod tests {
             close_today_yesterday_exchanges: vec!["SHFE".into()],
             split_max_volume_exchanges: Vec::new(),
             tx,
+            bridge_dropped: AtomicU64::new(0),
             debouncer: Arc::new(Mutex::new(crate::reconcile::ReconcileDebouncer::new(
                 500, 60_000,
             ))),
@@ -4272,7 +4305,7 @@ mod tests {
     ) -> (Option<ActiveQuery>, OneRx<crate::api::OrderLookup>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
-            Some(ActiveQuery::FrontOrder {
+            Some(active_query(ActiveQueryKind::FrontOrder {
                 instrument: "rb2510".into(),
                 client_order_id: cid.into(),
                 exchange_order_id: eid.into(),
@@ -4280,7 +4313,7 @@ mod tests {
                 trading_day: trading_day.into(),
                 rows: Vec::new(),
                 reply: Some(tx),
-            }),
+            })),
             rx,
         )
     }
@@ -4300,7 +4333,7 @@ mod tests {
         );
 
         // Act：QueryEnd 收尾。
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：查询行未泄漏到订单桥；oneshot 收到 Found 且闸门已清。
         assert!(bridge_rx.try_recv().is_err(), "查询行不得透传订单桥");
@@ -4330,7 +4363,7 @@ mod tests {
         );
 
         // Act：QueryEnd 收尾。
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：多腿不得返回单腿 Found，必须 Unavailable 让上层下轮再查。
         assert!(matches!(
@@ -4382,7 +4415,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：查无 = Unavailable（绝不判 NotExists，避免把 UNKNOWN 收敛成 REJECTED）。
         assert!(matches!(
@@ -4407,7 +4440,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：历史单查无 → Found(Canceled)，0 成交、回填 eid（交上层 Found 终态分支收口）。
         match lookup_rx.try_recv() {
@@ -4436,7 +4469,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：命中真实行 → Found(New)，绝不被历史兜底覆盖成 Canceled。
         match lookup_rx.try_recv() {
@@ -4454,16 +4487,16 @@ mod tests {
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut active = Some(ActiveQuery::FrontPositions {
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
             rows: Vec::new(),
             reply: Some(tx),
-        });
+        }));
         // 合约乘数先预热（建连后合约查询的产物），持仓行才能折算单价。
         warm_rb_multiple(&ctx);
         dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：整批映射后 oneshot 回执（3 手多头；单价 96150/(3×10)=3205）。
         let positions = rx.try_recv().unwrap().unwrap();
@@ -4486,10 +4519,10 @@ mod tests {
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut active = Some(ActiveQuery::FrontBalance {
+        let mut active = Some(active_query(ActiveQueryKind::FrontBalance {
             row: None,
             reply: Some(tx),
-        });
+        }));
         dispatch_event(
             CtpEvent::TradingAccount(crate::ctp::core::event::TradingAccountSnapshot {
                 balance: 100_000.0,
@@ -4504,7 +4537,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：QueryEnd 映射为一行统一余额并回执，闸门释放。
         let balances = rx.try_recv().unwrap().unwrap();
@@ -4527,11 +4560,11 @@ mod tests {
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut active = Some(ActiveQuery::FrontBalance {
+        let mut active = Some(active_query(ActiveQueryKind::FrontBalance {
             row: None,
             reply: Some(tx),
-        });
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        }));
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
         assert!(rx.try_recv().unwrap().is_err());
         assert!(active.is_none());
     }
@@ -4542,12 +4575,12 @@ mod tests {
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut active = Some(ActiveQuery::FrontPositions {
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
             rows: Vec::new(),
             reply: Some(tx),
-        });
+        }));
         dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
         let positions = rx.try_recv().unwrap().unwrap();
         assert!(positions.is_empty(), "乘数缺失时该持仓行应被过滤");
     }
@@ -4557,7 +4590,7 @@ mod tests {
         // 合约预热：Instrument 行经 Contracts 在途写入共享 InstrumentDir，QueryEnd 释放闸门。
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::Contracts);
+        let mut active = Some(active_query(ActiveQueryKind::Contracts));
         dispatch_event(
             CtpEvent::Instrument(crate::ctp::core::event::InstrumentInfo {
                 instrument: "rb2510".into(),
@@ -4577,7 +4610,7 @@ mod tests {
             &mut active,
         );
         assert_eq!(ctx.instrument_dir.multiple("rb2510"), 10);
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
         assert!(active.is_none(), "合约预热 QueryEnd 释放闸门");
     }
 
@@ -4586,7 +4619,7 @@ mod tests {
         // Arrange：后台重连委托重放在途。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackOrderReplay);
+        let mut active = Some(active_query(ActiveQueryKind::BackOrderReplay));
 
         // Act：查询行像实时回报一样透传订单桥（恢复状态机）。
         dispatch_event(
@@ -4606,7 +4639,7 @@ mod tests {
             })
         ));
         assert!(active.is_some());
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
         assert!(active.is_none(), "重放 QueryEnd 释放闸门");
     }
 
@@ -4615,12 +4648,14 @@ mod tests {
         // Arrange：后台持仓对账在途。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         warm_rb_multiple(&ctx);
         dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：聚合后经持仓桥投递（已按乘数折算为单价；与前台查仓同一 mapper）。
         match bridge_rx.try_recv() {
@@ -4657,7 +4692,9 @@ mod tests {
         // Arrange：柜台把 rb 多头今 2/昨 3 回两行；乘数已预热。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         warm_rb_multiple(&ctx);
         dispatch_event(
             CtpEvent::Position(rb_row(2, 2, 0, 64_000.0, 20_000.0)),
@@ -4673,7 +4710,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：上游只收到一条整合仓位（qty=5、entry=3260），
         // 会话路由表记录今 2/昨 3（不落盘，仅供 SHFE 路由）。
@@ -4705,7 +4742,9 @@ mod tests {
         // b2702：今/昨各 1 手，一行 2763.6、一行 0，比率 7% → 聚合 5527.2。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         // 与 warm_rb_multiple 同源，但带多/空保证金率（补齐依据）。
         ctx.instrument_dir.remember(InstrumentInfo {
             instrument: "rb2510".into(),
@@ -4734,7 +4773,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：聚合后的 margin 是 2 手全额，而不是柜台部分和的 1 手。
         match bridge_rx.try_recv() {
@@ -4795,7 +4834,9 @@ mod tests {
         // 即便合约目录给非 0 保证金率也绝不用于期权买方估算。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         warm_option(&ctx);
         dispatch_event(
             CtpEvent::Position(option_row(2, 2, 120.0, 130.0, 0.0)),
@@ -4804,7 +4845,7 @@ mod tests {
             &mut active,
         );
 
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         match bridge_rx.try_recv() {
             Ok(BridgeEvent::Positions(ps)) => {
@@ -4823,7 +4864,9 @@ mod tests {
         // 卖方柜台给真实 UseMargin=80：原样采用，成本仍按 OpenCost 折算。
         let (ctx, mut bridge_rx) = ctx_and_rx();
         let h = handle();
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         warm_option(&ctx);
         dispatch_event(
             CtpEvent::Position(option_row(2, 2, 120.0, 130.0, 80.0)),
@@ -4832,7 +4875,7 @@ mod tests {
             &mut active,
         );
 
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         match bridge_rx.try_recv() {
             Ok(BridgeEvent::Positions(ps)) => {
@@ -4855,10 +4898,10 @@ mod tests {
         let (ctx, _rx) = ctx_and_rx();
         let h = handle();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut active = Some(ActiveQuery::FrontPositions {
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
             rows: Vec::new(),
             reply: Some(tx),
-        });
+        }));
         warm_rb_multiple(&ctx);
         dispatch_event(
             CtpEvent::Position(rb_row(2, 2, 0, 64_000.0, 20_000.0)),
@@ -4874,7 +4917,7 @@ mod tests {
         );
 
         // Act
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert
         let positions = rx.try_recv().unwrap().unwrap();
@@ -4896,14 +4939,16 @@ mod tests {
         ctx.position_dir.set("rb2510", PositionSide::Long, 2, 3);
         warm_rb_multiple(&ctx);
 
-        let mut active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
         dispatch_event(
             CtpEvent::Position(rb_row(0, 0, 0, 0.0, 0.0)),
             &h,
             &ctx,
             &mut active,
         );
-        dispatch_event(CtpEvent::QueryEnd, &h, &ctx, &mut active);
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
 
         // Assert：空壳意味着该方向已无仓，路由表项移除；上游收到空批次。
         assert_eq!(ctx.position_dir.get("rb2510", PositionSide::Long), None);
@@ -5036,6 +5081,342 @@ mod tests {
 
         // Assert：接收端立即得到 Closed（门面映射为"会话断开"），无悬挂回执。
         assert!(matches!(lookup_rx.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    // ---- W35 查询闸门：错误释放 / id 匹配 / 看门狗 / 流控 / 背压 ----
+
+    /// ⑥ FrontPositions 查询错误：回 Err（不写 PositionDir、不聚合空仓 Ok）。
+    #[test]
+    fn front_positions_error_replies_err_not_empty_ok() {
+        // Arrange
+        let (ctx, _bridge) = ctx_and_rx();
+        let h = handle();
+        warm_rb_multiple(&ctx);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
+            rows: Vec::new(),
+            reply: Some(tx),
+        }));
+        dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
+
+        // Act：柜台拒答（Error{31,1}）后随 QueryEnd{1}。
+        dispatch_event(
+            CtpEvent::Error {
+                code: 31,
+                msg: "流控".into(),
+                request_id: 1,
+            },
+            &h,
+            &ctx,
+            &mut active,
+        );
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
+
+        // Assert：Err、不写 PositionDir、闸门释放。
+        assert!(
+            rx.try_recv().unwrap().is_err(),
+            "错误应答必须回 Err 而非空仓 Ok"
+        );
+        assert!(active.is_none());
+        assert_eq!(
+            ctx.position_dir
+                .get("rb2510", crate::ctp::position_dir::PositionSide::Long),
+            None,
+            "错误批不得写 PositionDir"
+        );
+    }
+
+    /// ⑦ 错误释放闸门后，下一查询（新 id）正常发起并成功收齐。
+    #[test]
+    fn error_release_then_next_query_succeeds() {
+        // Arrange：第一个查询 id=1 被拒。
+        let (ctx, _bridge) = ctx_and_rx();
+        let h = handle();
+        warm_rb_multiple(&ctx);
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
+            rows: Vec::new(),
+            reply: Some(tx1),
+        }));
+        dispatch_event(
+            CtpEvent::Error {
+                code: 31,
+                msg: "流控".into(),
+                request_id: 1,
+            },
+            &h,
+            &ctx,
+            &mut active,
+        );
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
+        assert!(rx1.try_recv().unwrap().is_err());
+        assert!(active.is_none());
+
+        // Act：第二个查询 id=2 发起并返回一行。
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        active = Some(active_query_with(
+            ActiveQueryKind::FrontPositions {
+                rows: Vec::new(),
+                reply: Some(tx2),
+            },
+            2,
+            Instant::now(),
+            None,
+        ));
+        dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
+        dispatch_event(q_end(2), &h, &ctx, &mut active);
+
+        // Assert：正常返回聚合仓位，闸门释放。
+        let positions = rx2.try_recv().unwrap().unwrap();
+        assert_eq!(positions.len(), 1);
+        assert!(active.is_none());
+    }
+
+    /// ⑧ 重复/异 id 的 QueryEnd/Error 不得释放或污染下一查询。
+    #[test]
+    fn duplicate_queryend_does_not_release_next_query() {
+        // Arrange：id=1 完成收尾。
+        let (ctx, _bridge) = ctx_and_rx();
+        let h = handle();
+        warm_rb_multiple(&ctx);
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let mut active = Some(active_query(ActiveQueryKind::FrontPositions {
+            rows: Vec::new(),
+            reply: Some(tx1),
+        }));
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
+        assert!(active.is_none());
+
+        // Act：id=2 在途后，收到旧的 QueryEnd{1}、Error{1}、异 id QueryEnd{9}。
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        active = Some(active_query_with(
+            ActiveQueryKind::FrontPositions {
+                rows: Vec::new(),
+                reply: Some(tx2),
+            },
+            2,
+            Instant::now(),
+            None,
+        ));
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
+        dispatch_event(
+            CtpEvent::Error {
+                code: 50,
+                msg: "旧错误".into(),
+                request_id: 1,
+            },
+            &h,
+            &ctx,
+            &mut active,
+        );
+        dispatch_event(q_end(9), &h, &ctx, &mut active);
+
+        // Assert：id=2 仍在途、未被错误污染、未回执。
+        let still = active.as_ref().expect("重复/异 id 不得释放下一查询");
+        assert_eq!(still.request_id, 2);
+        assert!(still.error.is_none(), "异 id 错误不得记入当前查询");
+        assert!(rx2.try_recv().is_err());
+
+        // Act：匹配 id=2 的 QueryEnd 才释放并按成功收尾。
+        dispatch_event(q_end(2), &h, &ctx, &mut active);
+        assert!(active.is_none());
+        assert!(rx2.try_recv().unwrap().is_ok());
+    }
+
+    /// ⑨ 看门狗超时：Poll=true、回 Err、释放闸门并丢弃缓冲（不 finalize）。
+    #[test]
+    fn watchdog_timeout_replies_err_clears_buffer() {
+        // Arrange：id=7 持仓查询在途已超过 20s，缓冲里有一行。
+        let (ctx, _bridge) = ctx_and_rx();
+        let now = Instant::now();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut active = Some(active_query_with(
+            ActiveQueryKind::FrontPositions {
+                rows: vec![long_position()],
+                reply: Some(tx),
+            },
+            7,
+            now - ACTIVE_QUERY_TIMEOUT,
+            None,
+        ));
+
+        // Act
+        let timed_out = poll_active_timeout(&mut active, &ctx, now);
+
+        // Assert
+        assert!(timed_out, "达到 ACTIVE_QUERY_TIMEOUT 应返回 true");
+        assert!(active.is_none(), "超时必须释放闸门并 drop 缓冲");
+        assert!(rx.try_recv().unwrap().is_err(), "超时应回 Err 而非空仓");
+        assert_eq!(
+            ctx.position_dir
+                .get("rb2510", crate::ctp::position_dir::PositionSide::Long),
+            None,
+            "超时批不得写 PositionDir"
+        );
+    }
+
+    /// ⑩ 合约预热看门狗超时后不得视为预热完成（避免在乘数未就绪时放行持仓查询）。
+    #[test]
+    fn watchdog_timeout_contracts_not_loaded() {
+        // Arrange：合约预热在途已超时。
+        let (ctx, _bridge) = ctx_and_rx();
+        let now = Instant::now();
+        let mut active = Some(active_query_with(
+            ActiveQueryKind::Contracts,
+            3,
+            now - ACTIVE_QUERY_TIMEOUT,
+            None,
+        ));
+
+        // Act
+        let timed_out = poll_active_timeout(&mut active, &ctx, now);
+
+        // Assert：超时释放后无 active，不能据此翻 contracts_loaded。
+        assert!(timed_out);
+        assert!(active.is_none());
+        assert!(!contracts_query_completed(&active, 3));
+
+        // 错误收口（非超时）同样不得翻 loaded；仅无错误匹配才可。
+        let failed = Some(active_query_with(
+            ActiveQueryKind::Contracts,
+            4,
+            now,
+            Some(QueryFailure::Rsp {
+                code: 1,
+                msg: "err".into(),
+            }),
+        ));
+        assert!(!contracts_query_completed(&failed, 4));
+        let ok = Some(active_query_with(ActiveQueryKind::Contracts, 4, now, None));
+        assert!(contracts_query_completed(&ok, 4));
+    }
+
+    /// ⑩ back_positions_error_skips_bridge：后台持仓错误不聚合、不转发持仓桥。
+    #[test]
+    fn back_positions_error_skips_bridge() {
+        // Arrange
+        let (ctx, mut bridge_rx) = ctx_and_rx();
+        let h = handle();
+        warm_rb_multiple(&ctx);
+        let mut active = Some(active_query(ActiveQueryKind::BackPositions {
+            rows: Vec::new(),
+        }));
+        dispatch_event(CtpEvent::Position(long_position()), &h, &ctx, &mut active);
+
+        // Act
+        dispatch_event(
+            CtpEvent::Error {
+                code: 31,
+                msg: "流控".into(),
+                request_id: 1,
+            },
+            &h,
+            &ctx,
+            &mut active,
+        );
+        dispatch_event(q_end(1), &h, &ctx, &mut active);
+
+        // Assert
+        assert!(active.is_none());
+        assert!(bridge_rx.try_recv().is_err(), "错误批不得转发持仓桥");
+        assert_eq!(
+            ctx.position_dir
+                .get("rb2510", crate::ctp::position_dir::PositionSide::Long),
+            None,
+            "错误批不得写 PositionDir"
+        );
+    }
+
+    /// ⑪ QueryPacer 强制 1100ms 查询间隔。
+    #[test]
+    fn query_pacer_enforces_1100ms() {
+        // Arrange
+        let t0 = Instant::now();
+        let mut pacer = QueryPacer::new(t0);
+
+        // Act / Assert
+        assert!(pacer.can_issue(t0), "初始可发起");
+        pacer.on_attempt(t0);
+        assert!(
+            !pacer.can_issue(t0 + Duration::from_millis(1099)),
+            "1099ms 不得再发"
+        );
+        assert!(
+            pacer.can_issue(t0 + Duration::from_millis(1100)),
+            "1100ms 可再发"
+        );
+        pacer.on_attempt(t0 + Duration::from_millis(1100));
+        assert!(
+            !pacer.can_issue(t0 + Duration::from_millis(2199)),
+            "第二次发起后 1099ms 不得再发"
+        );
+        assert!(
+            pacer.can_issue(t0 + Duration::from_millis(2200)),
+            "第二次发起后 1100ms 可再发"
+        );
+    }
+
+    /// ⑫ pacer 阻塞视作查询受阻：下单仍 Run，查询 Defer 回队首。
+    #[test]
+    fn pacer_blocked_runs_insert_defers_query() {
+        // Arrange：t0 发起过查询，1099ms 内 pacer 未就绪。
+        use crate::ctp::core::order::OrderRequest;
+        use crate::ctp::core::types::Offset;
+        use crate::ctp::mailbox::{
+            plan_mailbox_drain, MailboxAction, PendingInsert, QueryPositionsJob, SessionRequest,
+        };
+        let t0 = Instant::now();
+        let mut pacer = QueryPacer::new(t0);
+        pacer.on_attempt(t0);
+        let query_blocked = !pacer.can_issue(t0 + Duration::from_millis(100));
+        assert!(query_blocked);
+
+        // Act / Assert：下单 Run；查询 Defer。
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let insert = SessionRequest::Insert(PendingInsert {
+            req: OrderRequest::limit("rb2510", Direction::Buy, Offset::Open, 3205.0, 1),
+            order_ref: "17A".into(),
+            reply: tx1,
+        });
+        assert!(
+            matches!(
+                plan_mailbox_drain(Some(insert), query_blocked),
+                MailboxAction::Run(_)
+            ),
+            "下单不受 pacer 阻塞"
+        );
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let query = SessionRequest::QueryPositions(QueryPositionsJob { reply: tx2 });
+        assert!(
+            matches!(
+                plan_mailbox_drain(Some(query), query_blocked),
+                MailboxAction::Defer(_)
+            ),
+            "查询受 pacer 阻塞应 Defer 回队首"
+        );
+    }
+
+    /// ⑬ 持仓桥满时 try_send 不阻塞、累计 bridge_dropped 并告警。
+    #[test]
+    fn positions_bridge_full_drops_counts_no_block() {
+        // Arrange：容量 1 且先占满。
+        let (ctx, _rx) = ctx_and_rx_with_capacity(1);
+        ctx.tx
+            .try_send(BridgeEvent::Positions(Vec::new()))
+            .expect("占满通道");
+
+        // Act：满队再次投递不得阻塞。
+        let started = Instant::now();
+        send_positions_bridge(&ctx, Vec::new());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "满队时不得阻塞会话线程"
+        );
+        assert_eq!(ctx.bridge_dropped.load(Ordering::SeqCst), 1);
+
+        // Act / Assert：累计计数。
+        send_positions_bridge(&ctx, Vec::new());
+        assert_eq!(ctx.bridge_dropped.load(Ordering::SeqCst), 2);
     }
 }
 
