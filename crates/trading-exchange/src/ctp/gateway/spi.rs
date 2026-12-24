@@ -60,10 +60,37 @@ fn rejected_event(
 
 impl EventTraderSpi {
     /// 错误码非 0 时上抛错误事件；返回是否上抛。
-    fn emit_error_if_any(&self, info: Option<&CThostFtdcRspInfoField>) -> bool {
+    fn emit_error_if_any(&self, info: Option<&CThostFtdcRspInfoField>, request_id: i32) -> bool {
         let (code, msg) = read_rsp(info);
         if code != 0 {
-            self.emit(CtpEvent::Error { code, msg });
+            self.emit(CtpEvent::Error {
+                code,
+                msg,
+                request_id,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 统一处理查询应答的 pRspInfo：错误即发 [`CtpEvent::Error`] + [`CtpEvent::QueryEnd`]
+    /// 并返回 true（错误释放不限 `is_last`；调用方不得再发数据行/末条 QueryEnd，
+    /// 避免错误 + is_last 重复释放）；成功返回 false，由调用方发数据行并按 `is_last` 收尾。
+    fn handle_rsp_result(
+        &self,
+        info: Option<&CThostFtdcRspInfoField>,
+        request_id: i32,
+        _is_last: bool,
+    ) -> bool {
+        let (code, msg) = read_rsp(info);
+        if code != 0 {
+            self.emit(CtpEvent::Error {
+                code,
+                msg,
+                request_id,
+            });
+            self.emit(CtpEvent::QueryEnd { request_id });
             true
         } else {
             false
@@ -77,10 +104,15 @@ impl EventTraderSpi {
         input: Option<&ctp2rs::v1alpha1::CThostFtdcInputOrderField>,
         code: i32,
         msg: String,
+        request_id: i32,
     ) {
         match input {
             Some(i) if code != 0 => self.emit(rejected_event(i, code, msg)),
-            _ => self.emit(CtpEvent::Error { code, msg }),
+            _ => self.emit(CtpEvent::Error {
+                code,
+                msg,
+                request_id,
+            }),
         }
     }
 }
@@ -109,7 +141,7 @@ impl TraderSpi for EventTraderSpi {
         &mut self,
         login: Option<&CThostFtdcRspUserLoginField>,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         _is_last: bool,
     ) {
         if let Some(l) = login {
@@ -121,17 +153,17 @@ impl TraderSpi for EventTraderSpi {
             }));
         }
         // 登录被拒（无登录字段且有错误码）时以错误事件上抛，便于主循环中止。
-        self.emit_error_if_any(info);
+        self.emit_error_if_any(info, request_id);
     }
 
     fn on_rsp_settlement_info_confirm(
         &mut self,
         _field: Option<&ctp2rs::v1alpha1::CThostFtdcSettlementInfoConfirmField>,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         is_last: bool,
     ) {
-        if self.emit_error_if_any(info) {
+        if self.emit_error_if_any(info, request_id) {
             return;
         }
         if is_last {
@@ -143,7 +175,7 @@ impl TraderSpi for EventTraderSpi {
         &mut self,
         input: Option<&ctp2rs::v1alpha1::CThostFtdcInputOrderField>,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         _is_last: bool,
     ) {
         // 报单录入被拒；受理成功时委托状态经 on_rtn_order 推送。
@@ -151,7 +183,7 @@ impl TraderSpi for EventTraderSpi {
         // 有 input 时据此收敛终态。
         let (code, msg) = read_rsp(info);
         if code != 0 {
-            self.emit_order_insert_error(input, code, msg);
+            self.emit_order_insert_error(input, code, msg, request_id);
         }
     }
 
@@ -170,10 +202,13 @@ impl TraderSpi for EventTraderSpi {
     fn on_rsp_qry_instrument(
         &mut self,
         instrument: Option<&ctp2rs::v1alpha1::CThostFtdcInstrumentField>,
-        _info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        info: Option<&CThostFtdcRspInfoField>,
+        request_id: i32,
         is_last: bool,
     ) {
+        if self.handle_rsp_result(info, request_id, is_last) {
+            return;
+        }
         if let Some(i) = instrument {
             self.emit(CtpEvent::Instrument(InstrumentInfo {
                 instrument: decode_fixed(&i.InstrumentID),
@@ -195,22 +230,25 @@ impl TraderSpi for EventTraderSpi {
         }
         // 与持仓/委托查询一致：分页末条须发 QueryEnd，否则合约预热闸门永不释放。
         if is_last {
-            self.emit(CtpEvent::QueryEnd);
+            self.emit(CtpEvent::QueryEnd { request_id });
         }
     }
 
     fn on_rsp_qry_investor_position(
         &mut self,
         position: Option<&ctp2rs::v1alpha1::CThostFtdcInvestorPositionField>,
-        _info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        info: Option<&CThostFtdcRspInfoField>,
+        request_id: i32,
         is_last: bool,
     ) {
+        if self.handle_rsp_result(info, request_id, is_last) {
+            return;
+        }
         if let Some(p) = position {
             self.emit(CtpEvent::Position(position_snapshot(p)));
         }
         if is_last {
-            self.emit(CtpEvent::QueryEnd);
+            self.emit(CtpEvent::QueryEnd { request_id });
         }
     }
 
@@ -218,35 +256,37 @@ impl TraderSpi for EventTraderSpi {
         &mut self,
         account: Option<&ctp2rs::v1alpha1::CThostFtdcTradingAccountField>,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         is_last: bool,
     ) {
-        // 查询被拒时先保留柜台错误码（CtpEvent::Error 供诊断）；oneshot 仍由随后的
-        // QueryEnd 收敛为 Err，二者职责分开、不互相替代。
-        self.emit_error_if_any(info);
-        // 与持仓/委托查询一致：逐条转发生成数据事件，末条发 QueryEnd 释放闸门。
+        if self.handle_rsp_result(info, request_id, is_last) {
+            return;
+        }
         if let Some(a) = account {
             self.emit(CtpEvent::TradingAccount(trading_account_snapshot(a)));
         }
         if is_last {
-            self.emit(CtpEvent::QueryEnd);
+            self.emit(CtpEvent::QueryEnd { request_id });
         }
     }
 
     fn on_rsp_qry_order(
         &mut self,
         order: Option<&ctp2rs::v1alpha1::CThostFtdcOrderField>,
-        _info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        info: Option<&CThostFtdcRspInfoField>,
+        request_id: i32,
         is_last: bool,
     ) {
+        if self.handle_rsp_result(info, request_id, is_last) {
+            return;
+        }
         // 查询应答行（非实时回报）：发 OrderQuery 变体，供前台 oneshot 缓冲或
         // 后台重放走订单桥——与 on_rtn_order 的实时 Order 严格区分，避免互相污染。
         if let Some(o) = order {
             self.emit(CtpEvent::OrderQuery(order_snapshot(o)));
         }
         if is_last {
-            self.emit(CtpEvent::QueryEnd);
+            self.emit(CtpEvent::QueryEnd { request_id });
         }
     }
 
@@ -254,12 +294,12 @@ impl TraderSpi for EventTraderSpi {
         &mut self,
         _action: Option<&ctp2rs::v1alpha1::CThostFtdcInputOrderActionField>,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         _is_last: bool,
     ) {
         // 撤单请求的同步应答：受理码 0 只代表"请求被受理"，真正撤成以
         // on_rtn_order 的撤单终态为准；非 0（如 24 重复撤单）此处上抛可诊断。
-        self.emit_error_if_any(info);
+        self.emit_error_if_any(info, request_id);
     }
 
     fn on_err_rtn_order_action(
@@ -270,7 +310,11 @@ impl TraderSpi for EventTraderSpi {
         // 撤单被柜台异步拒绝（25 ORDER_NOT_FOUND / 26 状态不适宜等）：
         // 上抛错误事件（中文 msg 已在 read_rsp 解码），终态仍以 on_rtn_order 为准。
         let (code, msg) = read_rsp(info);
-        self.emit(CtpEvent::Error { code, msg });
+        self.emit(CtpEvent::Error {
+            code,
+            msg,
+            request_id: 0,
+        });
     }
 
     fn on_err_rtn_order_insert(
@@ -280,17 +324,22 @@ impl TraderSpi for EventTraderSpi {
     ) {
         // 异步拒绝报单录入：同样携带 input，收敛路径与同步应答一致。
         let (code, msg) = read_rsp(info);
-        self.emit_order_insert_error(input, code, msg);
+        self.emit_order_insert_error(input, code, msg, 0);
     }
 
     fn on_rsp_error(
         &mut self,
         info: Option<&CThostFtdcRspInfoField>,
-        _request_id: i32,
+        request_id: i32,
         _is_last: bool,
     ) {
         let (code, msg) = read_rsp(info);
-        self.emit(CtpEvent::Error { code, msg });
+        self.emit(CtpEvent::Error {
+            code,
+            msg,
+            request_id,
+        });
+        self.emit(CtpEvent::QueryEnd { request_id });
     }
 }
 
@@ -342,7 +391,10 @@ mod tests {
         );
         // 末条（末页可能无数据行）：必须发 QueryEnd 释放合约预热闸门。
         spi.on_rsp_qry_instrument(None, None, 1, true);
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 1 })
+        ));
     }
 
     #[test]
@@ -366,7 +418,10 @@ mod tests {
 
         // 末条（末页可能无数据行）：必须发 QueryEnd。
         spi.on_rsp_qry_trading_account(None, None, 1, true);
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 1 })
+        ));
     }
 
     #[test]
@@ -386,7 +441,10 @@ mod tests {
             rx.try_recv(),
             Ok(CtpEvent::Error { code: 31, .. })
         ));
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 1 })
+        ));
     }
 
     #[test]
@@ -536,7 +594,10 @@ mod tests {
 
         // Assert
         assert!(matches!(rx.try_recv(), Ok(CtpEvent::OrderQuery(_))));
-        assert!(matches!(rx.try_recv(), Ok(CtpEvent::QueryEnd { request_id: 1 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CtpEvent::QueryEnd { request_id: 1 })
+        ));
     }
 
     #[test]

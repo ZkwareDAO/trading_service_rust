@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backoff::ReconnectBackoff;
 use crate::ctp::core::account::CtpAccount;
@@ -23,6 +23,12 @@ const EVENT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// 正常两路间隔仅 1~2ms（同毫秒级对齐）；仅当成交帧异常丢失时才走满此宽限，
 /// 由 inner_loop 空闲 tick 兜底按已知数据投影终态，避免订单悬挂。
 const TERMINAL_TRADE_GRACE_MS: i64 = 1500;
+
+/// 单在途查询看门狗上限：超时未收齐（Error/QueryEnd 丢失）强制释放闸门。
+const ACTIVE_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 查询流控间隔：CTP 柜台约 1s/次，留 100ms 余量。
+const QUERY_PACE_INTERVAL: Duration = Duration::from_millis(1100);
 
 /// 登录三步总窗口：认证/登录应答秒级，结算确认在交易日切换时可能需下载
 /// 结算单，放宽到 5 分钟。
@@ -298,6 +304,8 @@ fn inner_loop(h: &mut TraderHandle, handle: &Arc<CtpUserHandle>, ctx: &EventCont
     let mut active: Option<ActiveQuery> = None;
     // 本连接是否已发起合约表预热；断线重连会重新进入 inner_loop，标志复位、重拉一次。
     let mut contracts_loaded = false;
+    // 查询流控节拍器：新连接从 t0 起按 ≥1100ms 间隔串行发起合约→委托→持仓查询。
+    let mut pacer = QueryPacer::new(Instant::now());
     // 新连接入口：清空上一连接遗留的「待终态对齐」暂存（同一 ctx 跨重连复用），
     // 避免上个连接没等到成交回报的 cid 在本连接被误兜底投影。
     ctx.pending_terminal.clear();
@@ -305,16 +313,29 @@ fn inner_loop(h: &mut TraderHandle, handle: &Arc<CtpUserHandle>, ctx: &EventCont
         if handle.shutdown.load(Ordering::SeqCst) {
             return;
         }
+        let now = Instant::now();
+        // 看门狗：在途查询超时（错误/缺末包）强制释放闸门，避免永久卡死。
+        poll_active_timeout(&mut active, ctx, now);
         // 最高优先：建连后先全量预热合约表（乘数），收齐前不发起持仓查询，
         // 保证持仓成本能按 VolumeMultiple 折算成单价。
-        ensure_contracts_loaded(h, ctx, &mut active, &mut contracts_loaded);
+        ensure_contracts_loaded(h, ctx, &mut active, &mut contracts_loaded, &mut pacer, now);
         // 每轮都服务请求：下单/撤单即使有查询在途也立即执行；后台查询与前台
         // 查询的互斥由 issue_* 内部按 active 闸门 + 纯内核 plan_mailbox_drain 决定。
-        issue_background_or_mailbox(h, handle, ctx, &mut active, contracts_loaded);
+        issue_background_or_mailbox(
+            h,
+            handle,
+            ctx,
+            &mut active,
+            contracts_loaded,
+            &mut pacer,
+            now,
+        );
         match h.next_event(EVENT_POLL_TIMEOUT) {
             // 断线：active 随 return drop，在途 oneshot 关闭，前台得 RecvError。
             Some(CtpEvent::FrontDisconnected(_)) => return,
-            Some(CtpEvent::QueryEnd) if matches!(active, Some(ActiveQuery::Contracts)) => {
+            Some(CtpEvent::QueryEnd { request_id })
+                if contracts_query_completed(&active, request_id) =>
+            {
                 // 合约表收齐：翻预热标志（须在 finish 释放闸门前判定）。
                 contracts_loaded = true;
                 tracing::debug!(
@@ -322,12 +343,14 @@ fn inner_loop(h: &mut TraderHandle, handle: &Arc<CtpUserHandle>, ctx: &EventCont
                     count = ctx.instrument_dir.len(),
                     "CTP 合约表预热完成（交易所/乘数/最小变动价位已缓存）"
                 );
-                dispatch_event(CtpEvent::QueryEnd, handle, ctx, &mut active);
+                dispatch_event(CtpEvent::QueryEnd { request_id }, handle, ctx, &mut active);
             }
             Some(ev) => dispatch_event(ev, handle, ctx, &mut active),
             None => {
+                let now = Instant::now();
+                poll_active_timeout(&mut active, ctx, now);
                 // 空闲：先兜底「待终态对齐」超时项（成交帧异常丢失时按已知数据投影，
-                // 不悬挂订单）；闸门空闲再看去抖是否到点触发后台持仓对账。
+                // 不悬挂订单）；闸门空闲且流控就绪再看去抖是否到点触发后台持仓对账。
                 for (pending_cid, _expected) in ctx
                     .pending_terminal
                     .take_due(now_ms(), TERMINAL_TRADE_GRACE_MS)
@@ -340,8 +363,11 @@ fn inner_loop(h: &mut TraderHandle, handle: &Arc<CtpUserHandle>, ctx: &EventCont
                     // 超时兜底源自实时快照，不属于查询重放。
                     project_terminal(ctx, handle, &pending_cid, false);
                 }
-                if active.is_none() && ctx.debouncer.lock().unwrap().poll(now_ms()).is_some() {
-                    issue_back_positions(h, &mut active);
+                if active.is_none()
+                    && pacer.can_issue(now)
+                    && ctx.debouncer.lock().unwrap().poll(now_ms()).is_some()
+                {
+                    issue_back_positions(h, &mut active, &mut pacer, now);
                 }
             }
         }
@@ -350,7 +376,29 @@ fn inner_loop(h: &mut TraderHandle, handle: &Arc<CtpUserHandle>, ctx: &EventCont
 
 /// 当前唯一在途查询（单在途闸门的状态；前台 RPC 与后台对账共用，严格互斥）。
 /// 不派生 Debug：载荷含 oneshot::Sender。
-enum ActiveQuery {
+struct ActiveQuery {
+    kind: ActiveQueryKind,
+    /// 发起时的柜台请求编号：Error/QueryEnd 按此匹配，避免串台/误释放。
+    request_id: i32,
+    /// 发起时刻：看门狗按此计算是否超时。
+    started_at: Instant,
+    /// 首个匹配的错误；QueryEnd 收尾时据其走错误路径。
+    error: Option<QueryFailure>,
+}
+
+impl ActiveQuery {
+    fn new(kind: ActiveQueryKind, request_id: i32, started_at: Instant) -> Self {
+        Self {
+            kind,
+            request_id,
+            started_at,
+            error: None,
+        }
+    }
+}
+
+/// 在途查询的载荷（种类与缓冲/回执）。
+enum ActiveQueryKind {
     /// 建连后合约表预热：Instrument 行写入共享 InstrumentDir（交易所/乘数/tick），QueryEnd 仅释放闸门。
     /// 由 [`ensure_contracts_loaded`] 保证先于任何持仓查询完成。
     Contracts,
@@ -391,6 +439,109 @@ enum ActiveQuery {
     },
 }
 
+impl ActiveQueryKind {
+    fn name(&self) -> &'static str {
+        match self {
+            ActiveQueryKind::Contracts => "contracts",
+            ActiveQueryKind::FrontOrder { .. } => "front_order",
+            ActiveQueryKind::FrontPositions { .. } => "front_positions",
+            ActiveQueryKind::FrontBalance { .. } => "front_balance",
+            ActiveQueryKind::BackOrderReplay => "back_order_replay",
+            ActiveQueryKind::BackPositions { .. } => "back_positions",
+        }
+    }
+}
+
+/// 在途查询失败原因（首个 Rsp 错误或看门狗超时）。
+enum QueryFailure {
+    Rsp { code: i32, msg: String },
+    Timeout,
+}
+
+impl QueryFailure {
+    fn message(&self) -> String {
+        match self {
+            QueryFailure::Rsp { code, msg } => format!("CTP 查询失败（code={code}）：{msg}"),
+            QueryFailure::Timeout => {
+                format!("CTP 查询超时（{}s）", ACTIVE_QUERY_TIMEOUT.as_secs())
+            }
+        }
+    }
+}
+
+/// 查询流控节拍器：两次查询发起至少间隔 [`QUERY_PACE_INTERVAL`]。
+struct QueryPacer {
+    next_at: Instant,
+}
+
+impl QueryPacer {
+    fn new(now: Instant) -> Self {
+        Self { next_at: now }
+    }
+
+    fn can_issue(&self, now: Instant) -> bool {
+        now >= self.next_at
+    }
+
+    fn on_attempt(&mut self, now: Instant) {
+        self.next_at = now + QUERY_PACE_INTERVAL;
+    }
+}
+
+/// 看门狗轮询：在途查询超过 [`ACTIVE_QUERY_TIMEOUT`] 时记 Timeout 并强制收尾。
+fn poll_active_timeout(active: &mut Option<ActiveQuery>, ctx: &EventContext, now: Instant) -> bool {
+    let Some(aq) = active.as_ref() else {
+        return false;
+    };
+    let elapsed = now.saturating_duration_since(aq.started_at);
+    if elapsed < ACTIVE_QUERY_TIMEOUT {
+        return false;
+    }
+    let query = aq.kind.name();
+    let request_id = aq.request_id;
+    tracing::error!(
+        account = %ctx.account,
+        query,
+        request_id,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "CTP 查询超时，强制释放闸门"
+    );
+    if let Some(aq) = active.as_mut() {
+        if aq.error.is_none() {
+            aq.error = Some(QueryFailure::Timeout);
+        }
+    }
+    finish_active_query(ctx, active);
+    true
+}
+
+/// 合约预热是否可由本次 QueryEnd 判定完成（匹配 id、无错误）。
+fn contracts_query_completed(active: &Option<ActiveQuery>, request_id: i32) -> bool {
+    active.as_ref().is_some_and(|aq| {
+        aq.request_id == request_id
+            && matches!(&aq.kind, ActiveQueryKind::Contracts)
+            && aq.error.is_none()
+    })
+}
+
+/// 持仓快照投递：try_send 不阻塞会话线程；满队计数告警（下轮对账覆盖）。
+fn send_positions_bridge(ctx: &EventContext, positions: Vec<crate::api::PositionInfo>) {
+    match ctx.tx.try_send(BridgeEvent::Positions(positions)) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            let dropped = ctx.bridge_dropped.fetch_add(1, Ordering::SeqCst) + 1;
+            tracing::warn!(
+                account = %ctx.account,
+                dropped,
+                "事件桥已满，持仓快照丢弃（下轮对账覆盖）"
+            );
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!(account = %ctx.account, "事件桥已关闭，持仓快照丢弃");
+        }
+    }
+}
+
 /// 建连后合约表预热（仅本连接一次）：发起全量合约查询，Instrument 行经
 /// `dispatch_event` 写入 [`InstrumentDir`]，QueryEnd 释放闸门后才放行持仓查询。
 ///
@@ -401,12 +552,20 @@ fn ensure_contracts_loaded(
     ctx: &EventContext,
     active: &mut Option<ActiveQuery>,
     loaded: &mut bool,
+    pacer: &mut QueryPacer,
+    now: Instant,
 ) {
-    if *loaded || active.is_some() {
+    if *loaded || active.is_some() || !pacer.can_issue(now) {
         return;
     }
-    if h.query_instruments() == 0 {
-        *active = Some(ActiveQuery::Contracts);
+    let (ret, request_id) = h.query_instruments();
+    pacer.on_attempt(now);
+    if ret == 0 {
+        *active = Some(ActiveQuery::new(
+            ActiveQueryKind::Contracts,
+            request_id,
+            now,
+        ));
         tracing::debug!(account = %ctx.account, "CTP 合约表预热：已发起全量合约查询（乘数）");
     }
     // 受理失败：loaded 仍 false、不占位，下轮重试。
@@ -425,27 +584,36 @@ fn issue_background_or_mailbox(
     ctx: &EventContext,
     active: &mut Option<ActiveQuery>,
     contracts_loaded: bool,
+    pacer: &mut QueryPacer,
+    now: Instant,
 ) {
     use crate::ctp::mailbox::{plan_mailbox_drain, MailboxAction};
-    // ①② 后台查询仅在闸门空闲时发起；在途时保留标志（不消费），下一轮再试。
-    if active.is_none() {
+    let query_blocked = active.is_some() || !pacer.can_issue(now);
+    // ①② 后台查询仅在闸门空闲且流控就绪时发起；未就绪保留标志（不 swap），下一轮再试。
+    if !query_blocked {
         // ① 重连委托重放（优先，保证状态恢复先于持仓；不依赖乘数）。
         if handle.flags.query_orders.swap(false, Ordering::SeqCst) {
-            if h.query_orders("") == 0 {
-                *active = Some(ActiveQuery::BackOrderReplay);
+            let (ret, request_id) = h.query_orders("");
+            pacer.on_attempt(now);
+            if ret == 0 {
+                *active = Some(ActiveQuery::new(
+                    ActiveQueryKind::BackOrderReplay,
+                    request_id,
+                    now,
+                ));
             }
             return;
         }
         // ② 去抖/全量持仓对账——必须等合约乘数预热完成，否则单价折算缺除数。
         if contracts_loaded && handle.flags.query_positions.swap(false, Ordering::SeqCst) {
-            issue_back_positions(h, active);
+            issue_back_positions(h, active, pacer, now);
             return;
         }
     }
-    // ③ 前台信箱：传入真实在途状态，下单/撤单（Run）恒执行、查询按闸门 Issue/Defer。
-    match plan_mailbox_drain(handle.mailbox.take_next(), active.is_some()) {
+    // ③ 前台信箱：传入真实受阻状态，下单/撤单（Run）恒执行、查询按闸门 Issue/Defer。
+    match plan_mailbox_drain(handle.mailbox.take_next(), query_blocked) {
         MailboxAction::Run(req) => run_command(h, ctx, req),
-        MailboxAction::Issue(req) => issue_front_query(h, active, req),
+        MailboxAction::Issue(req) => issue_front_query(h, active, req, pacer, now),
         MailboxAction::Defer(req) => handle.mailbox.requeue_front(req),
         MailboxAction::Empty => {}
     }
@@ -1033,9 +1201,20 @@ fn submit_cancel(
 
 /// 发起后台持仓对账；受理码非 0（流控/未就绪）不占位，下一轮重试。
 /// 调用方须保证当前无在途查询（active 为 None）。
-fn issue_back_positions(h: &mut TraderHandle, active: &mut Option<ActiveQuery>) {
-    if h.query_positions() == 0 {
-        *active = Some(ActiveQuery::BackPositions { rows: Vec::new() });
+fn issue_back_positions(
+    h: &mut TraderHandle,
+    active: &mut Option<ActiveQuery>,
+    pacer: &mut QueryPacer,
+    now: Instant,
+) {
+    let (ret, request_id) = h.query_positions();
+    pacer.on_attempt(now);
+    if ret == 0 {
+        *active = Some(ActiveQuery::new(
+            ActiveQueryKind::BackPositions { rows: Vec::new() },
+            request_id,
+            now,
+        ));
     }
 }
 
@@ -1044,6 +1223,8 @@ fn issue_front_query(
     h: &mut TraderHandle,
     active: &mut Option<ActiveQuery>,
     req: crate::ctp::mailbox::SessionRequest,
+    pacer: &mut QueryPacer,
+    now: Instant,
 ) {
     use crate::ctp::mailbox::{QueryBalanceJob, QueryOrderJob, QueryPositionsJob, SessionRequest};
     match req {
@@ -1054,39 +1235,57 @@ fn issue_front_query(
             order_ref_hint,
             reply,
         }) => {
-            if h.query_orders(&instrument) == 0 {
+            let (ret, request_id) = h.query_orders(&instrument);
+            pacer.on_attempt(now);
+            if ret == 0 {
                 // 快照当前登录交易日（夜盘由柜台归属次日），QueryEnd 据此判非今日历史单。
                 let trading_day = h.trading_day().to_string();
-                *active = Some(ActiveQuery::FrontOrder {
-                    instrument,
-                    client_order_id,
-                    exchange_order_id,
-                    hint: order_ref_hint,
-                    trading_day,
-                    rows: Vec::new(),
-                    reply: Some(reply),
-                });
+                *active = Some(ActiveQuery::new(
+                    ActiveQueryKind::FrontOrder {
+                        instrument,
+                        client_order_id,
+                        exchange_order_id,
+                        hint: order_ref_hint,
+                        trading_day,
+                        rows: Vec::new(),
+                        reply: Some(reply),
+                    },
+                    request_id,
+                    now,
+                ));
             } else {
                 // 流控/未就绪：查询本身失败 ≠ 订单不存在，回 Unavailable。
                 let _ = reply.send(crate::api::OrderLookup::Unavailable);
             }
         }
         SessionRequest::QueryPositions(QueryPositionsJob { reply }) => {
-            if h.query_positions() == 0 {
-                *active = Some(ActiveQuery::FrontPositions {
-                    rows: Vec::new(),
-                    reply: Some(reply),
-                });
+            let (ret, request_id) = h.query_positions();
+            pacer.on_attempt(now);
+            if ret == 0 {
+                *active = Some(ActiveQuery::new(
+                    ActiveQueryKind::FrontPositions {
+                        rows: Vec::new(),
+                        reply: Some(reply),
+                    },
+                    request_id,
+                    now,
+                ));
             } else {
                 let _ = reply.send(Err(anyhow::anyhow!("CTP 持仓查询受理失败（流控/未就绪）")));
             }
         }
         SessionRequest::QueryBalance(QueryBalanceJob { reply }) => {
-            if h.query_trading_account() == 0 {
-                *active = Some(ActiveQuery::FrontBalance {
-                    row: None,
-                    reply: Some(reply),
-                });
+            let (ret, request_id) = h.query_trading_account();
+            pacer.on_attempt(now);
+            if ret == 0 {
+                *active = Some(ActiveQuery::new(
+                    ActiveQueryKind::FrontBalance {
+                        row: None,
+                        reply: Some(reply),
+                    },
+                    request_id,
+                    now,
+                ));
             } else {
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "CTP 资金账户查询受理失败（流控/未就绪）"
@@ -1158,6 +1357,8 @@ pub(crate) struct EventContext {
     pub split_max_volume_exchanges: Vec<String>,
     /// 事件桥发送端；随会话线程结束（EventContext drop）而关闭，消费任务随之退出。
     pub tx: tokio::sync::mpsc::Sender<BridgeEvent>,
+    /// 持仓快照桥因队满被丢弃的累计计数（try_send 非阻塞；下轮对账覆盖）。
+    pub bridge_dropped: AtomicU64,
     /// 线程内去抖器（复用跨所通用纯决策内核）。
     pub debouncer: Arc<std::sync::Mutex<crate::reconcile::ReconcileDebouncer>>,
 }
@@ -1259,8 +1460,8 @@ fn dispatch_event(
             forward_order_snapshot(ctx, handle, snap, false);
         }
         // 当日报单查询行：按在途闸门分流——前台查单缓冲，后台重放走订单桥。
-        CtpEvent::OrderQuery(s) => match active {
-            Some(ActiveQuery::FrontOrder { rows, .. }) => rows.push(s),
+        CtpEvent::OrderQuery(s) => match active.as_mut().map(|a| &mut a.kind) {
+            Some(ActiveQueryKind::FrontOrder { rows, .. }) => rows.push(s),
             // 后台重放（或无在途查询的防御情形）：与实时回报同路径透传，
             // 但标记 replay=true，通知层据此不播（只恢复业务状态）。
             _ => forward_order_snapshot(ctx, handle, s, true),
@@ -1339,7 +1540,10 @@ fn dispatch_event(
         // 合约预热行：写进程级共享静态目录（交易所/乘数/最小变动价位），
         // 仅在合约查询在途时接收（其余情形忽略，避免无在途查询的杂散行污染）。
         CtpEvent::Instrument(i) => {
-            if matches!(active, Some(ActiveQuery::Contracts)) {
+            if matches!(
+                active.as_ref().map(|a| &a.kind),
+                Some(ActiveQueryKind::Contracts)
+            ) {
                 ctx.instrument_dir.remember(i);
             }
         }
@@ -1347,9 +1551,10 @@ fn dispatch_event(
             // 仅缓冲柜台**原始行**：SHFE 同 (合约,方向) 的今/昨仓是两行，逐行映射会
             // 向上游泄漏两条仓位。聚合（按乘数折算单价 + 今昨喂路由表）推迟到
             // QueryEnd 收齐后在 finalize_position_batch 一次完成。
-            match active {
+            match active.as_mut().map(|a| &mut a.kind) {
                 Some(
-                    ActiveQuery::FrontPositions { rows, .. } | ActiveQuery::BackPositions { rows },
+                    ActiveQueryKind::FrontPositions { rows, .. }
+                    | ActiveQueryKind::BackPositions { rows },
                 ) => {
                     rows.push(p);
                 }
@@ -1359,19 +1564,51 @@ fn dispatch_event(
             }
         }
         // 资金账户应答：仅在按需余额查询在途时缓冲；无在途查询的杂散行忽略。
-        CtpEvent::TradingAccount(a) => match active {
-            Some(ActiveQuery::FrontBalance { row, .. }) => *row = Some(a),
+        CtpEvent::TradingAccount(a) => match active.as_mut().map(|a| &mut a.kind) {
+            Some(ActiveQueryKind::FrontBalance { row, .. }) => *row = Some(a),
             _ => tracing::debug!(
                 account = %ctx.account,
                 "收到无在途余额查询的资金账户行，已忽略"
             ),
         },
-        CtpEvent::QueryEnd => finish_active_query(ctx, active),
-        CtpEvent::Error { code, msg } => {
+        CtpEvent::QueryEnd { request_id } => {
+            // 仅匹配在途查询的 request_id 才释放；重复/异 id 一律忽略，
+            // 避免上一查询的迟到 QueryEnd 误释放下一查询。
+            if active
+                .as_ref()
+                .is_some_and(|aq| aq.request_id == request_id)
+            {
+                finish_active_query(ctx, active);
+            } else {
+                tracing::debug!(
+                    account = %ctx.account,
+                    request_id,
+                    "忽略不匹配的 QueryEnd（重复/异 id）"
+                );
+            }
+        }
+        CtpEvent::Error {
+            code,
+            msg,
+            request_id,
+        } => match active.as_mut() {
+            Some(aq) if request_id != 0 && aq.request_id == request_id => {
+                // 首个匹配错误记入在途查询，等待随后的 QueryEnd（或看门狗）收尾。
+                if aq.error.is_none() {
+                    aq.error = Some(QueryFailure::Rsp {
+                        code,
+                        msg: msg.clone(),
+                    });
+                }
+                tracing::warn!(
+                    account = %ctx.account, code, %msg, request_id,
+                    "CTP 查询错误回报"
+                );
+            }
             // 报单拒/撤单异步拒绝（24/25/26 等）：终态以 on_rtn_order 为准，
             // 此处仅中文 warn 可诊断（不据错误码臆测收敛订单状态）。
-            tracing::warn!(account = %ctx.account, code, %msg, "CTP 错误回报");
-        }
+            _ => tracing::warn!(account = %ctx.account, code, %msg, request_id, "CTP 错误回报"),
+        },
         // 连接/登录/合约事件由会话状态机或后续规则同步处理。
         _ => {}
     }
@@ -1903,13 +2140,14 @@ fn group_position_rows(
 
 /// 一次查询收齐（QueryEnd）：按在途查询种类前台 oneshot / 后台桥收尾，并清空闸门。
 fn finish_active_query(ctx: &EventContext, active: &mut Option<ActiveQuery>) {
-    let Some(current) = active.take() else {
+    let Some(ActiveQuery { kind, error, .. }) = active.take() else {
         return;
     };
-    match current {
+    match kind {
         // 合约预热收尾：Instrument 行已逐条写入共享 InstrumentDir，这里仅释放闸门。
-        ActiveQuery::Contracts => {}
-        ActiveQuery::FrontOrder {
+        // 是否翻 contracts_loaded 由 inner_loop 按 error.is_none() 判定。
+        ActiveQueryKind::Contracts => {}
+        ActiveQueryKind::FrontOrder {
             instrument,
             client_order_id,
             exchange_order_id,
@@ -1918,61 +2156,91 @@ fn finish_active_query(ctx: &EventContext, active: &mut Option<ActiveQuery>) {
             rows,
             reply,
         } => {
-            // 多物理腿（跨今昨/按上限拆单）：当日委托查询只能命中单腿，不能把
-            // 单腿状态当整单终态；返回 Unavailable 让上层下轮再查，等全部腿终态
-            // 由 leg_table 聚合。单腿/短 cid（registry 无映射，expected_legs=0）
-            // 保持原有匹配与历史单收口行为。
-            let expected_legs = ctx.order_refs.count_of_cid(&client_order_id);
-            let lookup = if expected_legs > 1 {
+            let lookup = if error.is_some() {
+                // 查询本身出错：不能把未查清的订单判为不存在/终态，回 Unavailable。
                 crate::api::OrderLookup::Unavailable
             } else {
-                // 纯匹配：系统号优先，其次受理态 OrderRef，再次 registry 反查 hint。
-                match select_order(&rows, &exchange_order_id, hint.as_deref()) {
-                    Some(s) => crate::api::OrderLookup::Found(
-                        crate::ctp::mapping::order_state_from_snapshot(s),
-                    ),
-                    // 查无分流：CTP 只查当日报单——eid 交易日早于当前交易日的历史单查无是
-                    // 确定的，收口 Found(Canceled)；其余（当日报单/无日期/参照日缺失）保持
-                    // Unavailable，下轮再试，绝不把在途 UNKNOWN 单误判（也不返回 NotExists
-                    // 以避免上层 REJECTED 语义）。
-                    None if is_stale_historical_order(&exchange_order_id, &trading_day) => {
-                        canceled_historical_lookup(&instrument, &exchange_order_id)
+                // 多物理腿（跨今昨/按上限拆单）：当日委托查询只能命中单腿，不能把
+                // 单腿状态当整单终态；返回 Unavailable 让上层下轮再查，等全部腿终态
+                // 由 leg_table 聚合。单腿/短 cid（registry 无映射，expected_legs=0）
+                // 保持原有匹配与历史单收口行为。
+                let expected_legs = ctx.order_refs.count_of_cid(&client_order_id);
+                if expected_legs > 1 {
+                    crate::api::OrderLookup::Unavailable
+                } else {
+                    // 纯匹配：系统号优先，其次受理态 OrderRef，再次 registry 反查 hint。
+                    match select_order(&rows, &exchange_order_id, hint.as_deref()) {
+                        Some(s) => crate::api::OrderLookup::Found(
+                            crate::ctp::mapping::order_state_from_snapshot(s),
+                        ),
+                        // 查无分流：CTP 只查当日报单——eid 交易日早于当前交易日的历史单查无是
+                        // 确定的，收口 Found(Canceled)；其余（当日报单/无日期/参照日缺失）保持
+                        // Unavailable，下轮再试，绝不把在途 UNKNOWN 单误判（也不返回 NotExists
+                        // 以避免上层 REJECTED 语义）。
+                        None if is_stale_historical_order(&exchange_order_id, &trading_day) => {
+                            canceled_historical_lookup(&instrument, &exchange_order_id)
+                        }
+                        None => crate::api::OrderLookup::Unavailable,
                     }
-                    None => crate::api::OrderLookup::Unavailable,
                 }
             };
             if let Some(reply) = reply {
                 let _ = reply.send(lookup);
             }
         }
-        ActiveQuery::FrontPositions { rows, reply } => {
-            // QueryEnd 收齐：原始行聚合为整合仓位（顺带喂 PositionDir）。
-            // 合法空仓 = Ok(空)；断线场景由 Sender drop 传递，不在此伪造错误。
-            let positions = finalize_position_batch(ctx, rows);
-            if let Some(reply) = reply {
-                let _ = reply.send(Ok(positions));
+        ActiveQueryKind::FrontPositions { rows, reply } => {
+            if let Some(error) = error {
+                // 查询错误/超时：显式 Err，不聚合空仓、不写 PositionDir。
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(anyhow::anyhow!(error.message())));
+                }
+            } else {
+                // QueryEnd 收齐：原始行聚合为整合仓位（顺带喂 PositionDir）。
+                // 合法空仓 = Ok(空)；断线场景由 Sender drop 传递，不在此伪造错误。
+                let positions = finalize_position_batch(ctx, rows);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(positions));
+                }
             }
         }
-        ActiveQuery::FrontBalance { row, reply } => {
-            // QueryEnd 收齐：柜台正常回一行资金账户；无行（查询错误/柜台异常）
-            // 显式回 Err——绝不返回空余额冒充"账户没钱"。
-            let result = match row {
-                Some(snapshot) => crate::ctp::mapping::balance_info_from_snapshot(&snapshot)
-                    .map(|balance| vec![balance]),
-                None => Err(anyhow::anyhow!("CTP 资金账户查询未返回数据")),
+        ActiveQueryKind::FrontBalance { row, reply } => {
+            let result = if let Some(error) = error {
+                Err(anyhow::anyhow!(error.message()))
+            } else {
+                // QueryEnd 收齐：柜台正常回一行资金账户；无行（查询错误/柜台异常）
+                // 显式回 Err——绝不返回空余额冒充"账户没钱"。
+                match row {
+                    Some(snapshot) => crate::ctp::mapping::balance_info_from_snapshot(&snapshot)
+                        .map(|balance| vec![balance]),
+                    None => Err(anyhow::anyhow!("CTP 资金账户查询未返回数据")),
+                }
             };
             if let Some(reply) = reply {
                 let _ = reply.send(result);
             }
         }
-        ActiveQuery::BackOrderReplay => {
+        ActiveQueryKind::BackOrderReplay => {
             // 重放行已在 OrderQuery 分支逐条透传订单桥，QueryEnd 仅释放闸门。
+            if let Some(error) = error {
+                tracing::warn!(
+                    account = %ctx.account,
+                    msg = %error.message(),
+                    "CTP 后台委托重放查询失败"
+                );
+            }
         }
-        ActiveQuery::BackPositions { rows } => {
-            // 后台对账：原始行聚合为整合仓位（今/昨明细喂 PositionDir），整批经持仓桥。
-            let positions = finalize_position_batch(ctx, rows);
-            if let Err(e) = ctx.tx.blocking_send(BridgeEvent::Positions(positions)) {
-                tracing::warn!(account = %ctx.account, "事件桥已关闭，持仓快照丢弃：{e}");
+        ActiveQueryKind::BackPositions { rows } => {
+            if let Some(error) = error {
+                // 错误批跳过聚合/桥投递，避免用半截/空快照覆盖上游持仓。
+                tracing::warn!(
+                    account = %ctx.account,
+                    msg = %error.message(),
+                    "CTP 后台持仓查询失败，跳过本轮对账聚合"
+                );
+            } else {
+                // 后台对账：原始行聚合为整合仓位（今/昨明细喂 PositionDir），整批经持仓桥。
+                let positions = finalize_position_batch(ctx, rows);
+                send_positions_bridge(ctx, positions);
             }
         }
     }

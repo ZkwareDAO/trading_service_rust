@@ -242,6 +242,7 @@ impl CtpVenueConnector {
             close_today_yesterday_exchanges: self.config.close_today_yesterday_exchanges.clone(),
             split_max_volume_exchanges: self.config.split_max_volume_exchanges.clone(),
             tx,
+            bridge_dropped: std::sync::atomic::AtomicU64::new(0),
             debouncer: Arc::new(Mutex::new(crate::reconcile::ReconcileDebouncer::new(
                 account_stream_millis(self.debounce),
                 account_stream_millis(self.full_interval),

@@ -137,53 +137,53 @@ impl TraderHandle {
         Ok(self.api.req_order_insert(&mut field, id))
     }
 
-    /// 发起全量合约查询（保留空字段即查全部），返回柜台受理码。
+    /// 发起全量合约查询（保留空字段即查全部），返回 `(柜台受理码, request_id)`。
     ///
     /// 查询流控 1 秒/次；结果经 `CtpEvent::Instrument` 逐条返回。
-    pub fn query_instruments(&mut self) -> i32 {
+    pub fn query_instruments(&mut self) -> (i32, i32) {
         let mut req = ctp2rs::v1alpha1::CThostFtdcQryInstrumentField::default();
         let id = self.session.request_id();
-        self.api.req_qry_instrument(&mut req, id)
+        (self.api.req_qry_instrument(&mut req, id), id)
     }
 
-    /// 发起持仓查询，返回柜台受理码。
+    /// 发起持仓查询，返回 `(柜台受理码, request_id)`。
     ///
     /// 结果经 `CtpEvent::Position` 逐条返回（含数量为 0 的行，上层自行过滤）。
-    pub fn query_positions(&mut self) -> i32 {
+    pub fn query_positions(&mut self) -> (i32, i32) {
         let mut req = ctp2rs::v1alpha1::CThostFtdcQryInvestorPositionField::default();
         encode_fixed(&mut req.BrokerID, &self.account.broker_id);
         encode_fixed(&mut req.InvestorID, self.account.effective_investor_id());
         let id = self.session.request_id();
-        self.api.req_qry_investor_position(&mut req, id)
+        (self.api.req_qry_investor_position(&mut req, id), id)
     }
 
-    /// 发起资金账户查询，返回柜台受理码。
+    /// 发起资金账户查询，返回 `(柜台受理码, request_id)`。
     ///
     /// 结果经 `CtpEvent::TradingAccount` 返回，`CtpEvent::QueryEnd` 表示收齐。
-    pub fn query_trading_account(&mut self) -> i32 {
+    pub fn query_trading_account(&mut self) -> (i32, i32) {
         let mut req = ctp2rs::v1alpha1::CThostFtdcQryTradingAccountField::default();
         encode_fixed(&mut req.BrokerID, &self.account.broker_id);
         encode_fixed(&mut req.InvestorID, self.account.effective_investor_id());
         let id = self.session.request_id();
-        self.api.req_qry_trading_account(&mut req, id)
+        (self.api.req_qry_trading_account(&mut req, id), id)
     }
 
-    /// 发起当日成交查询，返回柜台受理码。
+    /// 发起当日成交查询，返回 `(柜台受理码, request_id)`。
     ///
     /// 结果经 `CtpEvent::Trade` 逐条返回，`CtpEvent::QueryEnd` 表示收齐。
-    pub fn query_trades(&mut self) -> i32 {
+    pub fn query_trades(&mut self) -> (i32, i32) {
         let mut req = ctp2rs::v1alpha1::CThostFtdcQryTradeField::default();
         encode_fixed(&mut req.BrokerID, &self.account.broker_id);
         encode_fixed(&mut req.InvestorID, self.account.effective_investor_id());
         let id = self.session.request_id();
-        self.api.req_qry_trade(&mut req, id)
+        (self.api.req_qry_trade(&mut req, id), id)
     }
 
-    /// 发起当日报单查询，返回柜台受理码。
+    /// 发起当日报单查询，返回 `(柜台受理码, request_id)`。
     ///
     /// `instrument` 非空时只查该合约；结果经 `CtpEvent::Order` 逐条返回，
     /// `CtpEvent::QueryEnd` 表示全部记录已收齐（不再依赖固定超时）。
-    pub fn query_orders(&mut self, instrument: &str) -> i32 {
+    pub fn query_orders(&mut self, instrument: &str) -> (i32, i32) {
         let mut req = ctp2rs::v1alpha1::CThostFtdcQryOrderField::default();
         encode_fixed(&mut req.BrokerID, &self.account.broker_id);
         encode_fixed(&mut req.InvestorID, self.account.effective_investor_id());
@@ -191,7 +191,7 @@ impl TraderHandle {
             encode_fixed(&mut req.InstrumentID, instrument);
         }
         let id = self.session.request_id();
-        self.api.req_qry_order(&mut req, id)
+        (self.api.req_qry_order(&mut req, id), id)
     }
 
     /// 发起撤单，返回柜台受理码（0=受理；非 0 如 24/25/26 见错误表）。

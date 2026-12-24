@@ -126,15 +126,20 @@ pub enum CtpEvent {
         msg: String,
     },
     /// 报单被拒/错误回报。
-    Error { code: i32, msg: String },
+    Error {
+        code: i32,
+        msg: String,
+        /// 柜台请求编号（查询请求按此匹配在途闸门；非查询错误为 0）。
+        request_id: i32,
+    },
     /// 合约信息（查询应答逐条返回）。
     Instrument(InstrumentInfo),
     /// 持仓信息（查询应答逐条返回；数量为 0 的行柜台也会推送，由上层过滤）。
     Position(PositionSnapshot),
     /// 资金账户信息（`on_rsp_qry_trading_account` 应答，通常一行）。
     TradingAccount(TradingAccountSnapshot),
-    /// 查询应答结束（`is_last=true`），标志一次分页查询的所有记录已收齐。
-    QueryEnd,
+    /// 查询应答结束（`is_last=true` 或错误帧），携带请求编号供在途闸门匹配。
+    QueryEnd { request_id: i32 },
 }
 
 /// 资金账户快照（柜台 `CThostFtdcTradingAccountField` 的安全副本）。
