@@ -32,18 +32,19 @@
 - 回归：存量单测全绿（QueryEnd/Error 签名迁移）。
 
 ## 验证命令（WSL）
-`cargo test -p trading-exchange ctp`；`cargo test -p trading-service`；`cargo fmt --check && cargo clippy -p trading-exchange -p trading-service --all-targets -- -D warnings`。CRG update/detect_changes（不提交 `.code-review-graph/`）；无 `check-doc-size.sh`，`wc -c≤6144`。
+`cargo test -p trading-exchange --features ctp ctp`；`cargo test -p trading-service --features ctp`；`cargo fmt --check && cargo clippy -p trading-exchange -p trading-service --all-targets -- -D warnings`。CRG update/detect_changes（不提交 `.code-review-graph/`）；无 `check-doc-size.sh`，`wc -c≤6144`。
 
 ## 风险 / 待确认
 - 17:06Z 卡闸帧待 15:12 取证回填；a–c 覆盖三类错误路径。
 - 看门狗不消除单次 10s 50001（api.rs:52/71）；是否放宽待定。
 - 超时后迟到行无 id 隔离（低风险，同会话串行）。
 
-## 交付点（实施轮）
-分支 `fix/w35-ctp-query-gate`@`origin/main@013177d`；仅动 `crates/trading-exchange/src/ctp/**`；提交 `test: 复现 W35 查询闸门卡死 [W35]`→`fix: 修复 CTP 查询闸门 [W35]`（Co-Authored-By）。交付：分支+sha、改动清单、红→绿用例/输出、fmt/clippy、CRG、残留项。
+## 交付点
+分支 `fix/w35-ctp-query-gate`@`9122e16`（红测 68f7f39、fixture 0c1ef55）；证据见 §修订。
 
 ## 红线
 不改生产、不合流不部署；只动声明文件（本轮仅本 plan）；不装/改插件；不碰 W34 分支/worktree；不打印 key/凭证；本轮不写业务代码。
 
 ## 修订
-- 占位：待 17:06Z 卡闸帧取证（15:12）回填。
+- 2026-12-24 dev 完成 @9122e16（红测 68f7f39、fixture 0c1ef55）；测试命令更正 `--features ctp`；证据 r2c/2026-12-24/W35-CTP-查询闸门-修复证据-2026-12-24.md。
+- 待 17:06Z 卡闸帧取证（15:12）回填。
