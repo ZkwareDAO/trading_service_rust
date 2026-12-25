@@ -674,11 +674,12 @@ mod tests {
         )
     }
 
-    /// 默认档案注册表（-20% / -20%），与生产默认阈值一致。
+    /// 默认档案注册表（-20% / -20%，polymarket 未配置不告警），与生产默认一致。
     fn default_profiles() -> Arc<profile::NotifyProfiles> {
         Arc::new(profile::NotifyProfiles::from_config(
             dec("-0.20"),
             dec("-0.20"),
+            None,
         ))
     }
 

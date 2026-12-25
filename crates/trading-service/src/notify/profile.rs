@@ -86,10 +86,15 @@ pub struct NotifyProfiles {
 }
 
 impl NotifyProfiles {
-    /// 按两个独立 CLI 阈值构造注册表（均为比率口径，如 -0.20）。
+    /// 按各交易所独立阈值构造注册表（均为比率口径，如 -0.20）。
     ///
+    /// `polymarket_roi` 缺省 `None` = polymarket 不参与 ROI 告警；
     /// 登记项见计划 §5；未登记交易所走 [`VenueNotifyProfile::default_profile`]。
-    pub fn from_config(deribit_roi: Decimal, ctp_roi: Decimal) -> Self {
+    pub fn from_config(
+        deribit_roi: Decimal,
+        ctp_roi: Decimal,
+        polymarket_roi: Option<Decimal>,
+    ) -> Self {
         // CTP 主档案与物理腿通知档案（`ctp-leg`）除告警阈值外完全一致：
         // 腿事件标题/文案相同，exchange 仍为 "ctp" 供 ROI 查本地仓位。
         let ctp_profile = |alert_threshold: Option<Decimal>| VenueNotifyProfile {
@@ -124,14 +129,15 @@ impl NotifyProfiles {
             // 一单两腿（SHFE 平今/平昨）的物理腿通知专用来源；不参与告警。
             ("ctp-leg", ctp_profile(None)),
             // Polymarket 预测市场：份额现货口径（leverage=1，ROI 即 USDC 成本收益率，
-            // -20% 阈值直接成立）；告警阈值沿用 deribit CLI 值（原实现即两所共用
-            // 同一 --roi-alert-threshold-pct），播报走交易所快照（products=spot）。
+            // -20% 阈值直接成立）；告警阈值来自独立配置
+            // `polymarket_roi_alert_threshold_pct`，缺省 None = 不参与 ROI 告警；
+            // 播报走交易所快照（products=spot）。
             (
                 "polymarket",
                 VenueNotifyProfile {
                     exchange: "polymarket",
                     close_roi: CloseRoiBasis::Cost,
-                    alert_threshold: Some(deribit_roi),
+                    alert_threshold: polymarket_roi,
                     report_source: ReportSource::ExchangeSnapshot,
                     report_leverage: ReportLeverageLine::ExchangeMultiple,
                     order_events: None,
@@ -165,7 +171,7 @@ mod tests {
     fn registry_deribit_profile_matches_legacy_behavior() {
         // deribit 档案必须与引入档案前完全一致：成本口径 ROI、交易所快照播报、
         // 杠杆倍数行、DeribitPositions 订单播报、不去重。
-        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"));
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"), None);
         let p = profiles.get("deribit");
 
         assert_eq!(p.exchange, "deribit");
@@ -187,7 +193,7 @@ mod tests {
     fn registry_ctp_profile_uses_margin_and_local_positions() {
         // CTP 档案：保证金口径 ROI、本地仓位播报、保证金比例行、
         // CtpPositions 订单播报（合约）、需要去重。
-        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"));
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"), None);
         let p = profiles.get("ctp");
 
         assert_eq!(p.exchange, "ctp");
@@ -214,9 +220,9 @@ mod tests {
 
     #[test]
     fn registry_polymarket_profile_alerts_with_snapshot_source() {
-        // Polymarket 档案：成本口径 ROI、deribit CLI 阈值（两所共用）、交易所快照
+        // Polymarket 档案：成本口径 ROI、显式配置的独立阈值生效、交易所快照
         // 播报、杠杆倍数行、不播订单事件（成交走通用 deliver 文案）。
-        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"));
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"), Some(dec("-0.20")));
         let p = profiles.get("polymarket");
 
         assert_eq!(p.exchange, "polymarket");
@@ -229,9 +235,24 @@ mod tests {
     }
 
     #[test]
+    fn registry_polymarket_profile_is_silent_when_threshold_unset() {
+        // 缺省未配置 polymarket 阈值：档案仍登记（播报走快照），但不参与 ROI 告警。
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"), None);
+        let p = profiles.get("polymarket");
+
+        assert_eq!(p.exchange, "polymarket");
+        assert_eq!(p.close_roi, CloseRoiBasis::Cost);
+        assert_eq!(p.alert_threshold, None);
+        assert_eq!(p.report_source, ReportSource::ExchangeSnapshot);
+        assert_eq!(p.report_leverage, ReportLeverageLine::ExchangeMultiple);
+        assert_eq!(p.order_events, None);
+        assert!(!p.dedup_order_events);
+    }
+
+    #[test]
     fn unknown_exchange_gets_legacy_default_profile() {
         // 未登记交易所（binance/hyperliquid 及其它）：默认档案 = 改造前行为。
-        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"));
+        let profiles = NotifyProfiles::from_config(dec("-0.20"), dec("-0.30"), None);
         for exchange in ["binance", "hyperliquid", "unknown-venue"] {
             let p = profiles.get(exchange);
             assert_eq!(p.exchange, "", "exchange={exchange}");
@@ -254,10 +275,14 @@ mod tests {
 
     #[test]
     fn alert_thresholds_are_independent_per_venue() {
-        // deribit 与 CTP 阈值互不影响（CLI 两个参数各自生效）。
-        let profiles = NotifyProfiles::from_config(dec("-0.05"), dec("-0.75"));
+        // deribit / CTP / polymarket 阈值互不影响（各自独立配置）。
+        let profiles = NotifyProfiles::from_config(dec("-0.05"), dec("-0.75"), Some(dec("-0.50")));
         assert_eq!(profiles.get("deribit").alert_threshold, Some(dec("-0.05")));
         assert_eq!(profiles.get("ctp").alert_threshold, Some(dec("-0.75")));
+        assert_eq!(
+            profiles.get("polymarket").alert_threshold,
+            Some(dec("-0.50"))
+        );
         // 未登记交易所不受任何阈值影响。
         assert_eq!(profiles.get("binance").alert_threshold, None);
     }

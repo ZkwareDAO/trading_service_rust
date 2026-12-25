@@ -110,6 +110,8 @@ pub struct NotifyConfig {
     pub deribit_roi_alert_threshold_pct: f64,
     /// CTP ROI 告警阈值（**百分数**，默认 -20；比率 = 该值 / 100）。
     pub ctp_roi_alert_threshold_pct: f64,
+    /// Polymarket ROI 告警阈值（**百分数**）；`None` = 不告警（缺省）。
+    pub polymarket_roi_alert_threshold_pct: Option<f64>,
     /// Polymarket condition_id → Gamma 到期日的内存缓存 TTL（秒）。
     pub polymarket_expiry_cache_ttl_secs: u64,
     /// 单轮 Gamma 批量查询总 deadline（毫秒，最大 10000）。
@@ -121,6 +123,7 @@ impl Default for NotifyConfig {
         Self {
             deribit_roi_alert_threshold_pct: DEFAULT_ROI_ALERT_THRESHOLD_PCT,
             ctp_roi_alert_threshold_pct: DEFAULT_CTP_ROI_ALERT_THRESHOLD_PCT,
+            polymarket_roi_alert_threshold_pct: None,
             polymarket_expiry_cache_ttl_secs:
                 crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS,
             polymarket_expiry_total_budget_ms:
@@ -143,6 +146,7 @@ impl NotifyConfig {
         crate::notify::profile::NotifyProfiles::from_config(
             ratio(self.deribit_roi_alert_threshold_pct),
             ratio(self.ctp_roi_alert_threshold_pct),
+            self.polymarket_roi_alert_threshold_pct.map(ratio),
         )
     }
 
@@ -162,6 +166,14 @@ impl NotifyConfig {
         if !ctp.is_finite() {
             anyhow::bail!("[notify] ctp_roi_alert_threshold_pct 必须是有限数值，实际 {ctp}");
         }
+        let polymarket = s.polymarket_roi_alert_threshold_pct;
+        if let Some(polymarket) = polymarket {
+            if !polymarket.is_finite() {
+                anyhow::bail!(
+                    "[notify] polymarket_roi_alert_threshold_pct 必须是有限数值，实际 {polymarket}"
+                );
+            }
+        }
         let polymarket_expiry_cache_ttl_secs = s
             .polymarket_expiry_cache_ttl_secs
             .unwrap_or(crate::notify::poly_expiry::DEFAULT_POLY_EXPIRY_CACHE_TTL_SECS);
@@ -179,6 +191,7 @@ impl NotifyConfig {
         Ok(Self {
             deribit_roi_alert_threshold_pct: deribit,
             ctp_roi_alert_threshold_pct: ctp,
+            polymarket_roi_alert_threshold_pct: polymarket,
             polymarket_expiry_cache_ttl_secs,
             polymarket_expiry_total_budget_ms,
         })
@@ -419,6 +432,8 @@ struct NotifySection {
     deribit_roi_alert_threshold_pct: Option<f64>,
     /// CTP ROI 告警阈值（百分数，缺省 -20）。
     ctp_roi_alert_threshold_pct: Option<f64>,
+    /// Polymarket ROI 告警阈值（百分数）；缺省 `None` = 不告警。
+    polymarket_roi_alert_threshold_pct: Option<f64>,
     /// Polymarket 到期日元数据缓存 TTL（秒，缺省 7 天）。
     polymarket_expiry_cache_ttl_secs: Option<u64>,
     /// 单轮 Gamma 查询总 deadline（毫秒，缺省/上限 10000）。
@@ -711,6 +726,11 @@ mod tests {
             cfg.notify.ctp_roi_alert_threshold_pct,
             DEFAULT_CTP_ROI_ALERT_THRESHOLD_PCT
         );
+        assert_eq!(cfg.notify.polymarket_roi_alert_threshold_pct, None);
+        assert_eq!(
+            cfg.notify.to_profiles().get("polymarket").alert_threshold,
+            None
+        );
         assert_eq!(
             cfg.notify.polymarket_expiry_cache_ttl_secs,
             7 * 24 * 60 * 60
@@ -723,6 +743,7 @@ mod tests {
         let profiles = NotifyConfig {
             deribit_roi_alert_threshold_pct: -15.0,
             ctp_roi_alert_threshold_pct: -35.0,
+            polymarket_roi_alert_threshold_pct: Some(-25.0),
             polymarket_expiry_cache_ttl_secs: 604800,
             polymarket_expiry_total_budget_ms: 10_000,
         }
@@ -735,6 +756,10 @@ mod tests {
             profiles.get("ctp").alert_threshold,
             Some(Decimal::new(-35, 2))
         );
+        assert_eq!(
+            profiles.get("polymarket").alert_threshold,
+            Some(Decimal::new(-25, 2))
+        );
     }
 
     #[test]
@@ -743,12 +768,13 @@ mod tests {
         let path = dir.path().join("venue.toml");
         std::fs::write(
             &path,
-            "[notify]\nderibit_roi_alert_threshold_pct = -15\nctp_roi_alert_threshold_pct = -35\npolymarket_expiry_cache_ttl_secs = 123\npolymarket_expiry_total_budget_ms = 250\n",
+            "[notify]\nderibit_roi_alert_threshold_pct = -15\nctp_roi_alert_threshold_pct = -35\npolymarket_roi_alert_threshold_pct = -20\npolymarket_expiry_cache_ttl_secs = 123\npolymarket_expiry_total_budget_ms = 250\n",
         )
         .unwrap();
         let cfg = load(&path).expect("ok");
         assert_eq!(cfg.notify.deribit_roi_alert_threshold_pct, -15.0);
         assert_eq!(cfg.notify.ctp_roi_alert_threshold_pct, -35.0);
+        assert_eq!(cfg.notify.polymarket_roi_alert_threshold_pct, Some(-20.0));
         assert_eq!(cfg.notify.polymarket_expiry_cache_ttl_secs, 123);
         assert_eq!(cfg.notify.polymarket_expiry_total_budget_ms, 250);
     }
@@ -780,6 +806,8 @@ mod tests {
         for (key, line) in [
             ("deribit", "deribit_roi_alert_threshold_pct = nan"),
             ("ctp", "ctp_roi_alert_threshold_pct = inf"),
+            ("polymarket", "polymarket_roi_alert_threshold_pct = nan"),
+            ("polymarket", "polymarket_roi_alert_threshold_pct = inf"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("venue.toml");

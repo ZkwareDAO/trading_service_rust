@@ -666,7 +666,19 @@ mod tests {
     // ---- Task 4：档案驱动告警（ROI 阈值 / 未设规则）----
 
     fn profiles(deribit: &str, ctp: &str) -> super::super::profile::NotifyProfiles {
-        super::super::profile::NotifyProfiles::from_config(dec(deribit), dec(ctp))
+        super::super::profile::NotifyProfiles::from_config(dec(deribit), dec(ctp), None)
+    }
+
+    fn profiles_with_polymarket(
+        deribit: &str,
+        ctp: &str,
+        polymarket: Option<&str>,
+    ) -> super::super::profile::NotifyProfiles {
+        super::super::profile::NotifyProfiles::from_config(
+            dec(deribit),
+            dec(ctp),
+            polymarket.map(dec),
+        )
     }
 
     fn pos_with_roi(exchange: &str, instrument: &str, roi: &str) -> trading_models::Position {
@@ -1070,7 +1082,9 @@ mod tests {
     }
 
     /// 测试装配：polymarket 账户 + 注入 sink URL 的 NotifyHub + stub 注册表。
-    async fn pm_reporter() -> (
+    async fn pm_reporter(
+        polymarket_roi: Option<&str>,
+    ) -> (
         PositionReporter,
         Arc<StdMutex<Vec<String>>>,
         trading_store::positions::PositionRepo,
@@ -1092,7 +1106,7 @@ mod tests {
             app.state.store.rule_repo().unwrap(),
             Arc::new(app.state.accounts.clone()),
             channels,
-            Arc::new(profiles("-0.20", "-0.20")),
+            Arc::new(profiles_with_polymarket("-0.20", "-0.20", polymarket_roi)),
         );
         let registry = Arc::new(
             trading_exchange::registry::ExchangeRegistry::from_providers(vec![Arc::new(
@@ -1117,7 +1131,7 @@ mod tests {
     /// W13：Polymarket 定时播报只保留标题 + 按到期日汇总，不再逐 token 明细。
     #[tokio::test]
     async fn pm_broadcast_report_delivers_markdown() {
-        let (reporter, got, _repo, _keep) = pm_reporter().await;
+        let (reporter, got, _repo, _keep) = pm_reporter(None).await;
         reporter.run_once().await;
         wait_frames(&got, 1).await;
         let first = got.lock().unwrap()[0].clone();
@@ -1282,10 +1296,10 @@ mod tests {
         drop(app);
     }
 
-    /// 告警 1：本地 polymarket 仓位 roi ≤ 档案阈值 → 告警 markdown，标题取真实所名。
+    /// 告警 1：显式配置 polymarket 阈值 -20% 且本地仓位 roi 越阈值 → 告警 markdown。
     #[tokio::test]
     async fn pm_roi_alert_uses_registered_exchange_label() {
-        let (reporter, got, repo, _keep) = pm_reporter().await;
+        let (reporter, got, repo, _keep) = pm_reporter(Some("-0.20")).await;
         // 直接落一条已重估的活跃仓位（roi 字段即告警判定输入，与引擎同源）。
         let mut p = trading_models::Position::new(1, "polymarket", "1075", Side::Buy);
         p.quantity = dec("100");
@@ -1312,11 +1326,36 @@ mod tests {
         );
     }
 
+    /// 告警 1 独立开关：未配置 polymarket 阈值时，深度亏损也只播报、不发 ROI 告警。
+    #[tokio::test]
+    async fn pm_roi_alert_is_silent_when_polymarket_threshold_unset() {
+        let (reporter, got, repo, _keep) = pm_reporter(None).await;
+        let mut p = trading_models::Position::new(1, "polymarket", "1075", Side::Buy);
+        p.quantity = dec("100");
+        p.pos_price = dec("0.42");
+        p.current_price = dec("0.30");
+        p.roi = dec("-0.285714");
+        p.leverage = 1;
+        repo.apply_diffs(trading_models::diff_positions(vec![p], vec![], 1))
+            .unwrap();
+
+        reporter.run_once().await;
+        // 仅播报 C 一帧；未配置阈值不得出现告警 1。
+        wait_frames(&got, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let bodies = got.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "实际：{bodies:?}");
+        assert!(
+            !bodies.iter().any(|b| b.contains("告警仓位")),
+            "未配置 polymarket 阈值不应触发 ROI 告警，实际：{bodies:?}"
+        );
+    }
+
     /// 开/平仓成交：spot 形状订单走既有渲染（现货文案 + 合约代币行），
     /// 成交通知不新增 polymarket 分支即出正确消息。
     #[tokio::test]
     async fn pm_fill_notifications_render_spot_wording() {
-        let (_reporter, _got, _repo, keep) = pm_reporter().await;
+        let (_reporter, _got, _repo, keep) = pm_reporter(None).await;
         let app = &keep.0;
         let (url, got) = spawn_sink().await;
         let channels = super::super::ChannelUrls::new(

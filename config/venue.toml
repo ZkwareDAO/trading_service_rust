@@ -102,3 +102,5 @@ kline_products = ["cu", "rb", "i", "au", "ag", "ru"]
 [notify]
 deribit_roi_alert_threshold_pct = -20
 ctp_roi_alert_threshold_pct = -20
+# polymarket ROI 告警独立开关（百分数）；不填 = 不告警，填写须为有限数值。
+# polymarket_roi_alert_threshold_pct = -20  # 不填=不告警

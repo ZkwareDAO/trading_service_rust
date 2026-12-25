@@ -178,6 +178,7 @@ pub mod testkit {
             notify_profiles: Arc::new(NotifyProfiles::from_config(
                 default_roi_alert_threshold(),
                 default_roi_alert_threshold(),
+                None,
             )),
             venue,
             registry_factory,
