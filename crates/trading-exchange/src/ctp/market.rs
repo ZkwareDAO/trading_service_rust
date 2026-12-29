@@ -114,6 +114,16 @@ pub struct MdKlineDeps {
     pub stream: Arc<crate::ctp::market_stream::CtpMarketStream>,
 }
 
+/// 期权链侧依赖（None = 不订阅期权；Some 时把兴趣标的对应期权合约并入同一 MdApi 订阅并集）。
+pub struct MdOptionDeps {
+    /// 服务层登记的期权链兴趣（标的品种集合）。
+    pub interest: Arc<trading_core::option::OptionInterest>,
+    /// 期权行情表（tick 路由写入；断线清表）。
+    pub quotes: Arc<trading_core::option::OptionQuoteTable>,
+    /// 合约目录（标的品种 → 在交易期权合约）。
+    pub instrument_dir: Arc<crate::ctp::instrument_dir::InstrumentDir>,
+}
+
 /// 启动行情线程（阻塞线程内跑常驻循环）。
 ///
 /// `interests`：订阅兴趣供给（与其它所同型）。`None`（未提供兴趣端口）属部署态
@@ -130,6 +140,7 @@ pub fn spawn_market_worker(
     observer: Option<Arc<dyn QuoteObserver>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     kline: Option<MdKlineDeps>,
+    options: Option<MdOptionDeps>,
 ) -> Option<std::thread::JoinHandle<()>> {
     // 防御性守卫：空行情前置不应到达 FFI 的 register_front。
     if params.config.md_front.trim().is_empty() {
@@ -138,7 +149,7 @@ pub fn spawn_market_worker(
     }
     std::thread::Builder::new()
         .name("ctp-md".into())
-        .spawn(move || run_md_loop(&params, interests, &quotes, observer, &stop, kline))
+        .spawn(move || run_md_loop(&params, interests, &quotes, observer, &stop, kline, options))
         // 返回句柄供优雅停机 join（保证 md 的 flush_all 先于 CSV 刷盘完成）。
         .map(Some)
         .unwrap_or_else(|e| {
@@ -271,6 +282,67 @@ fn ctp_subscription_symbols(interests: &dyn crate::port::MarketInterest) -> Vec<
         .collect()
 }
 
+/// 取当前期权订阅标的：兴趣标的品种经合约目录展开为在交易期权合约（有序去重）。
+/// 目录未就绪/无兴趣返回空；每周期重算，目录预热或兴趣变化后下一周期生效。
+fn option_subscription_symbols(options: Option<&MdOptionDeps>) -> Vec<String> {
+    let Some(o) = options else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for underlying in o.interest.underlyings() {
+        for info in o.instrument_dir.trading_options_for(&underlying) {
+            if !out.contains(&info.instrument) {
+                out.push(info.instrument);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 期权 tick → 期权行情快照（无有效报价字段为 None，不编造）。
+fn tick_to_option_quote(t: &TickSnapshot) -> trading_core::option::OptionQuote {
+    let valid_price = |p: f64| -> Option<Decimal> {
+        if p.is_finite() && p > 1e-9 && p < f64::MAX {
+            Decimal::try_from(p).ok()
+        } else {
+            None
+        }
+    };
+    let bid_price = valid_price(t.bids[0].price);
+    let ask_price = valid_price(t.asks[0].price);
+    let last_price = valid_price(t.last_price);
+    let open_interest = if t.open_interest.is_finite() && t.open_interest >= 0.0 {
+        Decimal::try_from(t.open_interest).ok()
+    } else {
+        None
+    };
+    let update_time = if t.update_time.trim().is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}.{:03}",
+            t.update_time.trim(),
+            t.update_millisec.max(0)
+        ))
+    };
+    let trading_day = if t.trading_day.trim().is_empty() {
+        None
+    } else {
+        Some(t.trading_day.trim().to_string())
+    };
+    trading_core::option::OptionQuote {
+        bid_price,
+        bid_volume: bid_price.map(|_| t.bids[0].volume as i64),
+        ask_price,
+        ask_volume: ask_price.map(|_| t.asks[0].volume as i64),
+        last_price,
+        open_interest,
+        update_time,
+        trading_day,
+    }
+}
+
 /// 行情线程主循环（常驻 + 退避重连）：参照交易 `run_session_loop`。
 ///
 /// 编排状态机在纯内核 [`MdLoopPlanner`]（可单测），本函数只解释每周期的 [`MdStep`]：
@@ -284,6 +356,7 @@ fn run_md_loop(
     observer: Option<Arc<dyn QuoteObserver>>,
     stop: &std::sync::atomic::AtomicBool,
     kline: Option<MdKlineDeps>,
+    options: Option<MdOptionDeps>,
 ) {
     // interests == None（未提供兴趣端口）属部署态关闭：直接退出，不进常驻循环；
     // 与「有端口但兴趣集暂空」严格区分，后者只保活等待。
@@ -302,7 +375,9 @@ fn run_md_loop(
             .as_ref()
             .map(|k| !k.stream.bar_symbols().is_empty())
             .unwrap_or(false);
-        let has_symbols = has_business || has_kline;
+        let option_symbols = option_subscription_symbols(options.as_ref());
+        let has_options = !option_symbols.is_empty();
+        let has_symbols = has_business || has_kline || has_options;
         match planner.poll(stop.load(Ordering::SeqCst), has_symbols) {
             MdStep::Exit => break,
             MdStep::IdleWait => {
@@ -332,6 +407,11 @@ fn run_md_loop(
                         }
                     }
                 }
+                for sym in option_subscription_symbols(options.as_ref()) {
+                    if !symbols.contains(&sym) {
+                        symbols.push(sym);
+                    }
+                }
                 if symbols.is_empty() {
                     continue;
                 }
@@ -348,6 +428,7 @@ fn run_md_loop(
                     &observer,
                     stop,
                     kline.as_ref(),
+                    options.as_ref(),
                     interests.as_ref(),
                 );
                 if outcome == MdSessionOutcome::Stop {
@@ -381,6 +462,7 @@ fn run_md_session(
     observer: &Option<Arc<dyn QuoteObserver>>,
     stop: &std::sync::atomic::AtomicBool,
     kline: Option<&MdKlineDeps>,
+    options: Option<&MdOptionDeps>,
     interests: &dyn crate::port::MarketInterest,
 ) -> MdSessionOutcome {
     if stop.load(Ordering::SeqCst) {
@@ -432,6 +514,7 @@ fn run_md_session(
         kline: kline
             .map(|k| k.stream.bar_symbols().into_iter().collect())
             .unwrap_or_default(),
+        options: option_subscription_symbols(options).into_iter().collect(),
         subscribed: symbols.iter().cloned().collect(),
     };
     let mut last_reconcile = std::time::Instant::now();
@@ -498,11 +581,19 @@ fn run_md_session(
                     ask = t.asks[0].price,
                     "CTP 行情 tick 到达"
                 );
-                // 作用域判定：业务兴趣集 / K线期望集（每拍对账更新，O(1) 查询）。
+                // 作用域判定：业务兴趣集 / K线期望集 / 期权链兴趣集（每拍对账更新，O(1) 查询）。
                 let in_business = subs.business.contains(&t.instrument);
                 let in_kline = subs.kline.contains(&t.instrument);
+                let in_options = subs.options.contains(&t.instrument);
                 if in_kline {
                     kline_ticks += 1;
+                }
+
+                // 期权集 → OptionQuoteTable（只读期权链行情来源；与业务/K线路径正交）。
+                if in_options {
+                    if let Some(o) = options {
+                        o.quotes.apply(&t.instrument, tick_to_option_quote(&t));
+                    }
                 }
 
                 // 业务集 → QuoteTable + observer（原样）。
@@ -567,6 +658,10 @@ fn run_md_session(
             }
             Some(MdEvent::FrontDisconnected(reason)) => {
                 tracing::warn!(reason, "CTP 行情前置断开，退避重连");
+                // 断线清期权行情表：避免把断线前的旧盘口当实时报价推给南向/快照。
+                if let Some(o) = options {
+                    o.quotes.clear();
+                }
                 return md_session_end(stop.load(Ordering::SeqCst));
             }
             Some(MdEvent::Error { code, msg }) => {
@@ -638,18 +733,23 @@ fn run_md_session(
         if reconcile_due || last_reconcile.elapsed() >= MD_RECONCILE_INTERVAL {
             reconcile_due = false;
             last_reconcile = std::time::Instant::now();
-            reconcile_subscriptions(&md, interests, kline, quotes, &mut subs);
+            reconcile_subscriptions(&md, interests, kline, options, quotes, &mut subs);
         }
+    }
+    // 会话结束（停机/断线）清期权行情表，避免残留旧盘口。
+    if let Some(o) = options {
+        o.quotes.clear();
     }
     MdSessionOutcome::Stop
 }
 
-/// 会话订阅状态：`business`/`kline` 是 tick 路由用的期望集；
+/// 会话订阅状态：`business`/`kline`/`options` 是 tick 路由用的期望集；
 /// `subscribed` 是柜台实际订过的并集（FFI 对账基准）。
 #[derive(Debug)]
 struct SubscriptionState {
     business: std::collections::HashSet<String>,
     kline: std::collections::HashSet<String>,
+    options: std::collections::HashSet<String>,
     subscribed: std::collections::HashSet<String>,
 }
 
@@ -659,20 +759,42 @@ struct SubscriptionState {
 /// * 已在 K 线订阅、后新增为业务兴趣的符号不会重复 subscribe，但会由
 ///   [`apply_subscription_state`] 进入 `business` 路由集；
 /// * 两边都不再需要的符号会进入 remove，不会被对方旧成员永久保留。
+#[cfg(test)]
 fn plan_subscription_reconcile(
     desired_business: &std::collections::HashSet<String>,
     desired_kline: &std::collections::HashSet<String>,
     subscribed: &std::collections::HashSet<String>,
 ) -> (Vec<String>, Vec<String>) {
+    plan_subscription_reconcile_all(
+        desired_business,
+        desired_kline,
+        &std::collections::HashSet::new(),
+        subscribed,
+    )
+}
+
+/// 业务 ∪ K线 ∪ 期权 的期望并集与实际订阅并集做差，返回排序后的 (add, remove)。
+fn plan_subscription_reconcile_all(
+    desired_business: &std::collections::HashSet<String>,
+    desired_kline: &std::collections::HashSet<String>,
+    desired_options: &std::collections::HashSet<String>,
+    subscribed: &std::collections::HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
     let mut add: Vec<String> = desired_business
         .union(desired_kline)
+        .chain(desired_options.iter())
         .filter(|s| !subscribed.contains(*s))
         .cloned()
         .collect();
     add.sort();
+    add.dedup();
     let mut remove: Vec<String> = subscribed
         .iter()
-        .filter(|s| !desired_business.contains(*s) && !desired_kline.contains(*s))
+        .filter(|s| {
+            !desired_business.contains(*s)
+                && !desired_kline.contains(*s)
+                && !desired_options.contains(*s)
+        })
         .cloned()
         .collect();
     remove.sort();
@@ -684,11 +806,36 @@ fn plan_subscription_reconcile(
 /// 路由集始终更新为期望集（即使 FFI 受理失败）；实际订阅集只在成功时变更：
 /// * add 成功 → 加入 `subscribed`；
 /// * remove 成功 → 从 `subscribed` 移除。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_subscription_state(
     state: &mut SubscriptionState,
     desired_business: std::collections::HashSet<String>,
     desired_kline: std::collections::HashSet<String>,
+    add: &[String],
+    remove: &[String],
+    add_ok: bool,
+    remove_ok: bool,
+) {
+    apply_subscription_state_all(
+        state,
+        desired_business,
+        desired_kline,
+        std::collections::HashSet::new(),
+        add,
+        remove,
+        add_ok,
+        remove_ok,
+    );
+}
+
+/// 同 [`apply_subscription_state`]，额外更新期权路由集。
+#[allow(clippy::too_many_arguments)]
+fn apply_subscription_state_all(
+    state: &mut SubscriptionState,
+    desired_business: std::collections::HashSet<String>,
+    desired_kline: std::collections::HashSet<String>,
+    desired_options: std::collections::HashSet<String>,
     add: &[String],
     remove: &[String],
     add_ok: bool,
@@ -704,6 +851,7 @@ fn apply_subscription_state(
     }
     state.business = desired_business;
     state.kline = desired_kline;
+    state.options = desired_options;
 }
 
 /// K 线期望集的目录未就绪保护：desired 为空但仍有 K 线需求时沿用上一拍集合，
@@ -744,6 +892,7 @@ fn reconcile_subscriptions(
     md: &MdHandle,
     interests: &dyn crate::port::MarketInterest,
     kline: Option<&MdKlineDeps>,
+    options: Option<&MdOptionDeps>,
     quotes: &QuoteTable,
     state: &mut SubscriptionState,
 ) {
@@ -764,14 +913,29 @@ fn reconcile_subscriptions(
         None => (std::collections::HashSet::new(), false),
     };
     let effective_kline = effective_kline(desired_kline, has_demand, &state.kline);
+    let desired_options: std::collections::HashSet<String> =
+        option_subscription_symbols(options).into_iter().collect();
     // 业务路由释放即清盘口（与是否成功退订无关）；仍被 K 线需要的符号保留订阅，
     // 但业务侧不再使用旧 book。
     remove_released_business_quotes(quotes, &state.business, &desired_business);
-    let (to_add, to_remove) =
-        plan_subscription_reconcile(&desired_business, &effective_kline, &state.subscribed);
+    // 期权路由释放即清期权行情表旧行（即使柜台退订失败，路由集已不再需要它）。
+    if let Some(o) = options {
+        for s in state.options.difference(&desired_options) {
+            o.quotes.remove(s);
+        }
+    }
+    let (to_add, to_remove) = plan_subscription_reconcile_all(
+        &desired_business,
+        &effective_kline,
+        &desired_options,
+        &state.subscribed,
+    );
     // 退订意图即清盘口：即使柜台受理失败、tick 可能继续，路由集已不再需要它。
     for s in &to_remove {
         quotes.remove(&instrument_key(s));
+        if let Some(o) = options {
+            o.quotes.remove(s);
+        }
     }
 
     let add_ok = if to_add.is_empty() {
@@ -802,10 +966,11 @@ fn reconcile_subscriptions(
         }
     };
 
-    apply_subscription_state(
+    apply_subscription_state_all(
         state,
         desired_business,
         effective_kline,
+        desired_options,
         &to_add,
         &to_remove,
         add_ok,
@@ -1318,6 +1483,7 @@ mod tests {
         let mut st = SubscriptionState {
             business: set(&[]),
             kline: set(&["rb2510"]),
+            options: set(&[]),
             subscribed: set(&["rb2510"]),
         };
         apply_subscription_state(
@@ -1340,6 +1506,7 @@ mod tests {
         let mut st = SubscriptionState {
             business: set(&["rb2510"]),
             kline: set(&["rb2510"]),
+            options: set(&[]),
             subscribed: set(&["rb2510"]),
         };
         apply_subscription_state(
@@ -1361,6 +1528,7 @@ mod tests {
         let mut st = SubscriptionState {
             business: set(&[]),
             kline: set(&[]),
+            options: set(&[]),
             subscribed: set(&[]),
         };
         apply_subscription_state(
@@ -1381,6 +1549,7 @@ mod tests {
         let mut st = SubscriptionState {
             business: set(&["rb2510"]),
             kline: set(&["rb2510"]),
+            options: set(&[]),
             subscribed: set(&["rb2510"]),
         };
         apply_subscription_state(
@@ -1455,5 +1624,73 @@ mod tests {
         // 观测到的最小滞后照常扣除。
         assert_eq!(feed_offset_ms(1_500), 1_500);
         assert_eq!(feed_offset_ms(0), 0);
+    }
+
+    #[test]
+    fn plan_subscription_unions_option_symbols_and_releases_when_dropped() {
+        let (add, remove) = plan_subscription_reconcile_all(
+            &set(&["rb2510"]),
+            &set(&[]),
+            &set(&["cu2612C146000"]),
+            &set(&[]),
+        );
+        assert_eq!(add, vec!["cu2612C146000".to_string(), "rb2510".to_string()]);
+        assert!(remove.is_empty());
+
+        let (add, remove) = plan_subscription_reconcile_all(
+            &set(&[]),
+            &set(&[]),
+            &set(&[]),
+            &set(&["cu2612C146000"]),
+        );
+        assert!(add.is_empty());
+        assert_eq!(remove, vec!["cu2612C146000".to_string()]);
+    }
+
+    #[test]
+    fn option_subscription_symbols_expands_interest_via_instrument_dir() {
+        use crate::ctp::core::event::InstrumentInfo;
+        use crate::ctp::instrument_dir::{InstrumentDir, PRODUCT_OPTIONS};
+        use trading_core::option::OptionInterest;
+
+        let dir = Arc::new(InstrumentDir::new());
+        dir.remember(InstrumentInfo {
+            instrument: "cu2612C146000".into(),
+            exchange_id: "SHFE".into(),
+            product_id: "cu_o".into(),
+            product_class: PRODUCT_OPTIONS,
+            is_trading: true,
+            ..Default::default()
+        });
+        let interest = Arc::new(OptionInterest::new());
+        interest.register("conn:1", "cu");
+        let deps = MdOptionDeps {
+            interest,
+            quotes: Arc::new(trading_core::option::OptionQuoteTable::new()),
+            instrument_dir: dir,
+        };
+        assert_eq!(
+            option_subscription_symbols(Some(&deps)),
+            vec!["cu2612C146000".to_string()]
+        );
+        assert!(option_subscription_symbols(None).is_empty());
+    }
+
+    #[test]
+    fn tick_to_option_quote_maps_book_and_nulls_missing_side() {
+        let t = tick(3204.0, 3205.0);
+        let q = tick_to_option_quote(&t);
+        assert_eq!(q.bid_price, Some(Decimal::from(3204)));
+        assert_eq!(q.bid_volume, Some(10));
+        assert_eq!(q.ask_price, Some(Decimal::from(3205)));
+        assert_eq!(q.ask_volume, Some(5));
+        assert_eq!(q.last_price, Some(Decimal::from(3205)));
+        assert_eq!(q.update_time.as_deref(), Some("09:30:00.000"));
+        assert_eq!(q.trading_day.as_deref(), Some("20261023"));
+
+        let one_sided = tick_to_option_quote(&tick(0.0, 3205.0));
+        assert_eq!(one_sided.bid_price, None, "无买一为 null");
+        assert_eq!(one_sided.bid_volume, None);
+        assert_eq!(one_sided.ask_price, Some(Decimal::from(3205)));
     }
 }

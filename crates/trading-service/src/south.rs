@@ -15,6 +15,7 @@
 //! * 回报推送复用同一个连接写端（[`crate::hub::SharedSink`]），不引入 channel。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -28,6 +29,13 @@ use trading_core::protocol::{ClientEvent, SouthCommand};
 use crate::hub::ClientSink;
 use crate::service;
 use crate::state::AppState;
+
+/// 连接唯一 id 分配器（期权链订阅按连接登记/释放；进程内单调递增）。
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_conn_id() -> u64 {
+    NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 南向连接角色：由握手 URL 的可选 `role` 参数选定（不参与签名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +103,12 @@ async fn handle_strategy_socket(socket: WebSocket, state: AppState, strategy: St
     let (raw_sink, mut stream) = socket.split();
     let sink: crate::hub::SharedSink = Arc::new(futures_util::lock::Mutex::new(raw_sink));
     let client = ClientSink::from_shared(Arc::clone(&sink));
+    let conn_id = next_conn_id();
+    let conn = service::SouthConn {
+        id: conn_id,
+        strategy: strategy.clone(),
+        sink: client.clone(),
+    };
 
     // 握手通过才注册连接；退出时凭 token 摘除，避免旧连接延迟清理误删重连的新连接。
     let token = state.hub.register(strategy.clone(), client.clone());
@@ -111,12 +125,12 @@ async fn handle_strategy_socket(socket: WebSocket, state: AppState, strategy: St
             Message::Text(text) => {
                 let text = text.to_string();
                 tracing::info!(strategy = %strategy, payload = %text, "south message received");
-                handle_text(&state, &strategy, &client, text).await;
+                handle_text(&state, &conn, text).await;
             }
             Message::Binary(bytes) => {
                 if let Ok(text) = String::from_utf8(bytes.to_vec()) {
                     tracing::info!(strategy = %strategy, payload = %text, "south binary received");
-                    handle_text(&state, &strategy, &client, text).await;
+                    handle_text(&state, &conn, text).await;
                 }
             }
             Message::Ping(ping) => {
@@ -131,6 +145,8 @@ async fn handle_strategy_socket(socket: WebSocket, state: AppState, strategy: St
     state.hub.unregister_if(&strategy, token);
     // 断连一次摘除该策略的全部 K线订阅（与他人共享的 key 仅减员，归零退订交易所）。
     state.kline.disconnect(&strategy);
+    // 释放该连接的期权链订阅与兴趣登记（不影响其他连接）。
+    state.option_chain.disconnect(conn_id);
     tracing::info!(strategy = %strategy, "strategy disconnected (south)");
 }
 
@@ -141,6 +157,12 @@ async fn handle_observer_socket(socket: WebSocket, state: AppState, strategy: St
     let (raw_sink, mut stream) = socket.split();
     let sink: crate::hub::SharedSink = Arc::new(futures_util::lock::Mutex::new(raw_sink));
     let client = ClientSink::from_shared(Arc::clone(&sink));
+    let conn_id = next_conn_id();
+    let conn = service::SouthConn {
+        id: conn_id,
+        strategy: strategy.clone(),
+        sink: client.clone(),
+    };
 
     while let Some(frame) = stream.next().await {
         let frame = match frame {
@@ -154,12 +176,12 @@ async fn handle_observer_socket(socket: WebSocket, state: AppState, strategy: St
             Message::Text(text) => {
                 let text = text.to_string();
                 tracing::info!(strategy = %strategy, payload = %text, "observer message received");
-                handle_observer_text(&state, &strategy, &client, text).await;
+                handle_observer_text(&state, &conn, text).await;
             }
             Message::Binary(bytes) => {
                 if let Ok(text) = String::from_utf8(bytes.to_vec()) {
                     tracing::info!(strategy = %strategy, payload = %text, "observer binary received");
-                    handle_observer_text(&state, &strategy, &client, text).await;
+                    handle_observer_text(&state, &conn, text).await;
                 }
             }
             Message::Ping(ping) => {
@@ -171,17 +193,20 @@ async fn handle_observer_socket(socket: WebSocket, state: AppState, strategy: St
         }
     }
 
-    // 观测连接不代表策略身份：不调 hub.unregister_if，也不调 kline.disconnect。
+    // 观测连接不代表策略身份：不调 hub.unregister_if，也不调 kline.disconnect；
+    // 仅释放本连接自己的期权链订阅。
+    state.option_chain.disconnect(conn_id);
     tracing::info!(strategy = %strategy, "observer disconnected (south)");
 }
 
-async fn handle_text(state: &AppState, strategy: &str, sink: &ClientSink, text: String) {
+async fn handle_text(state: &AppState, conn: &service::SouthConn, text: String) {
+    let strategy = &conn.strategy;
     let cmd = match serde_json::from_str::<SouthCommand>(&text) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(strategy = %strategy, error = %e, payload = %text, "bad south command");
             direct_reply(
-                sink,
+                &conn.sink,
                 &ClientEvent::error(format!("报文解析失败: {e}"), Some(strategy.to_string())),
             )
             .await;
@@ -190,16 +215,17 @@ async fn handle_text(state: &AppState, strategy: &str, sink: &ClientSink, text: 
     };
 
     // 身份以握手绑定为准，直接路由到该策略；命令体里的 strategy_name 不再采信。
-    service::dispatch(state.clone(), strategy.to_string(), cmd).await;
+    service::dispatch(state.clone(), conn.clone(), cmd).await;
 }
 
-async fn handle_observer_text(state: &AppState, strategy: &str, sink: &ClientSink, text: String) {
+async fn handle_observer_text(state: &AppState, conn: &service::SouthConn, text: String) {
+    let strategy = &conn.strategy;
     let cmd = match serde_json::from_str::<SouthCommand>(&text) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(strategy = %strategy, error = %e, payload = %text, "bad observer command");
             direct_reply(
-                sink,
+                &conn.sink,
                 &ClientEvent::error(format!("报文解析失败: {e}"), Some(strategy.to_string())),
             )
             .await;
@@ -208,7 +234,7 @@ async fn handle_observer_text(state: &AppState, strategy: &str, sink: &ClientSin
     };
 
     // 身份以握手绑定为准；dispatch_observer 只放行只读查询并将应答直连本连接。
-    service::dispatch_observer(state.clone(), strategy.to_string(), sink.clone(), cmd).await;
+    service::dispatch_observer(state.clone(), conn.clone(), cmd).await;
 }
 
 /// 报文无法解析、尚无业务上下文时，直接往当前连接回一帧错误。

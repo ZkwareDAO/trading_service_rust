@@ -189,7 +189,7 @@ pub struct PositionSnapshot {
 }
 
 /// 合约基础信息（查询应答快照）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InstrumentInfo {
     /// 合约代码。
     pub instrument: String,
@@ -217,6 +217,14 @@ pub struct InstrumentInfo {
     pub long_margin_ratio: f64,
     /// 空头保证金率（口径同 [`Self::long_margin_ratio`]，用于空头持仓兜底估算）。
     pub short_margin_ratio: f64,
+    /// 行权价（期权；缺失/非正为 0.0）。
+    pub strike_price: f64,
+    /// 期权类型（CTP `OptionsType`：'1'=call、'2'=put；非期权/缺失为 0）。
+    pub options_type: u8,
+    /// 到期日（`YYYYMMDD`；缺失为空串）。
+    pub expire_date: String,
+    /// 标的合约代码（CTP `UnderlyingInstrID`；缺失为空串）。
+    pub underlying_instr_id: String,
 }
 
 /// 登录成功后从柜台取得的会话信息。

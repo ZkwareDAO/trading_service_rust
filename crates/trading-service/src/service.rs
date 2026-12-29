@@ -28,6 +28,14 @@ pub(crate) enum ReplyRoute {
     Direct(ClientSink),
 }
 
+/// 南向连接上下文：连接唯一 id（期权链订阅按连接登记）+ 握手绑定身份 + 直连写端。
+#[derive(Clone)]
+pub struct SouthConn {
+    pub id: u64,
+    pub strategy: String,
+    pub sink: ClientSink,
+}
+
 /// 选定客户单号：客户端提供且合法（`0x`+32hex）则沿用（压测/幂等配对用），否则服务端生成。
 fn choose_client_order_id(provided: Option<&str>) -> String {
     match provided {
@@ -623,8 +631,9 @@ fn instrument_type_of(raw: Option<&str>) -> InstrumentType {
     }
 }
 
-/// 分发一条已通过连接层解析的南向命令。`strategy` 为该连接绑定的策略身份。
-pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
+/// 分发一条已通过连接层解析的南向命令。`conn` 携带该连接绑定的策略身份与直连写端。
+pub async fn dispatch(state: AppState, conn: SouthConn, cmd: SouthCommand) {
+    let strategy = conn.strategy.clone();
     let route = ReplyRoute::Hub;
     match cmd.option_kind().as_str() {
         "place_order" | "place" => place_order(state, strategy, cmd).await,
@@ -633,6 +642,9 @@ pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
         "get_order" => get_order(state, strategy, cmd, &route).await,
         "get_orders" => get_orders(state, strategy, cmd, &route).await,
         "get_klines" => get_klines(state, strategy, cmd, &route).await,
+        "get_option_chain" => get_option_chain(state, &conn, cmd).await,
+        "subscribe_option_chain" => subscribe_option_chain(state, &conn, cmd).await,
+        "unsubscribe_option_chain" => unsubscribe_option_chain(state, &conn, cmd).await,
         "create_rule" | "create_watch_rule" => create_rule(state, strategy, cmd).await,
         "subscribe_kline" | "subscribe_klines" => subscribe_kline(state, strategy, cmd).await,
         "unsubscribe_kline" | "unsubscribe_klines" => unsubscribe_kline(state, strategy, cmd).await,
@@ -644,20 +656,19 @@ pub async fn dispatch(state: AppState, strategy: String, cmd: SouthCommand) {
     }
 }
 
-/// 分发一条只读观测连接（observer）的命令：仅放行只读查询，应答直连发起命令的
-/// observer 连接；写/订阅/未知命令一律直连回 error 帧，无任何状态副作用。
-pub async fn dispatch_observer(
-    state: AppState,
-    strategy: String,
-    sink: ClientSink,
-    cmd: SouthCommand,
-) {
-    let route = ReplyRoute::Direct(sink);
+/// 分发一条只读观测连接（observer）的命令：仅放行只读查询/只读期权链订阅，应答直连
+/// 发起命令的 observer 连接；写/订阅K线/未知命令一律直连回 error 帧，无任何状态副作用。
+pub async fn dispatch_observer(state: AppState, conn: SouthConn, cmd: SouthCommand) {
+    let strategy = conn.strategy.clone();
+    let route = ReplyRoute::Direct(conn.sink.clone());
     match cmd.option_kind().as_str() {
         "get_order" => get_order(state, strategy, cmd, &route).await,
         "get_orders" => get_orders(state, strategy, cmd, &route).await,
         "get_positions" => get_positions(state, strategy, cmd, &route).await,
         "get_klines" => get_klines(state, strategy, cmd, &route).await,
+        "get_option_chain" => get_option_chain(state, &conn, cmd).await,
+        "subscribe_option_chain" => subscribe_option_chain(state, &conn, cmd).await,
+        "unsubscribe_option_chain" => unsubscribe_option_chain(state, &conn, cmd).await,
         other => {
             warn!(strategy = %strategy, option = %other, "observer command rejected");
             let ev = ClientEvent::error(
@@ -667,6 +678,84 @@ pub async fn dispatch_observer(
             send_event(&state, &strategy, &route, &ev).await;
         }
     }
+}
+
+/// get_option_chain：只读查询期权链，应答直连发起连接（在线策略/observer 同口径）。
+async fn get_option_chain(state: AppState, conn: &SouthConn, cmd: SouthCommand) {
+    let exchange = cmd.exchange().unwrap_or("ctp");
+    let underlying = cmd.underlying.as_deref().unwrap_or("");
+    let route = ReplyRoute::Direct(conn.sink.clone());
+    match state.option_chain.query(exchange, underlying) {
+        Ok(p) => {
+            let ev = ClientEvent::option_chain(p.exchange, p.underlying, p.trading_day, p.options);
+            send_event(&state, &conn.strategy, &route, &ev).await;
+        }
+        Err(msg) => {
+            let ev = ClientEvent::error(msg, Some(conn.strategy.clone()));
+            send_event(&state, &conn.strategy, &route, &ev).await;
+        }
+    }
+}
+
+/// subscribe_option_chain：按(连接,underlying)登记；立即回 ack + 当前快照，之后由推送
+/// 任务按 push_interval_ms 合并变更直连推送（不入 hub）。
+async fn subscribe_option_chain(state: AppState, conn: &SouthConn, cmd: SouthCommand) {
+    let exchange = cmd.exchange().unwrap_or("ctp");
+    let underlying = cmd.underlying.as_deref().unwrap_or("");
+    let route = ReplyRoute::Direct(conn.sink.clone());
+    match state.option_chain.subscribe(
+        conn.id,
+        &conn.strategy,
+        conn.sink.clone(),
+        exchange,
+        underlying,
+    ) {
+        Ok(p) => {
+            let ack = ClientEvent::ack(
+                format!("已订阅 {} 期权链 {}", p.exchange, p.underlying),
+                Some(conn.strategy.clone()),
+            );
+            send_event(&state, &conn.strategy, &route, &ack).await;
+            let ev = ClientEvent::option_chain(p.exchange, p.underlying, p.trading_day, p.options);
+            send_event(&state, &conn.strategy, &route, &ev).await;
+        }
+        Err(msg) => {
+            let ev = ClientEvent::error(msg, Some(conn.strategy.clone()));
+            send_event(&state, &conn.strategy, &route, &ev).await;
+        }
+    }
+}
+
+/// unsubscribe_option_chain：释放该连接对某标的的期权链订阅与兴趣登记。
+async fn unsubscribe_option_chain(state: AppState, conn: &SouthConn, cmd: SouthCommand) {
+    let route = ReplyRoute::Direct(conn.sink.clone());
+    let exchange = match crate::option_chain::OptionChainService::validate_exchange(
+        cmd.exchange().unwrap_or("ctp"),
+    ) {
+        Ok(e) => e,
+        Err(msg) => {
+            let ev = ClientEvent::error(msg, Some(conn.strategy.clone()));
+            send_event(&state, &conn.strategy, &route, &ev).await;
+            return;
+        }
+    };
+    let underlying = cmd.underlying.as_deref().unwrap_or("").trim();
+    if underlying.is_empty() {
+        let ev = ClientEvent::error(
+            "unsubscribe_option_chain 需要 underlying",
+            Some(conn.strategy.clone()),
+        );
+        send_event(&state, &conn.strategy, &route, &ev).await;
+        return;
+    }
+    let existed = state.option_chain.unsubscribe(conn.id, underlying);
+    let msg = if existed {
+        format!("已退订 {} 期权链 {}", exchange, underlying)
+    } else {
+        format!("未订阅 {} 期权链 {}", exchange, underlying)
+    };
+    let ev = ClientEvent::ack(msg, Some(conn.strategy.clone()));
+    send_event(&state, &conn.strategy, &route, &ev).await;
 }
 
 /// 解析一条 K线订阅命令的标的列表：优先 `symbols[]`，否则回退单标的 instrument()。

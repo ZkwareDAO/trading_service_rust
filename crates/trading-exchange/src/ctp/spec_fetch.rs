@@ -80,6 +80,12 @@ pub struct FetchedInstrument {
     pub open_date: String,
     /// 到期日（YYYYMMDD）。
     pub expire_date: String,
+    /// 行权价（期权；缺失/非正为 0.0）。
+    pub strike_price: f64,
+    /// 期权类型（CTP OptionsType：'1'=call、'2'=put；非期权/缺失为 0）。
+    pub options_type: u8,
+    /// 标的合约代码（CTP UnderlyingInstrID；缺失为空串）。
+    pub underlying_instr_id: String,
 }
 
 /// 一行投资者手续费率（`ReqQryInstrumentCommissionRate` 结果中的一条）。
@@ -206,6 +212,10 @@ pub fn to_trading_dir_rows(snapshot: &SpecSnapshot) -> Vec<InstrumentInfo> {
             max_market_volume: i.max_market_volume,
             long_margin_ratio: i.long_margin_ratio,
             short_margin_ratio: i.short_margin_ratio,
+            strike_price: i.strike_price,
+            options_type: i.options_type,
+            expire_date: i.expire_date.clone(),
+            underlying_instr_id: i.underlying_instr_id.clone(),
         })
         .collect()
 }
@@ -458,6 +468,9 @@ impl TraderSpi for CollectSpi {
                 is_trading: i.IsTrading != 0,
                 open_date: decode_fixed(&i.OpenDate),
                 expire_date: decode_fixed(&i.ExpireDate),
+                strike_price: i.StrikePrice,
+                options_type: i.OptionsType as u8,
+                underlying_instr_id: decode_fixed(&i.UnderlyingInstrID),
             }));
         }
         self.emit_rsp_error(info);
@@ -650,6 +663,9 @@ mod tests {
             is_trading: trading,
             open_date: "20250101".into(),
             expire_date: "20261215".into(),
+            strike_price: 0.0,
+            options_type: 0,
+            underlying_instr_id: String::new(),
         }
     }
 

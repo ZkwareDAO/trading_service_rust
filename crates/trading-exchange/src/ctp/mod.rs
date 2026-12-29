@@ -27,6 +27,8 @@ pub mod mapping;
 pub mod market;
 /// CTP 单连接统一行情流（业务兴趣 ∪ K线集订阅、聚合路由、主力选举任务）。
 pub mod market_stream;
+/// CTP 期权链只读数据源（合约目录 + 期权行情表）。
+pub mod option_chain;
 pub mod order_ref;
 pub mod pending_terminal;
 pub mod place_error;

@@ -24,6 +24,7 @@ mod kline_history;
 /// 供同包 `xili-exchange` 二进制复用；不进入 trading-service 生产装配路径。
 pub mod mock_market;
 mod notify;
+mod option_chain;
 mod order_query;
 mod position_query;
 mod positions;
@@ -55,7 +56,7 @@ pub mod testkit {
     pub use crate::state::{
         builtin_registry_factory, AppState, AssemblyDeps, RegistryFactory, VenueEndpoints,
     };
-    pub use crate::venue_config::{default_configs, LoadedVenueConfigs};
+    pub use crate::venue_config::{default_configs, LoadedVenueConfigs, OptionChainConfig};
 
     /// account.csv 表头（与生产一致：新 7 列，6 公共列 + credentials）。
     pub const ACCOUNT_HEADER: &str = "id,name,exchange,credentials,deleted,created_at,updated_at\n";
@@ -428,6 +429,12 @@ pub async fn run() -> anyhow::Result<()> {
         cfg.kline_flush_interval,
         Arc::clone(&account_stop),
     );
+
+    // —— 期权链每日快照任务：按 [option_chain] 配置周期落盘（启动即写一份，
+    // 当日多次覆盖仍每日≥1份）；同时把配置标的登记为期权订阅兴趣。 ——
+    state
+        .option_chain
+        .start_snapshot_task(Arc::clone(&account_stop));
 
     // —— 持仓模式只读校验：各 binance 账户查 /fapi/v1/positionSide/dual，与本地
     // account.csv 配置不一致只记 error 日志，绝不自动修改用户交易所设置。

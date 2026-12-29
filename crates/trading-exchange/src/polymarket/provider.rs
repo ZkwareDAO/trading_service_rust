@@ -286,6 +286,8 @@ mod tests {
             market_interest: None,
             persist_bar_sink: None,
             quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
+            option_quotes: Arc::new(trading_core::option::OptionQuoteTable::new()),
+            option_interest: Arc::new(trading_core::option::OptionInterest::new()),
             hist_fetch: crate::provider::HistoricalFetchConfig::default_for_backfill(),
         }
     }

@@ -44,6 +44,82 @@ pub const DEFAULT_ROI_ALERT_THRESHOLD_PCT: f64 = -20.0;
 /// CTP ROI 告警阈值缺省（百分数，-20%）。
 pub const DEFAULT_CTP_ROI_ALERT_THRESHOLD_PCT: f64 = DEFAULT_ROI_ALERT_THRESHOLD_PCT;
 
+// —— 期权链缺省（[option_chain]）——
+/// 期权链每日快照缺省周期（60 分钟）。
+pub const DEFAULT_OPTION_CHAIN_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(3600);
+/// 期权链快照缺省保留天数。
+pub const DEFAULT_OPTION_CHAIN_RETAIN_DAYS: u32 = 30;
+/// 期权链订阅推送缺省合并周期（毫秒）。
+pub const DEFAULT_OPTION_CHAIN_PUSH_INTERVAL_MS: u64 = 1000;
+
+/// `[option_chain]` 期权链只读导出配置（缺失取默认）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionChainConfig {
+    /// 是否启用每日快照任务（默认 true）。
+    pub enabled: bool,
+    /// 每日快照覆盖的标的品种（默认 ["rb","cu"]）。
+    pub products: Vec<String>,
+    /// 每日快照周期（默认 60m；必须 >0）。
+    pub snapshot_interval: Duration,
+    /// 快照保留天数（默认 30；写时清理早于 today-retain_days 的日期目录）。
+    pub retain_days: u32,
+    /// 订阅推送合并周期（毫秒，默认 1000；必须 ≥1）。
+    pub push_interval_ms: u64,
+}
+
+impl Default for OptionChainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            products: vec!["rb".to_string(), "cu".to_string()],
+            snapshot_interval: DEFAULT_OPTION_CHAIN_SNAPSHOT_INTERVAL,
+            retain_days: DEFAULT_OPTION_CHAIN_RETAIN_DAYS,
+            push_interval_ms: DEFAULT_OPTION_CHAIN_PUSH_INTERVAL_MS,
+        }
+    }
+}
+
+impl OptionChainConfig {
+    fn from_section(s: &OptionChainSection) -> anyhow::Result<Self> {
+        let defaults = Self::default();
+        let snapshot_interval = match s.snapshot_interval.as_deref() {
+            Some(raw) => {
+                let d = trading_core::timeutil::parse_duration(raw)
+                    .map_err(|e| anyhow::anyhow!("[option_chain] snapshot_interval 非法：{e}"))?;
+                if d.is_zero() {
+                    anyhow::bail!("[option_chain] snapshot_interval 必须 >0");
+                }
+                d
+            }
+            None => defaults.snapshot_interval,
+        };
+        let push_interval_ms = s.push_interval_ms.unwrap_or(defaults.push_interval_ms);
+        if push_interval_ms == 0 {
+            anyhow::bail!("[option_chain] push_interval_ms 必须 ≥1");
+        }
+        let products = match &s.products {
+            Some(list) => {
+                let mut out: Vec<String> = Vec::new();
+                for p in list {
+                    let p = p.trim();
+                    if !p.is_empty() && !out.iter().any(|x| x == p) {
+                        out.push(p.to_string());
+                    }
+                }
+                out
+            }
+            None => defaults.products,
+        };
+        Ok(Self {
+            enabled: s.enabled.unwrap_or(defaults.enabled),
+            products,
+            snapshot_interval,
+            retain_days: s.retain_days.unwrap_or(defaults.retain_days),
+            push_interval_ms,
+        })
+    }
+}
+
 /// 加载后的全部 venue 配置（CtpConfig 含 String 非 Copy，整体退化为 Clone）。
 #[derive(Debug, Clone)]
 pub struct LoadedVenueConfigs {
@@ -61,6 +137,8 @@ pub struct LoadedVenueConfigs {
     pub kline: KlineConfig,
     /// 通知相关配置（`[notify]`；各所告警阈值等）。
     pub notify: NotifyConfig,
+    /// 期权链只读导出配置（`[option_chain]`；每日快照/推送周期）。
+    pub option_chain: OptionChainConfig,
     /// CTP：.so 路径/流目录基准（feature="ctp" 时由 registry 消费；生产模式
     /// 开关已下沉账户级 credentials）。
     #[cfg(feature = "ctp")]
@@ -416,6 +494,9 @@ struct VenueFile {
     /// 通知段（告警阈值）。
     #[serde(default)]
     notify: NotifySection,
+    /// 期权链段（每日快照/推送周期）。
+    #[serde(default)]
+    option_chain: OptionChainSection,
     /// Polymarket 段（端点覆盖）。
     #[serde(default)]
     polymarket: PolymarketSection,
@@ -438,6 +519,21 @@ struct NotifySection {
     polymarket_expiry_cache_ttl_secs: Option<u64>,
     /// 单轮 Gamma 查询总 deadline（毫秒，缺省/上限 10000）。
     polymarket_expiry_total_budget_ms: Option<u64>,
+}
+
+/// `[option_chain]` 原始 TOML（全部可选，缺省取默认）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+struct OptionChainSection {
+    /// 是否启用每日快照（缺省 true）。
+    enabled: Option<bool>,
+    /// 每日快照标的品种（缺省 ["rb","cu"]）。
+    products: Option<Vec<String>>,
+    /// 快照周期（时长字符串，缺省 "60m"）。
+    snapshot_interval: Option<String>,
+    /// 保留天数（缺省 30）。
+    retain_days: Option<u32>,
+    /// 订阅推送合并周期毫秒（缺省 1000）。
+    push_interval_ms: Option<u64>,
 }
 
 /// `[kline]` 段（backfill / flush 子表）。
@@ -541,6 +637,9 @@ pub fn load(path: &Path) -> anyhow::Result<LoadedVenueConfigs> {
     // 通知阈值：缺省取默认；inf/nan 属非法配置，启动期 fail-fast。
     let notify = NotifyConfig::from_section(&parsed.notify)
         .map_err(|e| anyhow::anyhow!("解析 venue 配置 {path:?}: {e}"))?;
+    // 期权链配置：坏时长/零周期启动期 fail-fast。
+    let option_chain = OptionChainConfig::from_section(&parsed.option_chain)
+        .map_err(|e| anyhow::anyhow!("解析 venue 配置 {path:?}: {e}"))?;
     #[cfg(feature = "ctp")]
     let shfe_close_priority = parse_enum_setting(
         &parsed.ctp.shfe_close_priority,
@@ -598,6 +697,7 @@ pub fn load(path: &Path) -> anyhow::Result<LoadedVenueConfigs> {
         },
         kline: KlineConfig { backfill, flush },
         notify,
+        option_chain,
         #[cfg(feature = "ctp")]
         ctp: {
             let mut cfg = trading_exchange::ctp::from_values(
@@ -651,6 +751,7 @@ pub fn default_configs() -> LoadedVenueConfigs {
             flush: KlineFlushConfig::default(),
         },
         notify: NotifyConfig::default(),
+        option_chain: OptionChainConfig::default(),
         #[cfg(feature = "ctp")]
         ctp: trading_exchange::ctp::from_values(
             None, None, None, None, None, None, None, None, None, None, None, None, None, None,
@@ -1143,6 +1244,44 @@ mod tests {
         // "0s" 非法（关后台只能写无单位的 "0"），避免与正时长口径混淆。
         let p = dir.path().join("d.toml");
         std::fs::write(&p, "[kline.backfill]\ninterval = \"0s\"\n").unwrap();
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn option_chain_defaults_and_section_parsing() {
+        let defaults = default_configs().option_chain;
+        assert!(defaults.enabled);
+        assert_eq!(defaults.products, vec!["rb".to_string(), "cu".to_string()]);
+        assert_eq!(defaults.snapshot_interval, Duration::from_secs(3600));
+        assert_eq!(defaults.retain_days, 30);
+        assert_eq!(defaults.push_interval_ms, 1000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("venue.toml");
+        std::fs::write(
+            &path,
+            "[option_chain]\nenabled = false\nproducts = [\" cu \", \"rb\", \"cu\", \"\"]\nsnapshot_interval = \"15m\"\nretain_days = 7\npush_interval_ms = 250\n",
+        )
+        .unwrap();
+        let cfg = load(&path).unwrap().option_chain;
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.products, vec!["cu".to_string(), "rb".to_string()]);
+        assert_eq!(cfg.snapshot_interval, Duration::from_secs(900));
+        assert_eq!(cfg.retain_days, 7);
+        assert_eq!(cfg.push_interval_ms, 250);
+    }
+
+    #[test]
+    fn option_chain_invalid_values_fail_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.toml");
+        std::fs::write(&p, "[option_chain]\nsnapshot_interval = \"0\"\n").unwrap();
+        assert!(load(&p).is_err());
+        let p = dir.path().join("b.toml");
+        std::fs::write(&p, "[option_chain]\npush_interval_ms = 0\n").unwrap();
+        assert!(load(&p).is_err());
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "[option_chain]\nsnapshot_interval = \"abc\"\n").unwrap();
         assert!(load(&p).is_err());
     }
 }

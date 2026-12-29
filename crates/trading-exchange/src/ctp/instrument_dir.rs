@@ -109,6 +109,35 @@ impl InstrumentDir {
         out
     }
 
+    /// 列出属于给定标的品种且当前 `is_trading` 的**期权**合约（按合约号升序）。
+    ///
+    /// 匹配口径（不解析合约名）：
+    /// * `product_id == product` 或 `product_id == "{product}_o"`（CTP 期权产品代码常见
+    ///   带 `_o` 后缀，如 `cu_o`）；
+    /// * 或已预热到 `UnderlyingInstrID` 元数据：等于 `product`，或以 `product` 为前缀
+    ///   且紧跟数字（如标的期货合约 `cu2612` 归属品种 `cu`）。
+    ///
+    /// 冷启动 CSV 无期权元数据列时仅靠 `product_id` 匹配；目录未预热返回空。
+    pub fn trading_options_for(&self, product: &str) -> Vec<InstrumentInfo> {
+        let product = product.trim();
+        if product.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<InstrumentInfo> = self
+            .by_instrument
+            .iter()
+            .filter(|e| {
+                let info = e.value();
+                info.is_trading
+                    && info.product_class == PRODUCT_OPTIONS
+                    && option_matches_underlying(info, product)
+            })
+            .map(|e| e.value().clone())
+            .collect();
+        out.sort_by(|a, b| a.instrument.cmp(&b.instrument));
+        out
+    }
+
     /// 合约是否已知且在交易（K线订阅的成员判定/作用域分流用）。
     pub fn is_trading(&self, instrument: &str) -> bool {
         self.by_instrument
@@ -182,6 +211,26 @@ impl InstrumentDir {
     }
 }
 
+/// 期权合约是否归属给定标的品种（见 [`InstrumentDir::trading_options_for`]）。
+fn option_matches_underlying(info: &InstrumentInfo, product: &str) -> bool {
+    if info.product_id == product {
+        return true;
+    }
+    if info.product_id.strip_suffix("_o") == Some(product) {
+        return true;
+    }
+    let underlying = info.underlying_instr_id.trim();
+    if underlying.is_empty() {
+        return false;
+    }
+    if underlying == product {
+        return true;
+    }
+    underlying
+        .strip_prefix(product)
+        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
 /// 解析 instruments.csv 的一行（固定列序，见 [`InstrumentDir::load_from_csv`]）。
 /// 仅当 product_class 为 1/49（期货）或 2/50（期权）且 is_trading=1 时返回
 /// [`InstrumentInfo`]；组合/摘牌/缺列/数值非法返回 None（跳过）。
@@ -228,6 +277,12 @@ fn parse_instrument_csv_row(line: &str) -> Option<InstrumentInfo> {
         max_market_volume: parse_i32(f[10]),
         long_margin_ratio: parse_f64(f[11]),
         short_margin_ratio: parse_f64(f[12]),
+        // 冷启动 CSV 无期权元数据列（strike/options_type/underlying）：缺省容错不猜；
+        // 到期日列（索引 15）既有落盘已含，后向兼容读取。
+        strike_price: 0.0,
+        options_type: 0,
+        expire_date: f.get(15).map(|s| s.trim().to_string()).unwrap_or_default(),
+        underlying_instr_id: String::new(),
     })
 }
 
@@ -248,6 +303,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         }
     }
 
@@ -450,5 +506,57 @@ cu2613C150000,SHFE,cu,cu2613C150000,2,5,2,1,100,1,30,0.2,0.2,1,20260402,20261124
         dir.load_from_csv(csv.as_bytes()).unwrap();
         let got = dir.trading_instruments_for(&std::collections::HashSet::from(["cu".to_string()]));
         assert_eq!(got, vec!["cu2611".to_string(), "cu2612".to_string()]);
+    }
+
+    #[test]
+    fn trading_options_for_filters_options_by_product_and_is_trading() {
+        let csv = "instrument_id,exchange_id,product_id,instrument_name,product_class,volume_multiple,price_tick,min_limit_volume,max_limit_volume,min_market_volume,max_market_volume,long_margin_ratio,short_margin_ratio,is_trading,open_date,expire_date\n\
+cu2611,SHFE,cu,cu2611,1,5,10,1,500,1,60,0.1,0.1,1,20251118,20261116\n\
+cu2612C146000,SHFE,cu_o,cu2612C146000,2,5,2,1,100,1,30,0.2,0.2,1,20260402,20261124\n\
+cu2613C150000,SHFE,cu,cu2613C150000,2,5,2,1,100,1,30,0.2,0.2,1,20260402,20261124\n\
+cu2612P146000,SHFE,cu_o,cu2612P146000,2,5,2,1,100,1,30,0.2,0.2,0,20260402,20261124\n";
+        let dir = InstrumentDir::new();
+        dir.load_from_csv(csv.as_bytes()).unwrap();
+        let got: Vec<String> = dir
+            .trading_options_for("cu")
+            .into_iter()
+            .map(|i| i.instrument)
+            .collect();
+        assert_eq!(
+            got,
+            vec!["cu2612C146000".to_string(), "cu2613C150000".to_string()],
+            "只收在交易期权（排除期货与摘牌），按合约号升序"
+        );
+        let opt = dir.get("cu2612C146000").unwrap();
+        assert_eq!(opt.expire_date, "20261124", "CSV 到期日列后向兼容读取");
+        assert!(dir.trading_options_for("rb").is_empty());
+        assert!(dir.trading_options_for("  ").is_empty());
+    }
+
+    #[test]
+    fn trading_options_for_uses_underlying_metadata_with_digit_boundary() {
+        let dir = InstrumentDir::new();
+        dir.remember(InstrumentInfo {
+            instrument: "cu2612C146000".into(),
+            exchange_id: "SHFE".into(),
+            product_id: "cu_o".into(),
+            product_class: PRODUCT_OPTIONS,
+            is_trading: true,
+            strike_price: 146000.0,
+            options_type: b'1',
+            expire_date: "20261124".into(),
+            underlying_instr_id: "cu2612".into(),
+            ..Default::default()
+        });
+        assert_eq!(dir.trading_options_for("cu").len(), 1);
+        assert!(
+            dir.trading_options_for("c").is_empty(),
+            "c 不得前缀命中 cu2612"
+        );
+        assert_eq!(
+            dir.trading_options_for("cu2612").len(),
+            1,
+            "精确 UnderlyingInstrID 命中"
+        );
     }
 }

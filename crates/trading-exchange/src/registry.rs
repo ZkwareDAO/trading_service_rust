@@ -198,6 +198,14 @@ impl ExchangeRegistry {
         self.provider(exchange)?.market_history()
     }
 
+    /// 取某所的期权链只读数据源；未注册或该所不支持返回 `None`。
+    pub fn option_chain_source(
+        &self,
+        exchange: &str,
+    ) -> Option<Arc<dyn crate::option_chain::OptionChainSource>> {
+        self.provider(exchange)?.option_chain_source()
+    }
+
     /// 启动各所的交易所级共享任务（规则同步/公共行情），逐所 fan-out。
     ///
     /// `active_exchanges` 是宿主从账户内存表去重出的交易所名；各 provider 自行判定

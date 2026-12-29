@@ -109,6 +109,10 @@ pub struct ProviderDeps {
     /// 下单预热登记（CTP 首单缺盘口时临时并入业务兴趣；其它所忽略）。
     /// 与 `market_interest` 的实现共享同一 Arc，CTP 适配器登记后宿主兴趣可见。
     pub quote_demand: Arc<crate::quote_demand::QuoteDemand>,
+    /// 期权行情表（CTP 行情线程写入，服务层组装期权链；纯内存不落盘）。
+    pub option_quotes: Arc<trading_core::option::OptionQuoteTable>,
+    /// 期权链订阅兴趣登记（服务层登记，CTP 行情线程并入订阅并集）。
+    pub option_interest: Arc<trading_core::option::OptionInterest>,
     /// K线历史回补的分页大小与页间节流（仅 binance/deribit/hyperliquid 三家
     /// `market_history` 使用；CTP 无历史接口）。交易所无关的统一缺省见
     /// [`HistoricalFetchConfig::default_for_backfill`]。
@@ -259,6 +263,12 @@ pub trait VenueProvider: Send + Sync {
     /// binance/deribit/hyperliquid 覆盖为返回各自 `Arc<dyn HistoricalKlines>`。
     /// 进程级单例语义（同 [`Self::build_market_stream`]），注册表据此路由回补请求。
     fn market_history(&self) -> Option<Arc<dyn crate::market::HistoricalKlines>> {
+        None
+    }
+
+    /// 该所的**期权链只读查询**能力；默认 [`None`] = 不支持（仅 CTP 覆盖）。
+    /// 服务层按交易所名路由 `get_option_chain`/订阅推送/每日快照。
+    fn option_chain_source(&self) -> Option<Arc<dyn crate::option_chain::OptionChainSource>> {
         None
     }
 }

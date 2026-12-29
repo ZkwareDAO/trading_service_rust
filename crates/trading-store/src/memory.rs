@@ -16,6 +16,7 @@ use std::sync::Arc;
 use trading_core::kline::{
     BarTable, DominantTable, GapRegistry, KlineRegistry, LastTickStatTable, TickTable,
 };
+use trading_core::option::{OptionInterest, OptionQuoteTable};
 use trading_core::order_rule::OrderRuleTable;
 use trading_core::quote::QuoteTable;
 
@@ -42,6 +43,10 @@ pub struct MemoryTables {
     pub kline_registry: Arc<KlineRegistry>,
     /// K线：待回补缺口去重集合（仅三家；P3 三检测点登记，P4 消费，纯内存不落盘）。
     pub gap_registry: Arc<GapRegistry>,
+    /// 期权行情表（CTP 行情线程写入，服务层组装期权链；纯内存不落盘）。
+    pub option_quotes: Arc<OptionQuoteTable>,
+    /// 期权链订阅兴趣登记（服务层登记，CTP 行情线程并入订阅并集）。
+    pub option_interest: Arc<OptionInterest>,
 }
 
 impl MemoryTables {
@@ -57,6 +62,8 @@ impl MemoryTables {
             bar_table: Arc::new(BarTable::new()),
             kline_registry: Arc::new(KlineRegistry::new()),
             gap_registry: Arc::new(GapRegistry::new()),
+            option_quotes: Arc::new(OptionQuoteTable::new()),
+            option_interest: Arc::new(OptionInterest::new()),
         }
     }
 }
@@ -127,6 +134,8 @@ mod tests {
         assert!(Arc::ptr_eq(&mem.bar_table, &store.bar_table()));
         assert!(Arc::ptr_eq(&mem.kline_registry, &store.kline_registry()));
         assert!(Arc::ptr_eq(&mem.gap_registry, &store.gap_registry()));
+        assert!(Arc::ptr_eq(&mem.option_quotes, &store.option_quotes()));
+        assert!(Arc::ptr_eq(&mem.option_interest, &store.option_interest()));
     }
 
     #[test]

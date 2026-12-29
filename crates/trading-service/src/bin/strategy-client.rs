@@ -228,6 +228,8 @@ fn build_command(args: &Args) -> anyhow::Result<SouthCommand> {
         start_time: None,
         end_time: None,
         limit: None,
+        // 期权链命令不走本 CLI，保持缺省（由 WS 客户端直接发）。
+        underlying: None,
     };
     match opt.as_str() {
         "place_order" | "place" => {

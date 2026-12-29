@@ -32,6 +32,8 @@ pub mod market;
 pub mod market_hub;
 /// 可组合 WS 引擎 WsHubEngine（三家共用生命周期）+ WsMarketFeed 协议端口。
 pub mod market_ws;
+/// 期权链查询能力端口（只读；CTP 覆盖）。
+pub mod option_chain;
 pub mod port;
 pub mod position_profile;
 pub mod provider;

@@ -167,6 +167,12 @@ pub struct SouthCommand {
     /// 返回根数上限；缺省/0 用服务默认（300），超过服务硬上限（1500）截断。
     #[serde(default)]
     pub limit: Option<usize>,
+
+    // —— 期权链命令专用（get_option_chain / subscribe_option_chain /
+    // unsubscribe_option_chain；其余命令忽略）——
+    /// 标的品种代码（如 rb/cu）；期权链按此筛选合约。
+    #[serde(default)]
+    pub underlying: Option<String>,
 }
 
 /// K线周期统一归一：空/1m/1min/1minute → "1m"；其余 None（本期仅支持 1m）。
@@ -413,6 +419,59 @@ pub struct ClientEvent {
     /// type=kline_1m_batch 时的同所批量定稿 bar 载荷（一帧多标的，其余事件省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub klines: Option<Vec<KlineEvent>>,
+    /// type=option_chain 时的标的品种（其余事件省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying: Option<String>,
+    /// type=option_chain 时的归属交易日（YYYYMMDD；其余事件省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_day: Option<String>,
+    /// type=option_chain 时的期权链元素（其余事件省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<OptionChainEntry>>,
+}
+
+/// 期权链元素（`option_chain` 应答/推送的 `options[]` 项）。
+///
+/// 合约元数据来自 CTP 合约目录（缺失为 null，不解析合约名猜测）；行情字段来自
+/// 期权行情表（无 tick 为 null，不编造报价）。`exchange` 为交易所规范名（ctp）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OptionChainEntry {
+    /// 期权合约代码。
+    pub instrument: String,
+    /// 交易所规范名（ctp）。
+    pub exchange: String,
+    /// 标的品种代码（如 rb/cu）。
+    pub underlying: String,
+    /// 到期日（YYYYMMDD；目录缺失为 null）。
+    #[serde(default)]
+    pub expiry: Option<String>,
+    /// 行权价（目录缺失为 null）。
+    #[serde(default, with = "decimal_wire::opt")]
+    pub strike: Option<Decimal>,
+    /// 期权类型：call / put（目录缺失为 null）。
+    #[serde(default)]
+    pub option_type: Option<String>,
+    /// 买一价（无行情为 null）。
+    #[serde(default, with = "decimal_wire::opt")]
+    pub bid_price: Option<Decimal>,
+    /// 买一量（无行情为 null）。
+    #[serde(default)]
+    pub bid_volume: Option<i64>,
+    /// 卖一价（无行情为 null）。
+    #[serde(default, with = "decimal_wire::opt")]
+    pub ask_price: Option<Decimal>,
+    /// 卖一量（无行情为 null）。
+    #[serde(default)]
+    pub ask_volume: Option<i64>,
+    /// 最新价（无行情为 null）。
+    #[serde(default, with = "decimal_wire::opt")]
+    pub last_price: Option<Decimal>,
+    /// 持仓量（无行情为 null）。
+    #[serde(default, with = "decimal_wire::opt")]
+    pub open_interest: Option<Decimal>,
+    /// 行情时间（交易所本地 `HH:MM:SS.mmm`；无行情为 null）。
+    #[serde(default)]
+    pub update_time: Option<String>,
 }
 
 /// `kline_1m` 推送载荷：一根已定稿的 1 分钟 K线（只推定稿，不补历史）。
@@ -494,6 +553,9 @@ impl ClientEvent {
             positions: None,
             kline: None,
             klines: None,
+            underlying: None,
+            trading_day: None,
+            options: None,
         }
     }
 
@@ -518,6 +580,9 @@ impl ClientEvent {
             positions: None,
             kline: None,
             klines: None,
+            underlying: None,
+            trading_day: None,
+            options: None,
         }
     }
 
@@ -543,6 +608,9 @@ impl ClientEvent {
             positions: None,
             kline: None,
             klines: None,
+            underlying: None,
+            trading_day: None,
+            options: None,
         }
     }
 
@@ -569,6 +637,9 @@ impl ClientEvent {
             positions: Some(positions),
             kline: None,
             klines: None,
+            underlying: None,
+            trading_day: None,
+            options: None,
         }
     }
 
@@ -594,6 +665,9 @@ impl ClientEvent {
             positions: None,
             kline: Some(k),
             klines: None,
+            underlying: None,
+            trading_day: None,
+            options: None,
         }
     }
 
@@ -628,6 +702,42 @@ impl ClientEvent {
             positions: None,
             kline: None,
             klines: Some(klines),
+            underlying: None,
+            trading_day: None,
+            options: None,
+        }
+    }
+
+    /// 期权链应答/推送（type=option_chain）：按标的返回合约元数据与最新行情。
+    pub fn option_chain(
+        exchange: String,
+        underlying: String,
+        trading_day: String,
+        options: Vec<OptionChainEntry>,
+    ) -> Self {
+        ClientEvent {
+            kind: "option_chain".to_string(),
+            status: None,
+            client_order_id: None,
+            signal_id: None,
+            exchange_order_id: None,
+            exchange: Some(exchange),
+            strategy_name: None,
+            instrument: None,
+            side: None,
+            order_type: None,
+            order_price: None,
+            order_quantity: None,
+            reduce_only: None,
+            filled_price: None,
+            filled_quantity: None,
+            message: None,
+            positions: None,
+            kline: None,
+            klines: None,
+            underlying: Some(underlying),
+            trading_day: Some(trading_day),
+            options: Some(options),
         }
     }
 }
@@ -1113,5 +1223,58 @@ mod tests {
         assert_eq!(ev.filled_price, Some(Decimal::from_str("100.5").unwrap()));
         assert_eq!(ev.filled_quantity, Some(Decimal::from(2)));
         assert_eq!(ev.resolved_status(), Some(OrderStatus::Partial));
+    }
+
+    #[test]
+    fn south_command_parses_underlying_for_option_chain() {
+        let cmd: SouthCommand = serde_json::from_str(
+            r#"{"option":"get_option_chain","exchange":"ctp","underlying":"rb"}"#,
+        )
+        .unwrap();
+        assert_eq!(cmd.option_kind(), "get_option_chain");
+        assert_eq!(cmd.exchange(), Some("ctp"));
+        assert_eq!(cmd.underlying.as_deref(), Some("rb"));
+    }
+
+    #[test]
+    fn option_chain_frame_has_expected_keys_and_null_fields() {
+        let entry = OptionChainEntry {
+            instrument: "rb2705C3600".into(),
+            exchange: "ctp".into(),
+            underlying: "rb".into(),
+            expiry: Some("20261116".into()),
+            strike: Some(Decimal::from(3600)),
+            option_type: Some("call".into()),
+            bid_price: None,
+            bid_volume: None,
+            ask_price: None,
+            ask_volume: None,
+            last_price: None,
+            open_interest: None,
+            update_time: None,
+        };
+        let ev =
+            ClientEvent::option_chain("ctp".into(), "rb".into(), "20261229".into(), vec![entry]);
+        let v = serde_json::to_value(&ev).unwrap();
+        let keys: std::collections::BTreeSet<String> =
+            v.as_object().unwrap().keys().cloned().collect();
+        let expected: std::collections::BTreeSet<String> =
+            ["type", "exchange", "underlying", "trading_day", "options"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(v["type"], "option_chain");
+        assert_eq!(v["exchange"], "ctp");
+        assert_eq!(v["underlying"], "rb");
+        assert_eq!(v["trading_day"], "20261229");
+        let opt = &v["options"][0];
+        assert_eq!(opt["instrument"], "rb2705C3600");
+        assert_eq!(opt["strike"], 3600);
+        assert!(opt["bid_price"].is_null(), "无行情字段必须为 null");
+        assert!(opt["update_time"].is_null());
+        let back: ClientEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back.kind, "option_chain");
+        assert_eq!(back.options.unwrap().len(), 1);
     }
 }

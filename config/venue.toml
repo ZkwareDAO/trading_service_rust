@@ -97,6 +97,21 @@ preset_dominants = ["cu:cu2612", "rb:rb2701", "i:i2701", "au:au2612", "ag:ag2612
 # 当前 90 个品种按 2026-11-05 合约表展开约 823 个在交易合约。
 kline_products = ["cu", "rb", "i", "au", "ag", "ru"]
 
+# ---- 期权链只读导出（南向 get/subscribe/unsubscribe_option_chain + 每日快照）----
+# 每日快照落盘：<data>/option-chain/YYYYMMDD/<underlying>.csv（表头与字段见
+# docs/策略端ws接口文档.md §11）；启动即写一份，之后按 snapshot_interval 覆盖。
+[option_chain]
+# 是否启用每日快照任务（缺省 true）。
+enabled = true
+# 每日快照覆盖的标的品种（缺省 ["rb","cu"]）；同时登记为 CTP 期权订阅兴趣。
+products = ["rb", "cu"]
+# 每日快照周期（缺省 60m）。
+snapshot_interval = "60m"
+# 快照保留天数（缺省 30）；写时清理早于 today-retain_days 的日期目录。
+retain_days = 30
+# 南向订阅推送合并周期毫秒（缺省 1000）。
+push_interval_ms = 1000
+
 # ---- 通知阈值 ----
 # ROI 告警阈值（百分数，-20 = ROI ≤ -20% 告警）；比率 = 该值 / 100。
 [notify]

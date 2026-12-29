@@ -243,6 +243,9 @@ mod ctp_specs_refresh {
                     is_trading: true,
                     open_date: "20251118".into(),
                     expire_date: "20261116".into(),
+                    strike_price: 0.0,
+                    options_type: 0,
+                    underlying_instr_id: String::new(),
                 }],
                 commissions: vec![FetchedCommission {
                     instrument_id: "cu2611".into(),

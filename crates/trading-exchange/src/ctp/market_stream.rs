@@ -709,6 +709,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         }
     }
 

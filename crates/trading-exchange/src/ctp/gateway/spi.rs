@@ -226,6 +226,11 @@ impl TraderSpi for EventTraderSpi {
                 // 多/空保证金率（合约级静态）：持仓回报 UseMargin=0 时按成本×比率兜底。
                 long_margin_ratio: i.LongMarginRatio,
                 short_margin_ratio: i.ShortMarginRatio,
+                // 期权元数据（缺省容错：非期权/柜台未填时为 0/空串，不解析合约名猜测）。
+                strike_price: i.StrikePrice,
+                options_type: i.OptionsType as u8,
+                expire_date: decode_fixed(&i.ExpireDate),
+                underlying_instr_id: decode_fixed(&i.UnderlyingInstrID),
             }));
         }
         // 与持仓/委托查询一致：分页末条须发 QueryEnd，否则合约预热闸门永不释放。

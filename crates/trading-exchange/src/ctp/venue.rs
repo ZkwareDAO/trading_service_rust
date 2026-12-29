@@ -3593,6 +3593,7 @@ mod tests {
                 max_market_volume: 0,
                 long_margin_ratio: 0.0,
                 short_margin_ratio: 0.0,
+                ..Default::default()
             });
         }
         dir
@@ -4353,6 +4354,7 @@ mod tests {
             max_market_volume: max_market,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         }
     }
 
@@ -4562,6 +4564,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
     }
 
@@ -4872,6 +4875,7 @@ mod tests {
                 max_market_volume: 0,
                 long_margin_ratio: 0.0,
                 short_margin_ratio: 0.0,
+                ..Default::default()
             }),
             &h,
             &ctx,
@@ -5026,6 +5030,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.07,
             short_margin_ratio: 0.07,
+            ..Default::default()
         });
         dispatch_event(
             CtpEvent::Position(rb_row(1, 1, 0, 39_480.0, 2_763.6)),
@@ -5072,6 +5077,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.2,
             short_margin_ratio: 0.2,
+            ..Default::default()
         });
     }
 

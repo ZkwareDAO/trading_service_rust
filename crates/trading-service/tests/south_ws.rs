@@ -5,20 +5,29 @@
 //! 拒绝、多连接并发与退出回归。业务命令路由的正确性由 `tests/e2e` 场景与
 //! service 单测覆盖。
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rust_decimal::Decimal;
 use store_core::MockClock;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use trading_core::kline::{KlineKey, KlineRegistry};
+use trading_core::option::{OptionQuote, OptionQuoteTable};
+use trading_core::protocol::OptionChainEntry;
 use trading_core::southauth;
+use trading_exchange::option_chain::{OptionChainError, OptionChainSource};
+use trading_exchange::provider::{ProviderDeps, VenueProvider};
+use trading_exchange::registry::ExchangeRegistry;
 use trading_models::{Order, OrderStatus, Side};
 
 use trading_service::testkit::{
-    app_with_accounts, serve_south_ws, NonceGuard, SouthAuth, NONCE_TTL,
+    app_with_accounts, assemble_app_with_venue, default_configs, serve_south_ws, AppLite,
+    NonceGuard, RegistryFactory, SouthAuth, NONCE_TTL,
 };
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -485,4 +494,319 @@ async fn concurrent_observers_do_not_displace_online_strategy() {
         "并发 observer 退出后在线仍可用: {v}"
     );
     let _ = online.close(None).await;
+}
+
+// =============================================================================
+// W72 期权链只读导出（假 OptionChainSource + 真实 WS 端口 + 快照落盘）
+// =============================================================================
+
+/// 假期权链数据源：固定 rb 两腿期权，行情从共享 OptionQuoteTable 读取。
+struct FakeOptionSource {
+    quotes: Arc<OptionQuoteTable>,
+    ready: Arc<AtomicBool>,
+}
+
+impl FakeOptionSource {
+    fn entry(&self, instrument: &str, option_type: &str, strike: i64) -> OptionChainEntry {
+        let q = self.quotes.get(instrument);
+        OptionChainEntry {
+            instrument: instrument.to_string(),
+            exchange: "ctp".to_string(),
+            underlying: "rb".to_string(),
+            expiry: Some("20261116".to_string()),
+            strike: Some(Decimal::from(strike)),
+            option_type: Some(option_type.to_string()),
+            bid_price: q.as_ref().and_then(|x| x.bid_price),
+            bid_volume: q.as_ref().and_then(|x| x.bid_volume),
+            ask_price: q.as_ref().and_then(|x| x.ask_price),
+            ask_volume: q.as_ref().and_then(|x| x.ask_volume),
+            last_price: q.as_ref().and_then(|x| x.last_price),
+            open_interest: q.as_ref().and_then(|x| x.open_interest),
+            update_time: q.and_then(|x| x.update_time),
+        }
+    }
+}
+
+impl OptionChainSource for FakeOptionSource {
+    fn option_chain(&self, underlying: &str) -> Result<Vec<OptionChainEntry>, OptionChainError> {
+        if !self.ready.load(Ordering::Relaxed) {
+            return Err(OptionChainError::DirectoryNotReady);
+        }
+        if underlying != "rb" {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            self.entry("rb2705C3600", "call", 3600),
+            self.entry("rb2705P3600", "put", 3600),
+        ])
+    }
+
+    fn option_instruments(&self, underlying: &str) -> Result<Vec<String>, OptionChainError> {
+        Ok(self
+            .option_chain(underlying)?
+            .into_iter()
+            .map(|e| e.instrument)
+            .collect())
+    }
+}
+
+struct FakeOptionProvider {
+    source: Arc<dyn OptionChainSource>,
+}
+
+impl VenueProvider for FakeOptionProvider {
+    fn matches(&self, exchange: &str) -> bool {
+        exchange == "ctp"
+    }
+
+    fn build_api(
+        &self,
+        _exchange: &str,
+        _instrument_type: Option<&str>,
+        _account: &str,
+    ) -> anyhow::Result<Arc<dyn trading_exchange::api::ExchangeApi>> {
+        anyhow::bail!("fake provider 不支持下单")
+    }
+
+    fn option_chain_source(&self) -> Option<Arc<dyn OptionChainSource>> {
+        Some(self.source.clone())
+    }
+
+    fn position_profile(&self) -> Option<trading_exchange::PositionProfile> {
+        Some(trading_exchange::PositionProfile::binance())
+    }
+}
+
+/// 装配一个注入假期权链数据源的 AppState（推送合并周期 50ms，便于测试）。
+/// 假数据源使用 `deps.option_quotes`，与 `OptionChainService` 共用 store 单例行情表。
+async fn app_with_fake_option_source(dir: &Path, ready: Arc<AtomicBool>) -> AppLite {
+    let factory: RegistryFactory = Arc::new(move |deps: ProviderDeps| {
+        let source: Arc<dyn OptionChainSource> = Arc::new(FakeOptionSource {
+            quotes: deps.option_quotes.clone(),
+            ready: ready.clone(),
+        });
+        ExchangeRegistry::from_providers(vec![Arc::new(FakeOptionProvider { source })])
+    });
+    let mut venue = default_configs();
+    venue.option_chain.push_interval_ms = 50;
+    venue.option_chain.products = vec!["rb".to_string()];
+    assemble_app_with_venue(dir, "", Duration::from_millis(50), factory, venue).await
+}
+
+fn quote_with_bid(bid: &str) -> OptionQuote {
+    OptionQuote {
+        bid_price: Some(bid.parse().unwrap()),
+        bid_volume: Some(10),
+        ask_price: Some(bid.parse::<Decimal>().unwrap() + Decimal::from(2)),
+        ask_volume: Some(5),
+        last_price: Some(bid.parse().unwrap()),
+        open_interest: Some(Decimal::from(200)),
+        update_time: Some("09:30:00.500".to_string()),
+        trading_day: Some("20261229".to_string()),
+    }
+}
+
+/// observer 可只读查询/订阅/退订期权链；推送直连本人连接不入 hub；断连释放。
+#[tokio::test]
+async fn observer_option_chain_query_subscribe_push_unsubscribe_and_disconnect() {
+    let dir = TempDir::new().expect("temp dir");
+    let ready = Arc::new(AtomicBool::new(true));
+    let app = app_with_fake_option_source(dir.path(), ready).await;
+    let quotes = app.state.store.option_quotes();
+    let base = serve_south_ws(&app.state).await;
+
+    // 在线策略连接：期权链推送直连 observer，不应被 hub 广播给在线连接。
+    let mut online = connect_dev(&base, "strategy_name=s1").await;
+    let mut observer = connect_dev(&base, "strategy_name=s1&role=observer").await;
+
+    // 只读查询：无 tick 字段为 null。
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "get_option_chain", "exchange": "ctp", "underlying": "rb"}),
+    )
+    .await;
+    let v = recv_json(&mut observer).await;
+    assert_eq!(v["type"], "option_chain", "observer 可只读查询期权链: {v}");
+    assert_eq!(v["exchange"], "ctp");
+    assert_eq!(v["underlying"], "rb");
+    assert!(v["trading_day"].as_str().is_some());
+    assert_eq!(v["options"].as_array().unwrap().len(), 2);
+    assert_eq!(v["options"][0]["instrument"], "rb2705C3600");
+    assert_eq!(v["options"][0]["option_type"], "call");
+    assert!(v["options"][0]["bid_price"].is_null(), "无 tick 为 null");
+    assert!(v["options"][0]["update_time"].is_null());
+
+    // 订阅：立即 ack + 当前快照（均直连 observer）。
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "subscribe_option_chain", "underlying": "rb"}),
+    )
+    .await;
+    let ack = recv_json(&mut observer).await;
+    assert_eq!(ack["type"], "ack", "订阅应回 ack: {ack}");
+    let snap = recv_json(&mut observer).await;
+    assert_eq!(snap["type"], "option_chain", "订阅后立即回当前快照: {snap}");
+    assert_eq!(app.state.option_chain.subscriber_count(), 1);
+    assert_eq!(
+        app.state.store.option_interest().underlyings(),
+        vec!["rb".to_string()]
+    );
+
+    // 行情变更 → 合并后直连推 observer；在线策略（hub）不收到。
+    quotes.apply("rb2705C3600", quote_with_bid("100"));
+    let pushed = recv_json(&mut observer).await;
+    assert_eq!(pushed["type"], "option_chain", "应收到变更推送: {pushed}");
+    assert_eq!(pushed["trading_day"], "20261229");
+    assert_eq!(pushed["options"][0]["bid_price"], 100);
+    assert_eq!(pushed["options"][0]["bid_volume"], 10);
+    assert_no_frame(&mut online, 150).await;
+
+    // 退订：ack 后不再推送。
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "unsubscribe_option_chain", "underlying": "rb"}),
+    )
+    .await;
+    let v = recv_json(&mut observer).await;
+    assert_eq!(v["type"], "ack", "退订应回 ack: {v}");
+    assert!(
+        v["message"].as_str().unwrap_or("").contains("已退订"),
+        "退订文案: {v}"
+    );
+    assert_eq!(app.state.option_chain.subscriber_count(), 0);
+    assert!(app.state.store.option_interest().underlyings().is_empty());
+    quotes.apply("rb2705C3600", quote_with_bid("120"));
+    assert_no_frame(&mut observer, 200).await;
+
+    // 重新订阅后断连：释放订阅与兴趣登记。
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "subscribe_option_chain", "underlying": "rb"}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut observer).await["type"], "ack");
+    assert_eq!(recv_json(&mut observer).await["type"], "option_chain");
+    close(&mut observer).await;
+    let mut deadline = 0;
+    while app.state.option_chain.subscriber_count() > 0 && deadline < 60 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline += 1;
+    }
+    assert_eq!(app.state.option_chain.subscriber_count(), 0);
+    assert!(app.state.store.option_interest().underlyings().is_empty());
+    // 在线策略连接同样可只读查询期权链（直连本人连接）。
+    send_json(
+        &mut online,
+        serde_json::json!({"option": "get_option_chain", "underlying": "rb"}),
+    )
+    .await;
+    let v = recv_json(&mut online).await;
+    assert_eq!(v["type"], "option_chain", "在线策略查询应答: {v}");
+    assert_eq!(v["options"].as_array().unwrap().len(), 2);
+    let _ = online.close(None).await;
+}
+
+/// 目录未就绪/不支持的交易所回 error 帧；目录就绪但无期权返回空 options。
+#[tokio::test]
+async fn option_chain_reports_not_ready_and_unsupported_exchange() {
+    let dir = TempDir::new().expect("temp dir");
+    let ready = Arc::new(AtomicBool::new(false));
+    let app = app_with_fake_option_source(dir.path(), Arc::clone(&ready)).await;
+    let base = serve_south_ws(&app.state).await;
+    let mut observer = connect_dev(&base, "strategy_name=s1&role=observer").await;
+
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "get_option_chain", "exchange": "ctp", "underlying": "rb"}),
+    )
+    .await;
+    let v = recv_json(&mut observer).await;
+    assert_eq!(v["type"], "error", "目录未就绪应回 error: {v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("合约目录未就绪"),
+        "错误文案应说明目录未就绪: {v}"
+    );
+
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "get_option_chain", "exchange": "binance", "underlying": "rb"}),
+    )
+    .await;
+    let v = recv_json(&mut observer).await;
+    assert_eq!(v["type"], "error");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("暂不支持交易所"),
+        "不支持的交易所文案: {v}"
+    );
+
+    ready.store(true, Ordering::Relaxed);
+    send_json(
+        &mut observer,
+        serde_json::json!({"option": "get_option_chain", "underlying": "cu"}),
+    )
+    .await;
+    let v = recv_json(&mut observer).await;
+    assert_eq!(v["type"], "option_chain", "缺省 exchange=ctp: {v}");
+    assert_eq!(v["underlying"], "cu");
+    assert_eq!(
+        v["options"].as_array().unwrap().len(),
+        0,
+        "无期权如实返回空"
+    );
+    let _ = observer.close(None).await;
+}
+
+/// 每日快照：按配置标的写 `<data>/option-chain/YYYYMMDD/<underlying>.csv`，
+/// 无行情照写表头/null，写时清理过期日期目录。
+#[tokio::test]
+async fn option_chain_snapshot_writes_csv_and_cleans_old_days() {
+    let dir = TempDir::new().expect("temp dir");
+    let ready = Arc::new(AtomicBool::new(true));
+    let app = app_with_fake_option_source(dir.path(), ready).await;
+    app.state
+        .store
+        .option_quotes()
+        .apply("rb2705C3600", quote_with_bid("100"));
+
+    let old_dir = dir.path().join("option-chain").join("20261101");
+    std::fs::create_dir_all(&old_dir).unwrap();
+
+    let results = app
+        .state
+        .option_chain
+        .snapshot_all("20261229", "2026-12-29T01:00:00+00:00");
+    assert_eq!(results.len(), 1, "仅配置 rb 一个标的");
+    let path = results[0].as_ref().expect("快照写盘成功").clone();
+    assert_eq!(
+        path,
+        dir.path()
+            .join("option-chain")
+            .join("20261229")
+            .join("rb.csv")
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "表头 + 2 行期权");
+    assert_eq!(
+        lines[0],
+        trading_store::option_chain::OPTION_CHAIN_CSV_HEADER
+    );
+    assert!(
+        lines[1].contains("rb2705C3600,ctp,rb,20261116,3600,call,100,10,102,5,100,200,09:30:00.500,20261229,2026-12-29T01:00:00+00:00"),
+        "有行情行: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("rb2705P3600,ctp,rb,20261116,3600,put,,,,,,,,"),
+        "无行情行空字段不编造: {}",
+        lines[2]
+    );
+    assert!(!old_dir.exists(), "写时清理超过保留天数的旧日期目录");
+    let _ = app;
 }

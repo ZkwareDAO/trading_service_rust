@@ -385,6 +385,11 @@ impl VenueProvider for CtpProvider {
             self.deps.quote_observer.clone(),
             Arc::clone(&self.md_stop),
             Some(crate::ctp::market::MdKlineDeps { stream }),
+            Some(crate::ctp::market::MdOptionDeps {
+                interest: Arc::clone(&self.deps.option_interest),
+                quotes: Arc::clone(&self.deps.option_quotes),
+                instrument_dir: Arc::clone(&self.instrument_dir),
+            }),
         );
         // 留存句柄供优雅停机 join（None=未配前置/起线程失败，停机无需等待）。
         *self.md_task.lock().unwrap() = handle;
@@ -400,6 +405,16 @@ impl VenueProvider for CtpProvider {
             anyhow::bail!("ctp 行情仅支持期货（instrument_type=futures），收到 `{product}`");
         }
         Ok(self.ensure_market_stream()? as Arc<dyn crate::market::MarketDataStream>)
+    }
+
+    /// 期权链只读数据源：复用进程级合约目录与期权行情表（不新建连接/账号）。
+    fn option_chain_source(&self) -> Option<Arc<dyn crate::option_chain::OptionChainSource>> {
+        Some(Arc::new(
+            crate::ctp::option_chain::CtpOptionChainSource::new(
+                Arc::clone(&self.instrument_dir),
+                Arc::clone(&self.deps.option_quotes),
+            ),
+        ))
     }
 
     fn spawn_account_stream(
@@ -479,6 +494,8 @@ mod tests {
             polymarket: crate::polymarket::provider::PolymarketConfig::default(),
             market_interest: None,
             quote_demand: Arc::new(crate::quote_demand::QuoteDemand::default()),
+            option_quotes: Arc::new(trading_core::option::OptionQuoteTable::new()),
+            option_interest: Arc::new(trading_core::option::OptionInterest::new()),
             ctp: test_config(),
             ctp_ticks: Arc::new(trading_core::kline::TickTable::new()),
             ctp_last_stats: Arc::new(trading_core::kline::LastTickStatTable::new()),
@@ -773,6 +790,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
         p
     }

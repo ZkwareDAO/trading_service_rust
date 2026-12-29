@@ -124,8 +124,10 @@ asyncio.run(main())
 
 - **隔离**：observer 不注册 `StrategyHub`，不覆盖同名的在线策略连接，也不接收 `ack`/`order_event`/
   `kline_1m_batch` 等推送；同策略名可并存 1 条在线策略 + 多条 observer（进程内不设上限，部署层自行限流）。
-- **可用命令（仅 4 个只读查询）**：`get_order`、`get_orders`、`get_positions`、`get_klines`。
-  应答（`order`/`orders`/`positions`/`kline_history`/`error`）**直连回发起命令的那条 observer 连接**，不经 hub、在线策略不可见。
+- **可用命令（只读查询 + 只读期权链订阅）**：`get_order`、`get_orders`、`get_positions`、`get_klines`、
+  `get_option_chain`、`subscribe_option_chain`、`unsubscribe_option_chain`。
+  应答（`order`/`orders`/`positions`/`kline_history`/`option_chain`/`ack`/`error`）**直连回发起命令的那条 observer 连接**，
+  不经 hub、在线策略不可见；期权链订阅推送同样直连本人连接（不入 hub）。
 - **禁止命令**：`place_order`/`place`、`cancel_order`/`cancel`、`create_rule`/`create_watch_rule`、
   `subscribe_kline`/`subscribe_klines`、`unsubscribe_kline`/`unsubscribe_klines`，以及任何未知 option。
   一律直连回 `error` 帧（``只读观测连接不支持命令 `<option>` ``），无任何状态变更/交易所调用。
@@ -995,7 +997,94 @@ Binance 同信封、同 12 个公共字段，差异只在 bar 根平铺的 extra
 
 ---
 
-## 11. 错误处理与重连清单（策略实现建议）
+## 11. 期权链只读导出（W72）
+
+只读零下单：仅返回期权合约元数据与最新行情，不提供任何下单/撤单/改单能力；不新增 CTP 账号/权限。
+`exchange` 仅支持 `ctp`（缺省 `ctp`），目录未就绪/不支持的交易所回 `error` 帧。
+
+### 11.1 查询 `get_option_chain`
+
+请求：
+
+```json
+{"option": "get_option_chain", "exchange": "ctp", "underlying": "rb"}
+```
+
+- `underlying` 必填（品种代码，如 `rb`/`cu`）；`exchange` 缺省 `ctp`。
+- 应答（`type="option_chain"`，直连发起连接）：
+
+```json
+{
+  "type": "option_chain",
+  "exchange": "ctp",
+  "underlying": "rb",
+  "trading_day": "20261229",
+  "options": [
+    {
+      "instrument": "rb2705C3600",
+      "exchange": "ctp",
+      "underlying": "rb",
+      "expiry": "20261116",
+      "strike": 3600,
+      "option_type": "call",
+      "bid_price": 100,
+      "bid_volume": 10,
+      "ask_price": 102,
+      "ask_volume": 5,
+      "last_price": 100,
+      "open_interest": 200,
+      "update_time": "09:30:00.500"
+    }
+  ]
+}
+```
+
+字段口径：
+- `options[]` 按合约号升序；`option_type` 为 `call`/`put`（目录元数据缺失为 `null`，不解析合约名猜测）。
+- 行情字段来自最新 tick：`bid_price/bid_volume/ask_price/ask_volume/last_price/open_interest/update_time`
+  无 tick 或该侧无有效报价时为 `null`（不编造）；`update_time` 为交易所本地时间 `HH:MM:SS.mmm`。
+- `trading_day`：期权行情最新交易日；无任何 tick 时取当前北京时间自然日（`YYYYMMDD`）。
+- 合约元数据缺失（如冷启动 CSV 无期权列）时 `expiry`/`strike`/`option_type` 为 `null`。
+- 目录就绪但该标的无期权时返回 `options: []`；目录未就绪/不支持的交易所返回 `error` 帧。
+
+### 11.2 订阅 `subscribe_option_chain` / 退订 `unsubscribe_option_chain`
+
+请求：
+
+```json
+{"option": "subscribe_option_chain", "underlying": "rb"}
+{"option": "unsubscribe_option_chain", "underlying": "rb"}
+```
+
+- 按 `(连接, underlying)` 登记/释放；在线策略连接与 observer 均可使用。
+- 订阅成功立即回 `ack` 帧 + 当前 `option_chain` 快照帧（均直连本连接，不入 hub）；
+  之后服务端按 `[option_chain].push_interval_ms`（默认 1000ms）合并变更，直连推送最新
+  `option_chain` 帧（同周期多次 tick 只推最新一份）。
+- 退订回 `ack`（文案含 `已退订`/`未订阅`）；连接断开自动释放该连接全部期权链订阅。
+- 目录未就绪/不支持的交易所回 `error` 帧，不登记兴趣。
+
+### 11.3 每日快照（与推送并行，非南向内容）
+
+配置 `[option_chain]`（`config/venue.toml`）：
+
+```toml
+[option_chain]
+enabled = true
+products = ["rb", "cu"]
+snapshot_interval = "60m"
+retain_days = 30
+push_interval_ms = 1000
+```
+
+- 落盘路径：`<data>/option-chain/YYYYMMDD/<underlying>.csv`（日期按北京时间自然日）。
+- 表头：`instrument,exchange,underlying,expiry,strike,option_type,bid_price,bid_volume,ask_price,ask_volume,last_price,open_interest,update_time,trading_day,snapshot_time`。
+- 启动即写一份，之后每 `snapshot_interval` 覆盖写当日文件（临时文件 + 原子替换），当日多次覆盖仍每日≥1份；
+  无行情照写表头/空字段（CSV 空字段表示 `null`），不编造报价；目录未就绪跳过该轮并记日志。
+- `retain_days`：写时清理早于 `today - retain_days` 的日期目录。
+
+---
+
+## 12. 错误处理与重连清单（策略实现建议）
 
 1. **握手 401**：检查密钥是否与服务端 `data/south.key` 一致、nonce 是否 32hex、拼接顺序是否为 `strategy_name||nonce`、nonce 是否在 5 分钟内被复用。
 2. **解析失败**：报文不是合法 `SouthCommand` JSON 时回 `error`（`报文解析失败: …`），连接保持，可继续发命令。
@@ -1011,7 +1100,7 @@ Binance 同信封、同 12 个公共字段，差异只在 bar 根平铺的 extra
 
 ---
 
-## 12. 附录：参考客户端
+## 13. 附录：参考客户端
 
 仓库内参考实现（含签名、各 option 的参数装配）：
 

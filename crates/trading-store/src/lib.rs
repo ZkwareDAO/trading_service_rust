@@ -28,6 +28,7 @@ use store_core::{Model, PersistHandle, PersistOptions, Store, StoreError, Table}
 use trading_core::kline::{
     BarTable, DominantTable, GapRegistry, KlineRegistry, LastTickStatTable, TickTable,
 };
+use trading_core::option::{OptionInterest, OptionQuoteTable};
 use trading_core::order_rule::OrderRuleTable;
 use trading_core::quote::QuoteTable;
 use trading_models::{Account, Order, Position, WatchRule};
@@ -41,6 +42,7 @@ pub mod init;
 pub mod kline;
 pub mod leverage;
 pub mod memory;
+pub mod option_chain;
 pub mod orders;
 pub mod positions;
 pub mod rules;
@@ -249,6 +251,22 @@ impl TradingStore {
         self.memory
             .get_or_init(MemoryTables::new)
             .gap_registry
+            .clone()
+    }
+
+    /// 期权行情表（进程单例，纯内存不落盘；CTP 行情线程写入）。
+    pub fn option_quotes(&self) -> Arc<OptionQuoteTable> {
+        self.memory
+            .get_or_init(MemoryTables::new)
+            .option_quotes
+            .clone()
+    }
+
+    /// 期权链订阅兴趣登记（进程单例，纯内存不落盘）。
+    pub fn option_interest(&self) -> Arc<OptionInterest> {
+        self.memory
+            .get_or_init(MemoryTables::new)
+            .option_interest
             .clone()
     }
 

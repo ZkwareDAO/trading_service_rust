@@ -104,6 +104,8 @@ pub struct AppState {
     pub south_auth: SouthAuth,
     /// K线服务编排（订阅登记/fan-out/CSV 刷盘；进程一份）。
     pub kline: Arc<crate::kline::KlineService>,
+    /// 期权链只读导出服务（查询/订阅推送/每日快照；进程一份）。
+    pub option_chain: Arc<crate::option_chain::OptionChainService>,
 }
 
 impl AppState {
@@ -129,6 +131,7 @@ impl AppState {
             venue,
             registry_factory,
         } = deps;
+        let option_chain_cfg = venue.option_chain.clone();
 
         // K线单表保留窗在任何 bar 到达前按 CLI/config 收紧（缺省 1440 条 / 24h）。
         store
@@ -216,6 +219,8 @@ impl AppState {
             polymarket: venue.polymarket,
             market_interest: Some(Arc::clone(&market_interest)),
             quote_demand,
+            option_quotes: store.option_quotes(),
+            option_interest: store.option_interest(),
             // CTP 运行参数：venue.toml [ctp] 段（venue_config 已回退 vendored 缺省）。
             #[cfg(feature = "ctp")]
             ctp: venue.ctp.clone(),
@@ -237,6 +242,16 @@ impl AppState {
         };
         // 注册表经注入工厂装配：生产为内置套件，E2E 测试为模拟所 provider。
         let exchanges = Arc::new(registry_factory(provider_deps));
+        // 期权链只读导出服务：复用注册表（CTP 数据源）与 store 单例行情表/兴趣登记；
+        // 推送任务按 push_interval_ms 合并变更直连推给订阅连接。
+        let option_chain = crate::option_chain::OptionChainService::new(
+            Arc::clone(&exchanges),
+            store.option_quotes(),
+            store.option_interest(),
+            store.root().clone(),
+            option_chain_cfg,
+        );
+        option_chain.spawn_push_task();
         // 启动自检（fail-fast）：汇总各 provider 自描述的仓位档案装入引擎并校验，
         // 装配失败（空集/重复 exchange 等）直接 panic，拒绝「某所静默不对账」带病启动。
         engine
@@ -287,6 +302,7 @@ impl AppState {
             notify,
             south_auth,
             kline,
+            option_chain,
         }
     }
 

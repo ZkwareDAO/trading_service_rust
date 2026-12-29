@@ -468,6 +468,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
         let quotes = std::sync::Arc::new(trading_core::quote::QuoteTable::new());
         use trading_models::{Instrument, MarketKind, TopOfBook, Venue};
@@ -514,6 +515,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
     }
 
@@ -592,6 +594,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
         let req = market_req(Side::Buy, false);
         // 预热 DCE 盘口（买 600 / 卖 601）：满足对手盘预检后仍走原生 AnyPrice+IOC。
@@ -648,6 +651,7 @@ mod tests {
             max_market_volume: 0,
             long_margin_ratio: 0.0,
             short_margin_ratio: 0.0,
+            ..Default::default()
         });
         let api = test_api(
             registry,
