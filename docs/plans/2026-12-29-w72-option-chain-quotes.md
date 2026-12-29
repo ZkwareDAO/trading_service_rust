@@ -5,7 +5,7 @@
 
 ## 复用 / 扩展 / 新建
 
-- 复用：`SouthAuth::authenticate`(south_auth.rs:115)；`ws_handler/handle_socket/handle_text`(south.rs:33/55/101)；`dispatch`(service.rs:619)、`send_event`(:1301)；`ClientEvent`(protocol.rs:353)；CTP 单行情会话 `run_md_session`(ctp/market.rs:377)、`reconcile_subscriptions`(:743)、`MdHandle::subscribe/unsubscribe`(gateway/md.rs:303/308)、`TickSnapshot`(bids/asks/open_interest/update_time/update_millisec/trading_day)；`InstrumentDir`(instrument_dir.rs:21 PRODUCT_OPTIONS、:94 trading_instruments_for)；`ProviderDeps`(provider.rs:61)、`VenueProvider`(:144)、`ExchangeRegistry::ctp_provider`(registry.rs:42)；`MemoryTables`(trading-store/memory.rs:26)、`AppState`(state.rs:88)；W28 已归档 `feat/w28-south-ws-observer@e91062b`（role=observer/多连接/4 只读白名单/tests/south_ws.rs，L2 通过）。
+- 复用：`SouthAuth::authenticate`(south_auth.rs:115)；`ws_handler/handle_socket/handle_text`(south.rs:33/55/101)；`dispatch`(service.rs:619)、`send_event`(:1301)；`ClientEvent`(protocol.rs:353)；CTP 单行情会话 `run_md_session`(ctp/market.rs:377)、`reconcile_subscriptions`(:743)、`MdHandle::subscribe/unsubscribe`(gateway/md.rs:303/308)、`TickSnapshot`(bids/asks/open_interest/update_time/update_millisec/trading_day)；`InstrumentDir`(instrument_dir.rs:21 PRODUCT_OPTIONS、:94 trading_instruments_for)；`ProviderDeps`(provider.rs:61)、`VenueProvider`(:144)、`ExchangeRegistry::ctp_provider`(registry.rs:42)；`MemoryTables`(trading-store/memory.rs:26)、`AppState`(state.rs:88)；W28 已归档 `@e91062b`（role=observer/多连接/只读白名单/tests/south_ws.rs，L2 通过）。
 - 扩展：`SouthCommand` 增 `underlying`；`ClientEvent` 增 `underlying/options:Option<Vec<OptionChainEntry>>`；`InstrumentInfo`(core/event.rs:193)+`on_rsp_qry_instrument`(gateway/spi.rs:202) 补 StrikePrice/OptionsType/ExpireDate/UnderlyingInstrID（缺省容错，不靠合约名解析）；`InstrumentDir` 增 `trading_options_for(product)`（OPTIONS∧is_trading∧product_id）；`ctp/market.rs` 订阅并集加期权、tick 路由写 `OptionQuoteTable`、断线清表；`VenueProvider::option_chain_source()`(默认 None，CTP 覆盖)；`state.rs` 装配；`venue_config.rs` 增 `[option_chain]`；`config/venue.toml(.example)` 注释；trading-service 新 `option_chain.rs`（查询/订阅推送/快照落盘）。
 - 新建：`OptionChainEntry`、`OptionQuoteTable`、`OptionInterest`、`OptionChainSource` trait、trading-store 期权快照 CSV 写/保留清理；无新依赖（Cargo.lock 0 diff）。
 
@@ -35,10 +35,15 @@
 
 ## 验证命令（WSL）
 
-`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo clippy --workspace --all-targets --features ctp -- -D warnings`；`cargo test --workspace`；`cargo test --workspace --features ctp`；`cargo build --workspace`；`cargo build --features ctp -p trading-service --bins`。Windows `cargo-audit audit --no-fetch --file Cargo.lock`（存量不算新增）。
+WSL：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets [--features ctp] -- -D warnings`；`cargo test --workspace [--features ctp]`；`cargo build --workspace`；`cargo build --features ctp -p trading-service --bins`；Win `cargo-audit audit --no-fetch --file Cargo.lock`。
 
 ## 风险 / 待确认
 
-- 冷启动 `ctp-specs` CSV 无期权元数据列：联网预热前仅返回已有字段，不猜；可选后向兼容扩列。
-- `InstrumentInfo` 增字段牵动测试夹具机械补齐；`--features ctp` 为 CTP 代码必跑门禁（默认门禁亦须绿）。
+- ctp-specs CSV 无期权元数据列：预热前仅返回已有字段不猜。
+- `InstrumentInfo` 增字段牵动测试夹具；`--features ctp` 必跑（默认亦绿）。
 - 不改下单/K线/仓位路径；observer 沿用 W28 `role` 不入签名口径。
+
+## 修订
+
+- dev 完成：cherry-pick W28 `e91062b`（`8af14dd`）；实现 CTP 期权订阅并集/目录筛选/OptionQuoteTable/OptionInterest/南向三命令（observer 可读直推）/[option_chain]/快照 CSV/文档。
+- 证据：fmt/clippy/test/build(×2) exit 0；audit 15v+7w；Cargo.lock 0 diff；CRG 37 文件 0.91；WSL 缺 libclang，解压 `~/.local/libclang` 设 `LIBCLANG_PATH`。
