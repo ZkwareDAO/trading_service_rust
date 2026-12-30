@@ -93,8 +93,10 @@ for so in thosttraderapi_se.so thostmduserapi_se.so; do
 done
 # ——— 部署源单元：一律以 deploy/trading-service.service 为准 ———
 # .example 只是首次部署的种子模板：目录下没有 .service 时拷一份出来。
-# 之后用户直接编辑 .service（监听地址、webhook、参数等全部以它为准），
+# 之后用户直接编辑 .service（监听地址、参数等全部以它为准），
 # 重跑本脚本即生效；.service 已加入 .gitignore，不会污染 git status。
+# 飞书 4 档 webhook 不写入模板/仓库：由本脚本从环境变量或本地不入库文件
+# 飞书机器人信息.txt 读取后注入 systemd Environment=FEISHU_WEBHOOK_*。
 SERVICE_SRC="$SCRIPT_DIR/trading-service.service"
 if [ ! -f "$SERVICE_SRC" ]; then
   cp "$SCRIPT_DIR/trading-service.service.example" "$SERVICE_SRC"
@@ -277,31 +279,45 @@ trap 'rm -f "$SED_SCRIPT"' EXIT
   # 不拆分），reqwest 读到 "http://x http://y" 即代理失效。因此每个代理变量
   # 单独一行 Environment=。模板只有一个 Environment= 占位行：第一个变量替换它，
   # 其余变量追加在其后（sed 追加用 a\ 太脆，直接把占位行一次替换为多行文本）。
+  env_lines=""
   if [ -n "$PROXY_VAL" ]; then
     # 把 "a=x b=y" 拼成 sed 替换文本 "Environment=a=x\nEnvironment=b=y"。
-    env_lines=""
     for pair in $PROXY_VAL; do
       env_lines="${env_lines:+$env_lines\\n}Environment=$pair"
     done
+  fi
+  # 飞书 4 档 webhook：值只来自环境变量（FEISHU_WEBHOOK_*）或不入库的本地文件
+  # <项目根>/飞书机器人信息.txt（每行「档位名 URL」，仅本机/服务器本地）。
+  # 脚本只注入 systemd Environment=，不回显 URL、不落仓库；旧 --notify-*-url 已删。
+  FEISHU_ENV_FILE="$PROJECT_DIR/飞书机器人信息.txt"
+  FEISHU_COUNT=0
+  for tier in BALANCE ORDER RISK POSITION; do
+    var="FEISHU_WEBHOOK_${tier}"
+    url="${!var:-}"
+    if [ -z "$url" ] && [ -f "$FEISHU_ENV_FILE" ]; then
+      case "$tier" in
+        BALANCE) key="余额" ;;
+        ORDER) key="订单" ;;
+        RISK) key="风控" ;;
+        POSITION) key="播报" ;;
+      esac
+      url=$(grep -m1 -E "^[^#]*${key}" "$FEISHU_ENV_FILE" | awk '{print $NF}' || true)
+    fi
+    if [ -n "$url" ]; then
+      # sed 替换文本转义 & 与 |；URL 不打印到终端/日志。
+      esc_url=$(printf '%s' "$url" | sed 's/[&|]/\\&/g')
+      env_lines="${env_lines:+$env_lines\\n}Environment=${var}=${esc_url}"
+      FEISHU_COUNT=$((FEISHU_COUNT + 1))
+    fi
+  done
+  if [ -n "$env_lines" ]; then
     printf 's|^Environment=.*|%s|\n' "$env_lines"
   fi
   echo "s|^StandardOutput=.*|StandardOutput=append:$LOG_DIR/${PROJECT_NAME}.log|"
   echo "s|^StandardError=.*|StandardError=append:$LOG_DIR/${PROJECT_NAME}.log|"
-  # webhook 回填保护：用户可能在 .service 中直接填写了 webhook；
-  # 仅当 .service 仍为占位符而旧安装单元（/etc）已填过时，才从旧值回填，
-  # 避免重跑脚本时把用户在 .service 里新填的 webhook 覆盖回旧值。
-  if [ -f "$SERVICE_SRC" ] && [ -f "$SERVICE_DST" ]; then
-    for var in OPEN CLOSE TEST MANUAL_CLOSE POSITION; do
-      old_url=$(sed -n "s/.*--notify-${var,,}-url '\([^']*\)'.*/\1/p" "$SERVICE_DST" | head -1)
-      if [ -n "$old_url" ] && [[ "$old_url" != REPLACE_WITH_* ]]; then
-        esc_url=$(printf '%s' "$old_url" | sed 's/[&|]/\\&/g')
-        echo "s|'REPLACE_WITH_${var}_WEBHOOK'|'${esc_url}'|"
-      fi
-    done
-  fi
 } > "$SED_SCRIPT"
-if [ "$(wc -l < "$SED_SCRIPT")" -gt 9 ]; then
-  echo "    检测到旧单元中已配置的 webhook，自动保留"
+if [ "$FEISHU_COUNT" -gt 0 ]; then
+  echo "    已注入飞书 webhook 环境变量 ${FEISHU_COUNT}/4 档（值不回显）"
 fi
 sed -f "$SED_SCRIPT" "$SERVICE_SRC" > "$SERVICE_DST"
 chmod 0644 "$SERVICE_DST"
@@ -324,7 +340,7 @@ echo "  管理：${PROJECT_NAME} {status|start|stop|restart|log|reload|conf}"
 echo "        （已软链到 $MANAGE_LINK；start/stop/restart 内部仍走 sudo）"
 echo "  日志：tail -f $LOG_DIR/${PROJECT_NAME}.log"
 echo "  CTP 运行库：$CTP_LIB_DIR（trader_so/md_so 已写入 conf/venue.toml）"
-echo "  查看生效配置：cat $SERVICE_DST（自定义监听地址/webhook 等：编辑 deploy/trading-service.service 后重跑本脚本）"
+echo "  查看生效配置：cat $SERVICE_DST（自定义监听地址等：编辑 deploy/trading-service.service 后重跑本脚本）"
 echo
 if [ "$ACCOUNT_CSV_FRESH" -eq 1 ]; then
   echo "提示：account-tool add-account 会逐项提问、secret 不回显、写入前自动加密；"
@@ -333,8 +349,8 @@ else
   echo "账户文件已存在；新增/修改账户后执行 ${PROJECT_NAME} reload 热加载。"
 fi
 echo
-echo "可选：需要企业微信播报时，编辑 $SERVICE_DST 中 REPLACE_WITH_*_WEBHOOK 五项，"
-echo "然后 systemctl daemon-reload && sudo ${OPT_ROOT}/bin/start.sh；"
-echo "已填过的 webhook 在重跑本脚本时会被自动保留。"
+echo "可选：启用飞书通知时，把 4 档 webhook 写入项目根目录 飞书机器人信息.txt（不入库，"
+echo "格式每行「档位名 URL」）或 export FEISHU_WEBHOOK_BALANCE|ORDER|RISK|POSITION，"
+echo "再重跑本脚本注入 Environment=（值不回显）；部署后验证：bash deploy/verify-feishu.sh。"
 echo "启动后 WS 接入密钥：$DATA_DIR/south.key（分发给策略方）。"
 echo "卸载：sudo ./deploy/uninstall.sh"

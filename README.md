@@ -252,11 +252,10 @@ sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，�
 | `--position-reconcile-interval` | `60s` | 仓位定时全量对账周期 |
 | `--venue-config` | `./config/venue.toml` | 交易所可调参数文件（缺失用内置默认） |
 | `--south-dev-insecure` | `false` | 关闭南向 HMAC 验签（**严禁生产**，启动打 ERROR） |
-| `--notify-open-url` | 空 | 企业微信「开仓成交」Webhook（空=关闭） |
-| `--notify-close-url` | 空 | 企业微信「风控平仓成交」Webhook |
-| `--notify-test-url` | 空 | 企业微信「Deribit 订单状态/仓位定时播报」Webhook |
-| `--notify-manual-close-url` | 空 | 企业微信「需人工平仓告警」Webhook（空=回退 close） |
-| `--notify-position-url` | 空 | 企业微信「Deribit 订单事件播报」Webhook |
+| `--feishu-balance-url` | 空 | 飞书「余额通知」Webhook（env `FEISHU_WEBHOOK_BALANCE` 兜底；空=关闭） |
+| `--feishu-order-url` | 空 | 飞书「订单通知」Webhook（成交/订单状态/订单事件；env `FEISHU_WEBHOOK_ORDER`） |
+| `--feishu-risk-url` | 空 | 飞书「智能风控通知」Webhook（价差/ROI/未设规则告警；env `FEISHU_WEBHOOK_RISK`） |
+| `--feishu-position-url` | 空 | 飞书「仓位播报」Webhook（定时播报/到期日汇总；env `FEISHU_WEBHOOK_POSITION`） |
 | `--roi-alert-threshold-pct` | `-20` | 仓位播报的 ROI 告警阈值（百分点） |
 
 <!-- END AUTO-GENERATED -->
@@ -268,6 +267,7 @@ sudo ./deploy/deploy.sh      # 构建并安装到 /opt/trading_service_rust，�
 | 变量 | 必需 | 说明 |
 | --- | --- | --- |
 | `http_proxy` / `https_proxy` | 否 | 出站代理（binance/deribit 为 https/wss 目标，`https_proxy` 必需才走代理）；部署脚本自动从执行用户环境或 `~/.proxy_env` 注入 systemd 单元 |
+| `FEISHU_WEBHOOK_BALANCE` / `_ORDER` / `_RISK` / `_POSITION` | 否 | 飞书 4 档 webhook（余额/订单/智能风控/仓位播报）；值来自 env 或本地不入库 `飞书机器人信息.txt`，deploy.sh 注入 systemd `Environment=`，严禁入库/打印 |
 | `no_proxy` | 否 | 直连例外列表；`localhost`、`127.*`、`::1` 恒直连（代码内建） |
 | `RUST_LOG` | 否 | tracing 过滤器；缺省 `info,trading_service=info,trading_store=info`（来源：`main.rs` 的 `EnvFilter::try_from_default_env`） |
 | `TRADING_DATA_DIR` | 否 | account-tool 默认路径基准目录（manage.sh 自动导出；未设时回退 `/opt/.../data` 探测，再回退 `./data`） |
@@ -314,7 +314,7 @@ PR 欢迎提交前阅读 [CONTRIBUTING.md](CONTRIBUTING.md)（提交规范、测
 
 已实现：南向命令与回报路由、binance/deribit/hyperliquid 适配器、订单/仓位/规则内存状态机与
 CSV 异步落盘、重启恢复、账户热加载、管理 REST、盯盘规则引擎（含链式规则）、定点记账、
-企业微信通知（开平仓播报/人工介入告警）。
+飞书通知（4 档：余额每小时/订单/智能风控/仓位播报）。
 
 进行中/留待后续：历史跨日数据查询接口、更多产品类型（现货余额端点等）、REST 校验补全与错误码细分。
 

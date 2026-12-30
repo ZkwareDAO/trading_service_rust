@@ -2,10 +2,31 @@
 //!
 //! 飞书自定义机器人按用途分 4 档（余额 / 订单 / 智能风控 / 仓位播报），
 //! 消息类别统一经 [`NotifyKind::tier`] 路由到档位；URL 统一登记进 [`FeishuUrls`]，
-//! 空串一律视为未配置（对应消息静默跳过，不做跨档位回退）。
+//! 空串一律视为未配置（对应消息静默跳过，不做跨档位回退）；缺档告警限频状态
+//! 也收口在 [`FeishuUrls`]（每档首次 WARN，30min 窗口内重复降 debug）。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// 缺档告警限频窗口：同一档位 30 分钟内只记一次 WARN，其余降为 debug、不刷屏。
+pub const MISSING_TIER_WARN_INTERVAL_MS: i64 = 30 * 60 * 1_000;
+
+/// 缺档查找结果：供 [`super::NotifyHub`] 收口决定日志级别（Warn/Throttled）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingTierAction {
+    /// 首次或距上次 WARN 已满限频窗口：升级为 WARN。
+    Warn,
+    /// 限频窗口内重复缺档：降为 debug。
+    Throttled,
+}
+
+/// 缺档告警限频判定（纯函数）：首次（last=None）或距上次 ≥30min 才 WARN。
+pub(crate) fn should_warn_missing_tier(now_ms: i64, last_warn_ms: Option<i64>) -> bool {
+    match last_warn_ms {
+        None => true,
+        Some(last) => now_ms.saturating_sub(last) >= MISSING_TIER_WARN_INTERVAL_MS,
+    }
+}
 
 /// 飞书通知档位（与 4 个自定义机器人 Webhook 一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,10 +97,12 @@ impl NotifyKind {
     }
 }
 
-/// 档位 → Webhook URL 对照表（廉价克隆，内部 `Arc<HashMap>`，clone 仅增引用）。
+/// 档位 → Webhook URL 对照表（廉价克隆，内部 `Arc<HashMap>`，clone 共享限频状态）。
 #[derive(Debug, Clone)]
 pub struct FeishuUrls {
     urls: Arc<HashMap<FeishuTier, String>>,
+    /// 缺档告警限频表：档位 → 上次升级 WARN 的时间（毫秒）。
+    missing_warned_at: Arc<Mutex<HashMap<FeishuTier, i64>>>,
 }
 
 impl FeishuUrls {
@@ -99,12 +122,37 @@ impl FeishuUrls {
             .collect();
         Self {
             urls: Arc::new(urls),
+            missing_warned_at: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// 取档位对应的投递 URL；未配置返回 None（对应消息静默跳过）。
+    /// 取档位对应的投递 URL；未配置返回 None（不做跨档位回退）。
     pub fn target_url(&self, tier: FeishuTier) -> Option<&str> {
         self.urls.get(&tier).map(String::as_str)
+    }
+
+    /// 缺档可见降级判定：已配置返回 `Ok(url)`；未配置返回 `Err(action)`——
+    /// 同档位首次或距上次 WARN ≥30min 返回 [`MissingTierAction::Warn`]，
+    /// 窗口内重复缺档返回 [`MissingTierAction::Throttled`]（由调用方降为 debug）。
+    pub(crate) fn lookup_or_record_missing(
+        &self,
+        tier: FeishuTier,
+        now_ms: i64,
+    ) -> Result<&str, MissingTierAction> {
+        if let Some(url) = self.target_url(tier) {
+            return Ok(url);
+        }
+        let mut guard = self
+            .missing_warned_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let action = if should_warn_missing_tier(now_ms, guard.get(&tier).copied()) {
+            guard.insert(tier, now_ms);
+            MissingTierAction::Warn
+        } else {
+            MissingTierAction::Throttled
+        };
+        Err(action)
     }
 }
 
@@ -178,5 +226,42 @@ mod tests {
         ] {
             assert_eq!(none.target_url(tier), None);
         }
+    }
+
+    #[test]
+    fn missing_tier_first_call_warns_then_throttles_within_window() {
+        // 缺档首次升级 WARN；同一档位 30min 窗口内重复调用只降级 debug（不刷屏）。
+        let u = urls("", "http://order", "", "");
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::RiskAlert, 1_000),
+            Err(MissingTierAction::Warn)
+        );
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::RiskAlert, 2_000),
+            Err(MissingTierAction::Throttled)
+        );
+        // 窗口边界前仍限频；恰好满 30min 再次升级 WARN。
+        let boundary = 1_000 + MISSING_TIER_WARN_INTERVAL_MS;
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::RiskAlert, boundary - 1),
+            Err(MissingTierAction::Throttled)
+        );
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::RiskAlert, boundary),
+            Err(MissingTierAction::Warn)
+        );
+        // 各档位独立限频；配置了 URL 的档位绝不走缺档告警。
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::Balance, 1_000),
+            Err(MissingTierAction::Warn)
+        );
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::Balance, 1_001),
+            Err(MissingTierAction::Throttled)
+        );
+        assert_eq!(
+            u.lookup_or_record_missing(FeishuTier::Order, 1_000),
+            Ok("http://order")
+        );
     }
 }

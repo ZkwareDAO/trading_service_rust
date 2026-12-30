@@ -65,7 +65,7 @@ impl BalanceReporter {
     /// 单轮：逐活动账户按产品查余额并渲染发送；在途时直接跳过本轮。
     async fn run_once(&self) {
         let tier = NotifyKind::BalanceReport.tier();
-        let Some(url) = self.hub.channels.target_url(tier) else {
+        let Some(url) = self.hub.tier_url(tier, "余额通知") else {
             return;
         };
         let Some(_guard) = InFlightGuard::acquire(&self.in_flight) else {
@@ -490,5 +490,29 @@ mod tests {
             1_800_000
         );
         assert_eq!(millis_until_next_hour(3_600_000 * 10), 3_600_000);
+    }
+
+    #[tokio::test]
+    async fn run_once_missing_balance_tier_records_warn_instead_of_silent_return() {
+        let (mut reporter, got, _keep) = reporter_with("binance", StubMode::Ok).await;
+        reporter.hub.channels = super::super::FeishuUrls::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        reporter.run_once().await;
+        reporter.run_once().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(got.lock().unwrap().is_empty(), "缺档不得外发");
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(
+            reporter
+                .hub
+                .channels
+                .lookup_or_record_missing(NotifyKind::BalanceReport.tier(), now),
+            Err(super::super::channel::MissingTierAction::Throttled),
+            "首轮应已记录余额档缺档 WARN，重复轮次限频"
+        );
     }
 }

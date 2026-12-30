@@ -224,7 +224,7 @@ impl PositionReporter {
     /// 遍历活动账户，按档案选择取数来源并播报；单账户失败只 warn，不中断其余。
     async fn report_all_accounts(&self) {
         let tier = NotifyKind::PositionReport.tier();
-        let Some(url) = self.hub.channels.target_url(tier) else {
+        let Some(url) = self.hub.tier_url(tier, "仓位定时播报") else {
             return;
         };
         // 本轮本地仓位快照：多 CTP 账户共用，避免逐账户整表克隆，也保证同一轮口径一致。
@@ -368,7 +368,7 @@ impl PositionReporter {
     /// 本地活跃仓位按档案阈值过滤，按 `(账户, 交易所)` 聚合渲染告警。
     fn alert_roi_below_threshold(&self) {
         let tier = NotifyKind::RoiAlert.tier();
-        let Some(url) = self.hub.channels.target_url(tier) else {
+        let Some(url) = self.hub.tier_url(tier, "告警仓位") else {
             return;
         };
         let active = self.positions.list_active();
@@ -395,7 +395,7 @@ impl PositionReporter {
     /// 则播报（同标的多仓位只报一次）；交易所范围仅限 deribit、ctp（且档案登记阈值）。
     fn alert_positions_without_rule(&self) {
         let tier = NotifyKind::NoRuleAlert.tier();
-        let Some(url) = self.hub.channels.target_url(tier) else {
+        let Some(url) = self.hub.tier_url(tier, "未设置盯盘规则仓位") else {
             return;
         };
         // active risk 规则覆盖索引：risk 规则按 position_id 绑定仓位（instrument 为空）。
@@ -1297,6 +1297,37 @@ mod tests {
         );
         assert!(!first.contains("按到期日汇总"), "报文原文：{first}");
         drop(app);
+    }
+
+    /// 缺档可见降级：position/risk 档未配置时 run_once 不外发，但记录首轮 WARN。
+    #[tokio::test]
+    async fn run_once_missing_tiers_record_warn_instead_of_silent_return() {
+        let (mut reporter, got, _repo, _keep) = pm_reporter(None).await;
+        reporter.hub.channels = super::super::FeishuUrls::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        reporter.run_once().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(got.lock().unwrap().is_empty());
+        let now = chrono::Utc::now().timestamp_millis();
+        // 首轮已把缺档档位记入 WARN 限频表，再查应命中 Throttled。
+        assert_eq!(
+            reporter
+                .hub
+                .channels
+                .lookup_or_record_missing(NotifyKind::PositionReport.tier(), now),
+            Err(super::super::channel::MissingTierAction::Throttled)
+        );
+        assert_eq!(
+            reporter
+                .hub
+                .channels
+                .lookup_or_record_missing(NotifyKind::RoiAlert.tier(), now),
+            Err(super::super::channel::MissingTierAction::Throttled)
+        );
     }
 
     /// 告警 1：显式配置 polymarket 阈值 -20% 且本地仓位 roi 越阈值 → 告警 markdown。

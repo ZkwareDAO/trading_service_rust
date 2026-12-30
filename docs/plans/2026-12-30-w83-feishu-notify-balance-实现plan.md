@@ -5,13 +5,9 @@
 - 验收单 v1：`...\trading-service-rust\验收单\dev-feishu-notify-balance-alert.md`
 - 密钥来源：`D:\wsl_cache\workspace\trading_service_rust\飞书机器人信息.txt`（4 档 webhook，当前未跟踪）——**URL 不入库/不打印/不进日志与回执**
 
-## 调研结论（CRG w83 worktree 已 build：321 files/8201 nodes）
+## 调研结论（CRG w83：321 files/8201 nodes）
 
-- 通道表：`notify/channel.rs:12-61` 五通道枚举+`ChannelUrls`（manual_close 回退 close）；调用方 `lib.rs:172,398`。
-- 发送收口：`notify/mod.rs:521` `post_text`（企微 payload :27，判定 `message.rs:143 wecom_ok`）、`:544` `post_markdown_chunked`（4096B 分段）；`deliver/deliver_order_event/deliver_spread`（:289/:403/:484）失败只 `warn!` 不阻断。
-- 播报调度：`notify/report.rs:151` 整点对齐、`:200` `spawn` 1h interval+Delay、`:214` run_once、`:242` 逐产品 `registry.connect`；W13 poly 汇总 `:263-275`；W49 阈值 `profile.rs:222-252`。
-- 配置入口：`config.rs:98-117` clap 五参（默认空串=关）；`ServiceConfig:157-166`。
-- 余额源已存在：`trading-exchange/src/api.rs:226` `BalanceInfo`、`:408` `get_balance()`（binance/deribit/ctp/hl 实现；`:601` 默认 unsupported=polymarket）。
+- 原五通道 `notify/channel.rs`+`ChannelUrls`（manual_close 回退 close）；发送收口 `notify/mod.rs post_text`/`post_markdown_chunked`（企微 payload+`message.rs wecom_ok`）；调度 `report.rs` 整点对齐+1h interval+Delay、逐产品 `registry.connect`；配置 `config.rs` clap 五参；余额源 `trading-exchange/src/api.rs` `BalanceInfo`/`get_balance()`。
 - 复用：调度骨架/分段/失败降级/注册表取数全复用；新建仅飞书 payload+路由+余额 Reporter。
 
 ## 设计（改动面）
@@ -46,7 +42,12 @@
 
 ## dev完成（2026-12-30，worker ctx_6071379e5a0f）
 
-- 分支 tip `34d2cf2`（前置 `ef6c6ca` gitignore），9 files +975/−346（含新增 notify/balance.rs、clap env feature）。门禁 exit 0：fmt/clippy/test(36 suites 1560 passed)/build --release；Windows audit exit1=15 既有漏洞、Cargo.lock 未变=0 新增。真机 4 档实收 200/code0（order/risk/position/balance，时间 16:34:13–14Z；余额=render_balance 样例，未读凭证）。偏差：价差告警改只走 risk 档（旧跨档回退取消）；deploy.sh 旧 --notify-*-url 待部署期运维同步。证据 `.work/w83/evidence.txt`。
+- 分支 tip `34d2cf2`（前置 `ef6c6ca` gitignore），9 files +975/−346（+balance.rs、clap env）。门禁 exit 0：fmt/clippy/test(36 suites 1560 passed)/build --release；Windows audit exit1=15 既有漏洞、Cargo.lock 未变=0 新增。真机 4 档实收 200/code0（order/risk/position/balance，时间 16:34:13–14Z；余额=render_balance 样例，未读凭证）。偏差：价差告警改只走 risk 档（旧跨档回退取消）；deploy.sh 旧 --notify-*-url 待部署期运维同步。证据 `.work/w83/evidence.txt`。
+
+## 修订（2026-12-30 组长裁定 msg_bea1697ad30e）
+
+- 缺档不静默：缺档发送意图经 `NotifyHub::tier_url`→`FeishuUrls::lookup_or_record_missing` 收口，每档首次 WARN（含档位名、不打 URL），同档 30min 内降 debug；report/balance 同步；无跨档回退。
+- deploy 同步：`deploy.sh` 注入 `FEISHU_WEBHOOK_{BALANCE,ORDER,RISK,POSITION}`（env 或不入库 `飞书机器人信息.txt`，不回显），删旧 `--notify-*-url`；`deploy/verify-feishu.sh` 4 档各发 1 条期望 code=0，只记档位/时间。
 
 ## 里程碑与红线
 

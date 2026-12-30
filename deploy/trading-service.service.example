@@ -9,7 +9,9 @@ Type=simple
 User=USER_PLACEHOLDER
 
 # /opt 一体化布局：二进制、配置、数据、日志均在安装目录内。
-# Environment= 行由 deploy.sh 按执行用户的代理环境注入（本机直连外网时为空）。
+# Environment= 行由 deploy.sh 按执行用户的代理环境与飞书 4 档 webhook 注入
+# （FEISHU_WEBHOOK_BALANCE|ORDER|RISK|POSITION；值来自环境变量或不入库的本地
+# 飞书机器人信息.txt，脚本不回显 URL；本机直连外网且未配置时为空）。
 Environment=
 WorkingDirectory=/opt/trading_service_rust/data
 
@@ -18,12 +20,7 @@ ExecStart=/opt/trading_service_rust/bin/trading-service \
   --data-dir /opt/trading_service_rust/data \
   --venue-config /opt/trading_service_rust/conf/venue.toml \
   --account-file /opt/trading_service_rust/data/account.csv \
-  --south-secret-file /opt/trading_service_rust/data/south.key \
-  --notify-open-url 'REPLACE_WITH_OPEN_WEBHOOK' \
-  --notify-close-url 'REPLACE_WITH_CLOSE_WEBHOOK' \
-  --notify-test-url 'REPLACE_WITH_TEST_WEBHOOK' \
-  --notify-manual-close-url 'REPLACE_WITH_MANUAL_CLOSE_WEBHOOK' \
-  --notify-position-url 'REPLACE_WITH_POSITION_WEBHOOK'
+  --south-secret-file /opt/trading_service_rust/data/south.key
 
 # 进程崩溃自动拉起
 Restart=always

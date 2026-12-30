@@ -13,6 +13,8 @@ pub mod report;
 
 pub use channel::{FeishuTier, FeishuUrls, NotifyKind};
 
+use channel::MissingTierAction;
+
 use std::sync::Arc;
 
 use reqwest::Client;
@@ -331,13 +333,8 @@ impl NotifyHub {
         };
         let tier = kind.tier();
 
-        // 档位未配置：静默跳过。
-        let Some(url) = self.channels.target_url(tier) else {
-            tracing::debug!(
-                tier = tier.as_str(),
-                client_order_id = %order.client_order_id,
-                "通知 Webhook 未配置，静默跳过"
-            );
+        // 档位未配置：经 tier_url 收口做可见降级（首轮 WARN、同档限频）。
+        let Some(url) = self.tier_url(tier, &order.client_order_id) else {
             return;
         };
         self.post_text(tier, url, &content, &order.client_order_id)
@@ -426,12 +423,7 @@ impl NotifyHub {
         };
         // 前置守卫：档位未配置 / 状态不播报，都在解析渲染之前直接跳过。
         let tier = NotifyKind::OrderEvent.tier();
-        let Some(url) = self.channels.target_url(tier) else {
-            tracing::debug!(
-                tier = tier.as_str(),
-                account,
-                "Order Webhook 未配置，通知A静默跳过"
-            );
+        let Some(url) = self.tier_url(tier, account) else {
             return;
         };
         let Some(state) = message::deribit_state_from_wire(&ev.status) else {
@@ -519,12 +511,7 @@ impl NotifyHub {
         };
         let content = message::render_deribit_spread(&input);
         let tier = NotifyKind::SpreadAlert.tier();
-        let Some(url) = self.channels.target_url(tier) else {
-            tracing::debug!(
-                tier = tier.as_str(),
-                instrument,
-                "智能风控 Webhook 未配置，静默跳过"
-            );
+        let Some(url) = self.tier_url(tier, instrument) else {
             return;
         };
         self.post_text(tier, url, &content, instrument).await;
@@ -539,6 +526,34 @@ impl NotifyHub {
     fn spread_context(&self, account_id: u64, instrument: &str) -> (String, Decimal) {
         let _ = (account_id, instrument);
         (String::new(), Decimal::ZERO)
+    }
+
+    /// 解析档位 URL；缺档经 [`FeishuUrls::lookup_or_record_missing`] 收口做可见降级：
+    /// 每档首次（或距上次 ≥30min）记 WARN，窗口内重复降 debug；日志只含档位与
+    /// label（**不打 URL**），不做跨档位回退。
+    fn tier_url(&self, tier: FeishuTier, label: &str) -> Option<&str> {
+        match self
+            .channels
+            .lookup_or_record_missing(tier, chrono::Utc::now().timestamp_millis())
+        {
+            Ok(url) => Some(url),
+            Err(MissingTierAction::Warn) => {
+                tracing::warn!(
+                    tier = tier.as_str(),
+                    label,
+                    "飞书通知档位未配置，静默跳过（缺档可见降级）"
+                );
+                None
+            }
+            Err(MissingTierAction::Throttled) => {
+                tracing::debug!(
+                    tier = tier.as_str(),
+                    label,
+                    "飞书通知档位未配置，静默跳过（限频中）"
+                );
+                None
+            }
+        }
     }
 
     /// 发送飞书文本消息：HTTP 200 且响应 `code == 0` 判成；失败按 1s/2s 退避重试
@@ -1359,10 +1374,17 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_empty_webhook_skips_silently() {
-        // 对应通道 URL 为空：静默跳过，不发请求（mock 服务器不被调用，无 panic 即通过）。
+        // 对应档位 URL 为空：仍不发请求，但经 tier_url 收口记录首轮 WARN，重复降 debug。
         let h = hub(position_repo(), "", "");
         h.deliver(&filled_order(Side::Buy, false, "100", "1")).await;
         h.deliver(&filled_order(Side::Sell, true, "100", "1")).await;
+        let tier = NotifyKind::OpenFill.tier();
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(
+            h.channels.lookup_or_record_missing(tier, now),
+            Err(channel::MissingTierAction::Throttled),
+            "首轮交付应已记录该档位缺档 WARN"
+        );
     }
 
     #[tokio::test]
