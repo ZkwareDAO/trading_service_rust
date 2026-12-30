@@ -44,3 +44,5 @@ pub(crate) mod rules;
 pub(crate) mod services;
 pub(crate) mod user_stream;
 pub(crate) mod venue;
+/// 规则预热降噪门（终态登记/退避/WARN 限频）；对外供服务侧 Gamma 判终注入。
+pub mod warm_gate;

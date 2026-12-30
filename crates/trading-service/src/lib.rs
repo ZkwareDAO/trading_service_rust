@@ -496,7 +496,8 @@ pub async fn run() -> anyhow::Result<()> {
         .with_polymarket_expiry_config(
             std::time::Duration::from_secs(notify_thresholds.polymarket_expiry_cache_ttl_secs),
             std::time::Duration::from_millis(notify_thresholds.polymarket_expiry_total_budget_ms),
-        );
+        )
+        .with_closed_tokens(trading_exchange::polymarket::warm_gate::ClosedTokens::shared());
         reporter.spawn();
         info!(
             deribit_roi_alert_threshold_pct = notify_thresholds.deribit_roi_alert_threshold_pct,

@@ -197,6 +197,15 @@ impl PositionReporter {
         self
     }
 
+    /// 注入 Polymarket 预热终态表：Gamma 判终 token 与规则预热共享同一登记。
+    pub fn with_closed_tokens(
+        self,
+        closed: Arc<trading_exchange::polymarket::warm_gate::ClosedTokens>,
+    ) -> Self {
+        self.poly_expiry.attach_closed_tokens(closed);
+        self
+    }
+
     /// 启动 1h 定时任务；**整点对齐**（对齐 Go 版 crontab 语义）：
     /// 先睡到下一个整点再跑首轮，此后每小时整点一轮（重启不漂移）。
     pub fn spawn(self) -> tokio::task::JoinHandle<()> {

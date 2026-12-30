@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
@@ -6,6 +7,7 @@ use futures_util::StreamExt;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use trading_exchange::polymarket::warm_gate::ClosedTokens;
 
 use super::message::{color_font, fixed, MONEY_SCALE};
 
@@ -210,6 +212,8 @@ pub(super) struct GammaExpiryResolver {
     ttl: Duration,
     total_budget: Duration,
     cache: Mutex<HashMap<String, CachedEnd>>,
+    /// 可选预热终态表句柄：接入后 Gamma 判终 token 注入规则预热过滤。
+    closed: OnceLock<Arc<ClosedTokens>>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +222,54 @@ struct GammaMarket {
     condition_id: Option<String>,
     #[serde(rename = "endDate", default)]
     end_date: Option<String>,
+    #[serde(rename = "clobTokenIds", alias = "clob_token_ids", default)]
+    clob_token_ids: Option<serde_json::Value>,
+    #[serde(default)]
+    closed: Option<bool>,
+    #[serde(rename = "acceptingOrders", alias = "accepting_orders", default)]
+    accepting_orders: Option<bool>,
+    #[serde(rename = "resolutionStatus", alias = "resolution_status", default)]
+    resolution_status: Option<String>,
+}
+
+impl GammaMarket {
+    /// 终态判定：closed=true / acceptingOrders=false / resolutionStatus=resolved。
+    fn terminal_reason(&self) -> Option<&'static str> {
+        if self.closed == Some(true) {
+            return Some("gamma-closed");
+        }
+        if self.accepting_orders == Some(false) {
+            return Some("gamma-acceptingOrders");
+        }
+        if self
+            .resolution_status
+            .as_deref()
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("resolved"))
+        {
+            return Some("gamma-resolutionStatus");
+        }
+        None
+    }
+
+    /// `clobTokenIds` 兼容字符串化 JSON 数组与原生数组两种响应形态。
+    fn clob_tokens(&self) -> Vec<String> {
+        let Some(value) = self.clob_token_ids.as_ref() else {
+            return Vec::new();
+        };
+        let tokens: Vec<String> = match value {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            serde_json::Value::String(raw) => serde_json::from_str(raw).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        tokens
+            .into_iter()
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .collect()
+    }
 }
 
 impl GammaExpiryResolver {
@@ -228,7 +280,13 @@ impl GammaExpiryResolver {
             ttl,
             total_budget: Duration::from_millis(DEFAULT_POLY_EXPIRY_TOTAL_BUDGET_MS),
             cache: Mutex::new(HashMap::new()),
+            closed: OnceLock::new(),
         }
+    }
+
+    /// 接入预热终态表（仅首次生效）；未接入时 Gamma 路径不产生副作用。
+    pub(super) fn attach_closed_tokens(&self, closed: Arc<ClosedTokens>) {
+        let _ = self.closed.set(closed);
     }
 
     #[cfg(test)]
@@ -381,6 +439,7 @@ impl GammaExpiryResolver {
         now_ms: i64,
         found: &mut HashMap<String, DateTime<Utc>>,
     ) -> Vec<String> {
+        self.inject_terminal_tokens(markets, now_ms);
         let mut by_condition = HashMap::<String, Vec<&GammaMarket>>::new();
         for market in markets {
             let Some(condition_id) = market
@@ -419,6 +478,27 @@ impl GammaExpiryResolver {
             }
         }
         missing
+    }
+
+    /// 命中终态字段的 market 把 `clobTokenIds` 逐个注入预热终态表。
+    fn inject_terminal_tokens(&self, markets: &[GammaMarket], now_ms: i64) {
+        let Some(closed) = self.closed.get() else {
+            return;
+        };
+        for market in markets {
+            let Some(reason) = market.terminal_reason() else {
+                continue;
+            };
+            for token in market.clob_tokens() {
+                if closed.mark_closed(&token, reason, now_ms) {
+                    tracing::debug!(
+                        token = %token,
+                        reason,
+                        "Polymarket Gamma 判终 token 注入预热过滤表"
+                    );
+                }
+            }
+        }
     }
 
     async fn fetch_markets(
@@ -465,6 +545,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use trading_exchange::polymarket::warm_gate::ClosedTokens;
 
     fn dec(value: &str) -> Decimal {
         Decimal::from_str(value).unwrap()
@@ -739,6 +820,59 @@ mod tests {
             }]))
             .into_response();
         }
+        if condition == Some("closed-market") {
+            return Json(json!([{
+                "conditionId": "closed-market",
+                "endDate": "2026-12-20T16:00:00Z",
+                "closed": true,
+                "acceptingOrders": false,
+                "clobTokenIds": "[\"tok-closed-yes\", \"tok-closed-no\"]"
+            }]))
+            .into_response();
+        }
+        if condition == Some("accepting-off") {
+            return Json(json!([{
+                "conditionId": "accepting-off",
+                "endDate": "2026-12-20T16:00:00Z",
+                "closed": false,
+                "acceptingOrders": false,
+                "clobTokenIds": ["tok-acc-yes", "tok-acc-no"]
+            }]))
+            .into_response();
+        }
+        if condition == Some("resolved-market") {
+            return Json(json!([{
+                "conditionId": "resolved-market",
+                "endDate": "2026-12-20T16:00:00Z",
+                "closed": false,
+                "acceptingOrders": true,
+                "resolutionStatus": "resolved",
+                "clobTokenIds": "[\"tok-res-yes\"]"
+            }]))
+            .into_response();
+        }
+        if condition == Some("snake-market") {
+            return Json(json!([{
+                "conditionId": "snake-market",
+                "endDate": "2026-12-20T16:00:00Z",
+                "closed": false,
+                "accepting_orders": false,
+                "resolution_status": "resolved",
+                "clob_token_ids": "[\"tok-snake-yes\"]"
+            }]))
+            .into_response();
+        }
+        if condition == Some("active-market") {
+            return Json(json!([{
+                "conditionId": "active-market",
+                "endDate": "2026-12-21T16:00:00Z",
+                "closed": false,
+                "acceptingOrders": true,
+                "resolutionStatus": "proposed",
+                "clobTokenIds": "[\"tok-active-yes\", \"tok-active-no\"]"
+            }]))
+            .into_response();
+        }
         Json(json!([{"conditionId": "c1", "endDate": "2026-12-18T16:00:00Z"}])).into_response()
     }
 
@@ -841,6 +975,72 @@ mod tests {
         assert!(resolver.cache.lock().await.contains_key("0xabc"));
         assert_eq!(resolver.resolve_at("0XABC", 4_000).await, normalized);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn gamma_terminal_fields_inject_closed_tokens_with_snake_camel_fallback() {
+        let (base, _calls) = spawn_gamma().await;
+        let resolver = GammaExpiryResolver::for_test(base, Duration::from_secs(60));
+        let closed = Arc::new(ClosedTokens::new());
+        resolver.attach_closed_tokens(Arc::clone(&closed));
+
+        for condition in [
+            "closed-market",
+            "accepting-off",
+            "resolved-market",
+            "snake-market",
+        ] {
+            assert_eq!(
+                resolver.resolve_at(condition, 1_000).await,
+                Some(end_at("2026-12-20T16:00:00Z")),
+                "新增字段不得影响到期日解析：{condition}"
+            );
+        }
+
+        assert_eq!(
+            closed.reason_of("tok-closed-yes").as_deref(),
+            Some("gamma-closed")
+        );
+        assert_eq!(
+            closed.reason_of("tok-closed-no").as_deref(),
+            Some("gamma-closed")
+        );
+
+        assert_eq!(
+            closed.reason_of("tok-acc-yes").as_deref(),
+            Some("gamma-acceptingOrders")
+        );
+        assert_eq!(
+            closed.reason_of("tok-acc-no").as_deref(),
+            Some("gamma-acceptingOrders")
+        );
+
+        assert_eq!(
+            closed.reason_of("tok-res-yes").as_deref(),
+            Some("gamma-resolutionStatus")
+        );
+
+        // snake_case 别名兜底：字段名大小写变体也能判终。
+        assert_eq!(
+            closed.reason_of("tok-snake-yes").as_deref(),
+            Some("gamma-acceptingOrders")
+        );
+    }
+
+    #[tokio::test]
+    async fn gamma_active_market_does_not_mark_tokens_closed() {
+        let (base, _calls) = spawn_gamma().await;
+        let resolver = GammaExpiryResolver::for_test(base, Duration::from_secs(60));
+        let closed = Arc::new(ClosedTokens::new());
+        resolver.attach_closed_tokens(Arc::clone(&closed));
+
+        assert_eq!(
+            resolver.resolve_at("active-market", 1_000).await,
+            Some(end_at("2026-12-21T16:00:00Z"))
+        );
+        assert!(!closed.is_closed("tok-active-yes"));
+        assert!(!closed.is_closed("tok-active-no"));
+        assert_eq!(closed.reason_of("tok-active-yes"), None);
     }
 
     // 测试辅助：Gamma 桩共享状态（调用数/并发数/峰值并发数）。
