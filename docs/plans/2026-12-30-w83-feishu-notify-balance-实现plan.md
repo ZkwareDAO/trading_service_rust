@@ -40,9 +40,13 @@
 - channel：4 档路由映射全表（含 manual_close→RiskAlert 回退语义）；空 URL=静默跳过。
 - message/mod：`feishu_ok`（code 0/非 0/非 JSON/429）；分段保留；mock server 失败重试≤2 且 deliver 不 panic 不阻塞。
 - balance：render 含 None 字段、多币种、unsupported 跳过；整点对齐纯函数；在途轮不叠加。
-- 回归：既有 notify/*（mod/report/poly_expiry/profile）测试全绿，只随路由改断言不改语义。
+- 回归：既有 notify/* 测试全绿，只随路由改断言不改语义。
 - 门禁：WSL `export PATH=$HOME/.cargo/bin:$PATH; cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test; cargo build --release`（若触发 ctp 需 `export LIBCLANG_PATH=$HOME/.local/libclang/usr/lib/llvm-21/lib`）；Windows cargo-audit 无新增。git 用 Windows Git Bash（worktree .git 为 Windows 路径）。
 - 证据 `.work/w83/`：命令+exit+日志路径+sha256 四件套 ≤1KB；ledger 不进 git。
+
+## dev完成（2026-12-30，worker ctx_6071379e5a0f）
+
+- 分支 tip `34d2cf2`（前置 `ef6c6ca` gitignore），9 files +975/−346（含新增 notify/balance.rs、clap env feature）。门禁 exit 0：fmt/clippy/test(36 suites 1560 passed)/build --release；Windows audit exit1=15 既有漏洞、Cargo.lock 未变=0 新增。真机 4 档实收 200/code0（order/risk/position/balance，时间 16:34:13–14Z；余额=render_balance 样例，未读凭证）。偏差：价差告警改只走 risk 档（旧跨档回退取消）；deploy.sh 旧 --notify-*-url 待部署期运维同步。证据 `.work/w83/evidence.txt`。
 
 ## 里程碑与红线
 
