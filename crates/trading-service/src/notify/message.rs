@@ -335,7 +335,7 @@ pub fn render_deribit_order_status(input: &DeribitOrderStatusInput) -> String {
 const REPORT_ROI_PCT_SCALE: u32 = 2;
 /// 数量固定小数位（代币数量 4 位）。
 const REPORT_QTY_SCALE: u32 = 4;
-/// 分段发送默认上限（字节）：企微 markdown content 上限 4096，预留安全余量。
+/// 分段发送默认上限（字节）：沿用原 markdown content 4096 上限，预留安全余量。
 pub const CHUNK_MAX_BYTES: usize = 4000;
 
 /// 仓位播报中杠杆相关行的展示方式。
@@ -368,7 +368,7 @@ pub struct PositionReportItem<'a> {
     pub roi: Decimal,
 }
 
-/// 企微 `<font>` 着色：盈利/多头 info（绿），亏损/空头 warning（红）。
+/// 文本着色：盈利/多头 info（绿），亏损/空头 warning（红）；发送层转飞书卡片色标。
 pub(super) fn color_font(value: &str, positive: bool) -> String {
     if positive {
         format!("<font color=\"info\">{value}</font>")

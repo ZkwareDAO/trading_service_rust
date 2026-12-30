@@ -25,18 +25,106 @@ use trading_store::{PositionRepo, RuleRepo};
 
 use crate::rules::{RuleAccount, RuleAccountLookup};
 
-/// 飞书自定义机器人文本消息统一请求体。
+/// 飞书自定义机器人 interactive 卡片统一请求体。
 ///
-/// 正文沿用原 markdown 文本口径（`content.text`），只换出口不改文案。
+/// 正文沿用原 markdown 文本口径，只把信封换成卡片：header 放档位标题，正文放
+/// `div` + `lark_md`（粗体/换行/列表/红绿着色由飞书渲染，不再出现字面标记）。
 #[derive(Debug, Serialize)]
-struct FeishuMessage<'a> {
+struct FeishuCardMessage {
     msg_type: &'static str,
-    content: FeishuContent<'a>,
+    card: FeishuCard,
 }
 
 #[derive(Debug, Serialize)]
-struct FeishuContent<'a> {
-    text: &'a str,
+struct FeishuCard {
+    config: FeishuCardConfig,
+    header: FeishuCardHeader,
+    elements: Vec<FeishuCardElement>,
+}
+
+#[derive(Debug, Serialize)]
+struct FeishuCardConfig {
+    wide_screen_mode: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct FeishuCardHeader {
+    title: FeishuCardText,
+    template: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct FeishuCardElement {
+    tag: &'static str,
+    text: FeishuCardText,
+}
+
+#[derive(Debug, Serialize)]
+struct FeishuCardText {
+    tag: &'static str,
+    content: String,
+}
+
+/// 档位 → 卡片标题与主题色（四档共用同一构造器，仅标题/主题不同）。
+fn card_title(tier: FeishuTier) -> (&'static str, &'static str) {
+    match tier {
+        FeishuTier::Order => ("订单通知", "blue"),
+        FeishuTier::RiskAlert => ("风控告警", "red"),
+        FeishuTier::PositionCast => ("仓位播报", "turquoise"),
+        FeishuTier::Balance => ("余额通知", "green"),
+    }
+}
+
+/// 把既有渲染文本（飞书/企微 markdown 口径）转为卡片 `lark_md` 正文：
+/// * 首部标题记号 `**> x**` / `> **x**` / `## x` 归一为 `**x**`（lark_md 粗体）；
+/// * `<font color="info">` → 卡片合法 `<font color='green'>`，
+///   `<font color="warning">` → `<font color='red'>`；
+/// * 其余行（`- ` 列表、换行、`**x**`）原样保留。
+fn card_markdown(content: &str) -> String {
+    content
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("**> ") {
+                format!("**{rest}")
+            } else if let Some(rest) = line.strip_prefix("> **") {
+                format!("**{rest}")
+            } else if let Some(rest) = line.strip_prefix("## ") {
+                format!("**{rest}**")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("<font color=\"info\">", "<font color='green'>")
+        .replace("<font color=\"warning\">", "<font color='red'>")
+}
+
+/// 构造飞书 interactive 卡片（四档同一结构：header 标题 + 单个 div/lark_md）。
+fn build_feishu_card(tier: FeishuTier, content: &str) -> FeishuCardMessage {
+    let (title, template) = card_title(tier);
+    FeishuCardMessage {
+        msg_type: "interactive",
+        card: FeishuCard {
+            config: FeishuCardConfig {
+                wide_screen_mode: true,
+            },
+            header: FeishuCardHeader {
+                title: FeishuCardText {
+                    tag: "plain_text",
+                    content: title.to_string(),
+                },
+                template,
+            },
+            elements: vec![FeishuCardElement {
+                tag: "div",
+                text: FeishuCardText {
+                    tag: "lark_md",
+                    content: card_markdown(content),
+                },
+            }],
+        },
+    }
 }
 
 /// 飞书发送失败后的最大重试次数（首次外再试 2 次）。
@@ -556,14 +644,11 @@ impl NotifyHub {
         }
     }
 
-    /// 发送飞书文本消息：HTTP 200 且响应 `code == 0` 判成；失败按 1s/2s 退避重试
-    /// ≤[`FEISHU_MAX_RETRIES`] 次，最终仍失败只 `warn!`（档位/label/状态码/code，
-    /// **绝不打印 URL**）。
+    /// 发送飞书 interactive 卡片消息：HTTP 200 且响应 `code == 0` 判成；失败按
+    /// 1s/2s 退避重试 ≤[`FEISHU_MAX_RETRIES`] 次，最终仍失败只 `warn!`（档位/label/
+    /// 状态码/code，**绝不打印 URL**）。
     async fn post_text(&self, tier: FeishuTier, url: &str, content: &str, label: &str) {
-        let body = FeishuMessage {
-            msg_type: "text",
-            content: FeishuContent { text: content },
-        };
+        let body = build_feishu_card(tier, content);
         for attempt in 0..=FEISHU_MAX_RETRIES {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(
@@ -653,6 +738,13 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// 取交互卡片正文（`card.elements[0].text.content`）。
+    fn card_body(v: &serde_json::Value) -> &str {
+        v["card"]["elements"][0]["text"]["content"]
+            .as_str()
+            .expect("卡片正文应为 div/lark_md 字符串")
     }
 
     /// 固定账户反查：1=follow_prod。
@@ -796,10 +888,10 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        assert_eq!(v["msg_type"], "text");
+        assert_eq!(v["msg_type"], "interactive");
         assert_eq!(
-            v["content"]["text"],
-            "**> follow_prod(FutureOrder)**\n\
+            card_body(&v),
+            "**follow_prod(FutureOrder)**\n\
              - 类型：合约\n\
              - 合约代币：BTCUSDT\n\
              - 策略名称：网格策略A\n\
@@ -829,8 +921,8 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
-        assert!(content.contains("**> follow_prod(新风控下单)**"));
+        let content = card_body(&v);
+        assert!(content.contains("**follow_prod(新风控下单)**"));
         assert!(content.contains("- 方向：平多挂单"));
         // 盈亏 =(64100.2-63250.5)×0.125=106.2125；比率 =106.2125/(63250.5×0.125)=1.3434%。
         assert!(content.contains("- 盈利值：106.212500"));
@@ -931,7 +1023,7 @@ mod tests {
         // Assert：盈利值按成交价重算 100；百分比按保证金口径 100/50=200%。
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
+        let content = card_body(&v);
         assert!(content.contains("- 盈利值：100.000000"), "实际:\n{content}");
         assert!(
             content.contains("- 盈利百分比：200.0000%"),
@@ -1010,8 +1102,8 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
         assert_eq!(
-            v["content"]["text"],
-            "> **CtpPositions(ctp_acct)**\n\
+            card_body(&v),
+            "**CtpPositions(ctp_acct)**\n\
              代币：rb2612，减买仓挂单成功，数量：5.0000 ，价格: 3500.0000"
         );
     }
@@ -1039,8 +1131,8 @@ mod tests {
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
         assert_eq!(
-            v["content"]["text"],
-            "> **CtpPositions(ctp_acct)**\n\
+            card_body(&v),
+            "**CtpPositions(ctp_acct)**\n\
              代币：rb2612，开买仓成功，数量：5.0000 ，价格: 3520.5000"
         );
     }
@@ -1078,7 +1170,7 @@ mod tests {
 
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
+        let content = card_body(&v);
         assert!(
             content.contains(" (ROI: -25.00%, Max ROI: 12.00%)"),
             "实际:\n{content}"
@@ -1137,7 +1229,7 @@ mod tests {
             .iter()
             .map(|b| {
                 let v: serde_json::Value = serde_json::from_str(b).unwrap();
-                v["content"]["text"].as_str().unwrap().to_string()
+                card_body(&v).to_string()
             })
             .collect();
         assert_eq!(
@@ -1237,7 +1329,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1, "只应播带价那条");
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
+        let content = card_body(&v);
         assert!(content.contains("部分成交成功"), "实际: {content}");
         assert!(
             content.contains("价格: 3500.0000"),
@@ -1352,7 +1444,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1, "应发出一条 close 通知");
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
+        let content = card_body(&v);
         assert!(content.contains("- 类型：回落止盈"), "实际内容:\n{content}");
         assert!(content.contains("- 最大盈利百分比：50.0000%"));
     }
@@ -1367,7 +1459,7 @@ mod tests {
 
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["content"]["text"].as_str().unwrap();
+        let content = card_body(&v);
         assert!(content.contains("- 盈利值：0.000000"));
         assert!(content.contains("- 盈利百分比：0.0000%"));
     }
@@ -1444,11 +1536,8 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        assert_eq!(v["msg_type"], "text");
-        assert!(v["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("BTC-31JUL26-66000-P"));
+        assert_eq!(v["msg_type"], "interactive");
+        assert!(card_body(&v).contains("BTC-31JUL26-66000-P"));
     }
 
     /// 构造一个带规则仓储的 hub，并插入一条规则；返回 (hub, 规则的真实 id)。
@@ -1544,5 +1633,155 @@ mod tests {
         assert!(should_send_spread_alert(1_000, None, 60_000));
         assert!(!should_send_spread_alert(60_999, Some(1_000), 60_000));
         assert!(should_send_spread_alert(61_000, Some(1_000), 60_000));
+    }
+
+    // ---- W83-R1：飞书 interactive 卡片 ----
+
+    /// 校验卡片无字面/非法 markdown 残留：
+    /// * header 为 plain_text，不含 `**` / `<font>`；
+    /// * 正文仅一个 div/lark_md 元素；旧标题记号与旧企微 `<font color="info|warning">` 不残留；
+    /// * 所有 `**` 均为成对粗体标记（由飞书渲染为粗体，不存在孤立字面 `**`）；
+    /// * 所有 `<font>` 均为卡片合法色标（`color='red'|'green'`）且成对闭合。
+    fn assert_no_literal_markup(card: &serde_json::Value) {
+        let serialized = serde_json::to_string(card).unwrap();
+        assert_eq!(card["msg_type"], "interactive");
+        let header = card["card"]["header"]["title"]["content"].as_str().unwrap();
+        assert!(!header.contains("**"), "header 不得含 markdown: {header}");
+        assert!(!header.contains("<font"), "header 不得含 font: {header}");
+        let elems = card["card"]["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0]["tag"], "div");
+        assert_eq!(elems[0]["text"]["tag"], "lark_md");
+        let content = elems[0]["text"]["content"].as_str().unwrap();
+        for bad in [
+            "**> ",
+            "> **",
+            "## ",
+            "<font color=\"info\">",
+            "<font color=\"warning\">",
+            "<font>",
+        ] {
+            assert!(!content.contains(bad), "残留 {bad}: {content}");
+        }
+        assert!(!serialized.contains("**> "));
+        assert!(!serialized.contains("## "));
+        // 成对扫描：每个 `**` 必须有对应的闭合 `**`（无孤立字面残留）。
+        let mut rest = content;
+        while let Some(start) = rest.find("**") {
+            let after = &rest[start + 2..];
+            let end = after
+                .find("**")
+                .unwrap_or_else(|| panic!("孤立 ** 残留: {content}"));
+            rest = &after[end + 2..];
+        }
+        assert_eq!(
+            content.matches("<font").count(),
+            content.matches("</font>").count(),
+            "font 标签未成对: {content}"
+        );
+        let no_valid_font = content
+            .replace("<font color='red'>", "")
+            .replace("<font color='green'>", "");
+        assert!(
+            !no_valid_font.contains("<font"),
+            "非法 font 标签残留: {content}"
+        );
+    }
+
+    #[test]
+    fn card_payload_is_uniform_across_four_tiers() {
+        let pos_items = [
+            message::PositionReportItem {
+                instrument: "BTCUSDT",
+                side: Side::Buy,
+                market_price: dec("65000"),
+                entry_price: dec("64000"),
+                quantity: dec("0.01"),
+                leverage: Some(message::LeverageDisplay::Multiple(10)),
+                pnl: dec("10"),
+                roi: dec("0.015625"),
+            },
+            message::PositionReportItem {
+                instrument: "ETHUSDT",
+                side: Side::Sell,
+                market_price: dec("3100"),
+                entry_price: dec("3200"),
+                quantity: dec("1"),
+                leverage: None,
+                pnl: dec("-100"),
+                roi: dec("-0.03125"),
+            },
+        ];
+        let position_text = message::render_position_report("w83_verify", "binance", &pos_items);
+        let samples: [(FeishuTier, String, &str, &str); 4] = [
+            (
+                FeishuTier::Order,
+                message::render_open(
+                    &filled_order(Side::Buy, false, "63250.5", "0.125"),
+                    "follow_prod",
+                ),
+                "订单通知",
+                "blue",
+            ),
+            (
+                FeishuTier::RiskAlert,
+                message::render_deribit_spread(&message::SpreadAlertInput {
+                    instrument: "BTC-31JUL26-66000-P",
+                    strategy_name: "s1",
+                    best_bid: dec("1"),
+                    best_ask: dec("2"),
+                    spread: dec("1"),
+                    roi: dec("0.05"),
+                }),
+                "风控告警",
+                "red",
+            ),
+            (
+                FeishuTier::PositionCast,
+                position_text.clone(),
+                "仓位播报",
+                "turquoise",
+            ),
+            (
+                FeishuTier::Balance,
+                super::balance::render_balance(
+                    "w83_verify",
+                    "binance",
+                    &[trading_exchange::api::BalanceInfo {
+                        currency: "USDT".to_string(),
+                        equity: dec("1234.56"),
+                        available: dec("1000"),
+                        margin_used: Some(dec("234.56")),
+                        unrealized_pnl: Some(dec("12.34")),
+                        update_ms: Some(1),
+                    }],
+                ),
+                "余额通知",
+                "green",
+            ),
+        ];
+        for (tier, text, title, template) in samples {
+            let card = serde_json::to_value(build_feishu_card(tier, &text)).unwrap();
+            assert_eq!(card["msg_type"], "interactive");
+            assert_eq!(card["card"]["config"]["wide_screen_mode"], true);
+            assert_eq!(card["card"]["header"]["title"]["tag"], "plain_text");
+            assert_eq!(card["card"]["header"]["title"]["content"], title);
+            assert_eq!(card["card"]["header"]["template"], template);
+            assert_no_literal_markup(&card);
+            let body = card["card"]["elements"][0]["text"]["content"]
+                .as_str()
+                .unwrap();
+            assert!(body.contains('\n'), "正文应保留换行: {body}");
+            assert!(!body.is_empty());
+        }
+        // 涨红跌绿：仓位播报同时含合法绿/红色标，且保留粗体行。
+        let pos = serde_json::to_value(build_feishu_card(FeishuTier::PositionCast, &position_text))
+            .unwrap();
+        let body = pos["card"]["elements"][0]["text"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(body.contains("<font color='green'>"));
+        assert!(body.contains("<font color='red'>"));
+        assert!(body.contains("**BTCUSDT**"));
     }
 }

@@ -45,7 +45,7 @@ function check_spread_before_close(symbol, threshold, cooldown=10min):
     log(bid, ask, spread, threshold)
 
     if spread > threshold:
-        # 异步发企业微信「买一卖一差距悬殊，需要手动操作」，附带 bid/ask/spread/当前ROI
+        # 异步发飞书「买一卖一差距悬殊，需要手动操作」，附带 bid/ask/spread/当前ROI
         if now - last_notify_time[symbol] >= cooldown:   # 每 symbol 限流，冷却内不重复发
             send_manual_close_notification(...)
             last_notify_time[symbol] = now

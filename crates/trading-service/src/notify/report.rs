@@ -953,12 +953,12 @@ mod tests {
         panic!("sink 超时未收到 {n} 条，实际 {}", got.lock().unwrap().len());
     }
 
-    /// 取飞书请求体中的文本正文，便于逐字节对照渲染结果。
+    /// 取飞书交互卡片正文（`card.elements[0].text.content`），按卡片 markdown 口径对照。
     fn markdown_content(body: &str) -> String {
         let v: serde_json::Value = serde_json::from_str(body).expect("飞书请求体应为 JSON");
-        v["content"]["text"]
+        v["card"]["elements"][0]["text"]["content"]
             .as_str()
-            .expect("content.text 应为字符串")
+            .expect("卡片正文应为 div/lark_md 字符串")
             .to_string()
     }
 
@@ -1148,13 +1148,16 @@ mod tests {
         reporter.run_once().await;
         wait_frames(&got, 1).await;
         let first = got.lock().unwrap()[0].clone();
-        // 飞书文本包体 + 标题带账户与所名 + 只有按到期日汇总。
-        assert!(first.contains("\"msg_type\":\"text\""), "报文原文：{first}");
+        // 飞书交互卡片包体 + 标题带账户与所名 + 只有按到期日汇总。
+        assert!(
+            first.contains("\"msg_type\":\"interactive\""),
+            "报文原文：{first}"
+        );
         assert_eq!(
             markdown_content(&first),
-            "## 仓位播报 (pm1 - polymarket)\n\n\
+            "**仓位播报 (pm1 - polymarket)**\n\n\
              **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
-             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color=\"info\">7.000000</font>（1 个 token 缺 condition，未计入市场数）"
+             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color='green'>7.000000</font>（1 个 token 缺 condition，未计入市场数）"
         );
         for forbidden in [
             "1075",
@@ -1222,15 +1225,15 @@ mod tests {
         let first = got.lock().unwrap()[0].clone();
         assert_eq!(
             markdown_content(&first),
-            "## 仓位播报 (bn1 - binance)\n\n\
+            "**仓位播报 (bn1 - binance)**\n\n\
              **BTCUSDT**\n\
-             方向: <font color=\"info\">多单</font>\n\
+             方向: <font color='green'>多单</font>\n\
              市场价: 101.000000\n\
              成本价: 100.000000\n\
              代币数量: 2.0000\n\
              杠杆倍数: 1\n\
-             盈亏金额: <font color=\"info\">2.000000</font>\n\
-             盈亏百分比: <font color=\"info\">+1.00%</font>"
+             盈亏金额: <font color='green'>2.000000</font>\n\
+             盈亏百分比: <font color='green'>+1.00%</font>"
         );
         assert!(!first.contains("按到期日汇总"), "报文原文：{first}");
         drop(app);
@@ -1285,15 +1288,15 @@ mod tests {
         let first = got.lock().unwrap()[0].clone();
         assert_eq!(
             markdown_content(&first),
-            "## 仓位播报 (ctp1 - ctp)\n\n\
+            "**仓位播报 (ctp1 - ctp)**\n\n\
              **rb2612**\n\
-             方向: <font color=\"info\">多单</font>\n\
+             方向: <font color='green'>多单</font>\n\
              市场价: 4100.000000\n\
              成本价: 4000.000000\n\
              代币数量: 1.0000\n\
              保证金比例: 10.00%\n\
-             盈亏金额: <font color=\"info\">1000.000000</font>\n\
-             盈亏百分比: <font color=\"info\">+25.00%</font>"
+             盈亏金额: <font color='green'>1000.000000</font>\n\
+             盈亏百分比: <font color='green'>+25.00%</font>"
         );
         assert!(!first.contains("按到期日汇总"), "报文原文：{first}");
         drop(app);
@@ -1435,9 +1438,9 @@ mod tests {
 
     fn w13_markdown_content(body: &str) -> String {
         let v: serde_json::Value = serde_json::from_str(body).expect("飞书请求体应为 JSON");
-        v["content"]["text"]
+        v["card"]["elements"][0]["text"]["content"]
             .as_str()
-            .expect("content.text 应为字符串")
+            .expect("卡片正文应为 div/lark_md 字符串")
             .to_string()
     }
 
@@ -1669,12 +1672,12 @@ mod tests {
         let text = w13_markdown_content(&first);
         assert_eq!(
             text,
-            "## 仓位播报 (pm1 - polymarket)\n\n\
+            "**仓位播报 (pm1 - polymarket)**\n\n\
              **按到期日汇总（北京时间，PnL 单位 USDC）**\n\
-             0110: 2 个市场 / 3 个 token，合计 PnL: <font color=\"info\">1838.210000</font>\n\
-             0115: 1 个市场 / 1 个 token，合计 PnL: <font color=\"info\">373.160000</font>\n\
-             0116: 1 个市场 / 1 个 token，合计 PnL: <font color=\"warning\">-250.000000</font>\n\
-             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color=\"info\">3.500000</font>（1 个 token 缺 condition，未计入市场数）"
+             0110: 2 个市场 / 3 个 token，合计 PnL: <font color='green'>1838.210000</font>\n\
+             0115: 1 个市场 / 1 个 token，合计 PnL: <font color='green'>373.160000</font>\n\
+             0116: 1 个市场 / 1 个 token，合计 PnL: <font color='red'>-250.000000</font>\n\
+             到期日未知: 市场数未知 / 1 个 token，合计 PnL: <font color='green'>3.500000</font>（1 个 token 缺 condition，未计入市场数）"
         );
         for forbidden in [
             "pm-yes-0110a",
@@ -1801,19 +1804,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少消息 {prefix}：{texts:?}"))
                 .clone()
         };
-        let broadcast = find("## 仓位播报 (ctp1 - ctp)");
+        let broadcast = find("**仓位播报 (ctp1 - ctp)**");
         assert!(broadcast.contains("rb2612"), "{broadcast}");
         assert!(broadcast.contains("保证金比例: 3.01%"), "{broadcast}");
-        let alert1_der = find("## 告警仓位(der1 - deribit)");
+        let alert1_der = find("**告警仓位(der1 - deribit)**");
         assert!(
-            alert1_der.contains("盈亏百分比: <font color=\"warning\">-25.00%</font>"),
+            alert1_der.contains("盈亏百分比: <font color='red'>-25.00%</font>"),
             "{alert1_der}"
         );
-        let alert1_ctp = find("## 告警仓位(ctp1 - ctp)");
+        let alert1_ctp = find("**告警仓位(ctp1 - ctp)**");
         assert!(alert1_ctp.contains("rb2612"), "{alert1_ctp}");
-        let alert2_der = find("## 未设置盯盘规则仓位(der1 - deribit)");
+        let alert2_der = find("**未设置盯盘规则仓位(der1 - deribit)**");
         assert!(alert2_der.contains("BTC-27MAR26-100000-C"), "{alert2_der}");
-        let alert2_ctp = find("## 未设置盯盘规则仓位(ctp1 - ctp)");
+        let alert2_ctp = find("**未设置盯盘规则仓位(ctp1 - ctp)**");
         assert!(alert2_ctp.contains("rb2612"), "{alert2_ctp}");
         for text in &texts {
             assert!(!text.contains("binance"), "binance 不应告警/播报：{text}");

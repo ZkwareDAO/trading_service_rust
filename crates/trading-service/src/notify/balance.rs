@@ -454,8 +454,10 @@ mod tests {
         let frames = got.lock().unwrap();
         assert_eq!(frames.len(), 1, "单账户应只发一条");
         let v: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-        assert_eq!(v["msg_type"], "text");
-        let text = v["content"]["text"].as_str().unwrap();
+        assert_eq!(v["msg_type"], "interactive");
+        let text = v["card"]["elements"][0]["text"]["content"]
+            .as_str()
+            .unwrap();
         assert!(text.contains("acct1@binance 余额通知"));
         assert!(text.contains("- 结算币种：USDT"));
     }

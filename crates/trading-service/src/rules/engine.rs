@@ -111,7 +111,7 @@ pub struct RuleEngine {
     registry: Arc<trading_exchange::registry::ExchangeRegistry>,
     /// 可选 REST 查单兜底（用户流 WS 不可用/漏推时收敛终态）。
     order_querier: Option<Arc<dyn RuleOrderQuerier>>,
-    /// 可选企业微信成交通知（纯通知；测试缺省即不发）。
+    /// 可选飞书成交通知（纯通知；测试缺省即不发）。
     notify: Option<crate::notify::NotifyHub>,
 }
 
@@ -144,7 +144,7 @@ impl RuleEngine {
         self
     }
 
-    /// 注入企业微信成交通知（生产装配用；测试缺省即不通知）。
+    /// 注入飞书成交通知（生产装配用；测试缺省即不通知）。
     pub fn with_notify_hub(mut self, notify: crate::notify::NotifyHub) -> Self {
         self.notify = Some(notify);
         self

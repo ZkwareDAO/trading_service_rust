@@ -313,7 +313,7 @@ pub struct SpreadAlert {
     pub threshold: Decimal,
 }
 
-/// 价差告警出口：fire-and-forget，由宿主侧 NotifyHub 实现冷却 + 企业微信投递；
+/// 价差告警出口：fire-and-forget，由宿主侧 NotifyHub 实现冷却 + 飞书投递；
 /// 任何失败只记日志，不影响交易/阻断语义。
 #[async_trait]
 pub trait SpreadAlertSink: Send + Sync {

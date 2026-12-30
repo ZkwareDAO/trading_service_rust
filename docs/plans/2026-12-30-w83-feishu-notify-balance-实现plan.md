@@ -17,7 +17,7 @@
 3. **config.rs**：删旧 5 参，增 `--feishu-{balance,order,risk,position}-url`（clap `env=FEISHU_WEBHOOK_*` 兜底，默认空）；`lib.rs` 同步。URL 实值部署期由非入仓文件注入 env。
 4. **新增 notify/balance.rs**：`BalanceReporter`；spawn 复用整点对齐+1h interval+Delay，在途轮跳过不堆积；run_once 逐 active 账户按产品（deribit=option/poly=spot/余 futures）`get_balance()` 渲染 `账户@交易所`+币种行（equity/available/margin_used/unrealized_pnl/update_ms，None=「—」不按 0）发 Balance 档；unsupported/失败仅 warn。字段口径入代码注释。
 5. **lib.rs 接线**：与 PositionReporter 并列 spawn BalanceReporter（URL 空不启）；零交易路径改动。
-6. **第一步（单独 commit）**：`.gitignore` 增 `飞书机器人信息.txt`，验证 `git status` 不再出现。
+6. **第一步（单独 commit）**：`.gitignore` 增 `飞书机器人信息.txt`。
 
 ## 约束核对表（对应验收单 #1–#7）
 
@@ -42,12 +42,13 @@
 
 ## dev完成（2026-12-30，worker ctx_6071379e5a0f）
 
-- 分支 tip `34d2cf2`（前置 `ef6c6ca` gitignore），9 files +975/−346（+balance.rs、clap env）。门禁 exit 0：fmt/clippy/test(36 suites 1560 passed)/build --release；Windows audit exit1=15 既有漏洞、Cargo.lock 未变=0 新增。真机 4 档实收 200/code0（order/risk/position/balance，时间 16:34:13–14Z；余额=render_balance 样例，未读凭证）。偏差：价差告警改只走 risk 档（旧跨档回退取消）；deploy.sh 旧 --notify-*-url 待部署期运维同步。证据 `.work/w83/evidence.txt`。
+- 分支 tip `34d2cf2`（+balance.rs、clap env）。门禁 exit 0：fmt/clippy/test(36 suites 1560 passed)/build --release；audit 15 既有/0 新增。真机 4 档实收 200/code0（16:34:13–14Z；余额样例）。偏差：价差告警只走 risk 档。证据 `.work/w83/evidence.txt`。
 
-## 修订（2026-12-30 组长裁定 msg_bea1697ad30e）
+## 修订（2026-12-30 组长裁定 msg_bea1697ad30e；R1 msg_9c341e70be34）
 
 - 缺档不静默：缺档发送意图经 `NotifyHub::tier_url`→`FeishuUrls::lookup_or_record_missing` 收口，每档首次 WARN（含档位名、不打 URL），同档 30min 内降 debug；report/balance 同步；无跨档回退。
 - deploy 同步：`deploy.sh` 注入 `FEISHU_WEBHOOK_{BALANCE,ORDER,RISK,POSITION}`（env 或不入库 `飞书机器人信息.txt`，不回显），删旧 `--notify-*-url`；`deploy/verify-feishu.sh` 4 档各发 1 条期望 code=0，只记档位/时间。
+- R1 卡片化：`msg_type=interactive`（header 档位标题 + `div`/`lark_md` 正文）；旧标题记号归一粗体、`<font info|warning>`→`green|red`；收口 `build_feishu_card`（分段/重试/缺档不变）；evidence `.work/w83/evidence-r1.txt`。
 
 ## 里程碑与红线
 
