@@ -48,7 +48,7 @@ pub mod testkit {
     pub use crate::kline_history::{HistoryLimits, DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT};
     pub use crate::notify::profile::NotifyProfiles;
     pub use crate::notify::report::default_roi_alert_threshold;
-    pub use crate::notify::ChannelUrls;
+    pub use crate::notify::FeishuUrls;
     // 风控阈值比较语义（L1 属性测试的纯函数抓手）。
     pub use crate::rules::eval::CompareOp;
     pub use crate::south::ws_handler as south_ws_handler;
@@ -169,13 +169,7 @@ pub mod testkit {
             kline_gap_scan_interval: Duration::from_secs(300),
             kline_stall_threshold: Duration::from_secs(180),
             endpoints: Arc::new(Vec::new()),
-            channels: ChannelUrls::new(
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            channels: FeishuUrls::new(String::new(), String::new(), String::new(), String::new()),
             notify_profiles: Arc::new(NotifyProfiles::from_config(
                 default_roi_alert_threshold(),
                 default_roi_alert_threshold(),
@@ -395,12 +389,11 @@ pub async fn run() -> anyhow::Result<()> {
         kline_gap_scan_interval: cfg.kline_gap_scan_interval,
         kline_stall_threshold: cfg.kline_stall_threshold,
         endpoints,
-        channels: notify::ChannelUrls::new(
-            cfg.notify_open_url,
-            cfg.notify_close_url,
-            cfg.notify_test_url,
-            cfg.notify_manual_close_url,
-            cfg.notify_position_url.clone(),
+        channels: notify::FeishuUrls::new(
+            cfg.feishu_balance_url.clone(),
+            cfg.feishu_order_url.clone(),
+            cfg.feishu_risk_url.clone(),
+            cfg.feishu_position_url.clone(),
         ),
         notify_profiles,
         venue: venue_cfg,
@@ -488,10 +481,10 @@ pub async fn run() -> anyhow::Result<()> {
         }
     });
 
-    // —— 仓位定时播报/告警（纯通知旁路）：播报 C + deribit ROI 告警 + 未设规则仓位
-    // 告警，全部发 position 通道；未配置 `--notify-position-url` 则不启动（零外联）——
-    if cfg.notify_position_url.trim().is_empty() {
-        info!("未配置 --notify-position-url，仓位定时播报/告警不启动");
+    // —— 仓位定时播报/告警（纯通知旁路）：播报 C 发 position 档；ROI / 未设规则
+    // 告警发 risk 档；未配置 `--feishu-position-url` 则不启动（零外联）——
+    if cfg.feishu_position_url.trim().is_empty() {
+        info!("未配置 --feishu-position-url，仓位定时播报不启动");
     } else {
         let reporter = notify::report::PositionReporter::new(
             state.notify.clone(),
@@ -508,8 +501,22 @@ pub async fn run() -> anyhow::Result<()> {
         info!(
             deribit_roi_alert_threshold_pct = notify_thresholds.deribit_roi_alert_threshold_pct,
             ctp_roi_alert_threshold_pct = notify_thresholds.ctp_roi_alert_threshold_pct,
-            "仓位定时播报/告警已启动（1h 周期，position 通道）"
+            "仓位定时播报/告警已启动（1h 周期，position/risk 档）"
         );
+    }
+
+    // —— 余额每小时通知（纯通知旁路）：整点对齐、发 balance 档；未配置
+    // `--feishu-balance-url` 则不启动（零外联）——
+    if cfg.feishu_balance_url.trim().is_empty() {
+        info!("未配置 --feishu-balance-url，余额每小时通知不启动");
+    } else {
+        let reporter = notify::balance::BalanceReporter::new(
+            state.notify.clone(),
+            state.exchanges.clone(),
+            state.accounts.inner().clone(),
+        );
+        reporter.spawn();
+        info!("余额每小时通知已启动（1h 周期，balance 档）");
     }
 
     // —— 南向 WS 服务 + 管理 API（同一本地 bind 端口；交易所方向一律主动外连）——

@@ -1,6 +1,8 @@
 //! 仓位定时播报与告警（**纯通知、无业务操作**）。
 //!
-//! 每 1h 三个动作，全部发 [`NotifyChannel::Position`] 通道：
+//! 每 1h 三个动作：播报 C 发 `position` 档（[`NotifyKind::PositionReport`]），
+//! ROI 告警与未设规则告警发 `risk` 档（[`NotifyKind::RoiAlert`] /
+//! [`NotifyKind::NoRuleAlert`]）：
 //! 1. **播报 C**：按交易所档案取数——交易所快照账户经注册表拉 `get_positions`，
 //!    本地仓位账户（CTP，持仓查询无实时 mark）直接读已重估的活跃仓位——
 //!    按账户渲染一条 markdown；
@@ -23,7 +25,7 @@ use trading_store::positions::PositionRepo;
 use trading_store::rules::RuleRepo;
 use trading_store::{AccountBrief, AccountManager};
 
-use super::channel::NotifyChannel;
+use super::channel::{FeishuTier, NotifyKind};
 use super::message::{
     render_no_rule_positions, render_position_report, render_roi_alert, LeverageDisplay,
     NoRuleItem, PositionReportItem,
@@ -148,7 +150,7 @@ fn no_rule_alert_groups<'a>(
 /// 距下一个整点的毫秒数（整点对齐用）：如 10:30:00 → 30 分钟。
 /// 恰在整点（余 0）时按「下一整点」处理，返回整 1h，避免 sleep(0) 与
 /// interval 首 tick 重叠成连发两轮。
-fn millis_until_next_hour(now_ms: i64) -> u64 {
+pub(crate) fn millis_until_next_hour(now_ms: i64) -> u64 {
     const HOUR_MS: i64 = 3_600_000;
     let into_hour = now_ms.rem_euclid(HOUR_MS);
     let delta = if into_hour == 0 {
@@ -221,7 +223,8 @@ impl PositionReporter {
 
     /// 遍历活动账户，按档案选择取数来源并播报；单账户失败只 warn，不中断其余。
     async fn report_all_accounts(&self) {
-        let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
+        let tier = NotifyKind::PositionReport.tier();
+        let Some(url) = self.hub.channels.target_url(tier) else {
             return;
         };
         // 本轮本地仓位快照：多 CTP 账户共用，避免逐账户整表克隆，也保证同一轮口径一致。
@@ -229,9 +232,11 @@ impl PositionReporter {
         for brief in self.accounts.list_active_briefs() {
             let profile = self.hub.profile(&brief.exchange);
             match profile.report_source {
-                ReportSource::ExchangeSnapshot => self.report_exchange_snapshot(url, &brief).await,
+                ReportSource::ExchangeSnapshot => {
+                    self.report_exchange_snapshot(tier, url, &brief).await
+                }
                 ReportSource::LocalPositions => {
-                    self.report_local_positions(url, &brief, profile.report_leverage, &active)
+                    self.report_local_positions(tier, url, &brief, profile.report_leverage, &active)
                 }
             }
         }
@@ -239,7 +244,7 @@ impl PositionReporter {
 
     /// 交易所快照播报：逐产品拉取只读持仓；Polymarket 仅发按到期日汇总，
     /// 其余交易所保持逐仓明细。
-    async fn report_exchange_snapshot(&self, url: &str, brief: &AccountBrief) {
+    async fn report_exchange_snapshot(&self, tier: FeishuTier, url: &str, brief: &AccountBrief) {
         // 各所 build_api 按产品路由：binance/HL 仅 futures、deribit 仅 option。
         // 播报要覆盖多产品账户，逐产品尝试（不支持的所/产品报错即跳过）。
         let products: &[&str] = match brief.exchange.as_str() {
@@ -269,6 +274,7 @@ impl PositionReporter {
                             continue;
                         }
                         self.send(
+                            tier,
                             url,
                             content,
                             &format!("{} - {}", brief.name, brief.exchange),
@@ -285,6 +291,7 @@ impl PositionReporter {
                     }
                     let content = render_position_report(&brief.name, &brief.exchange, &items);
                     self.send(
+                        tier,
                         url,
                         content,
                         &format!("{} - {}", brief.name, brief.exchange),
@@ -332,6 +339,7 @@ impl PositionReporter {
     /// 本地仓位播报：CTP 持仓查询无实时 mark，走已由行情驱动重估的活跃仓位。
     fn report_local_positions(
         &self,
+        tier: FeishuTier,
         url: &str,
         brief: &AccountBrief,
         leverage_line: ReportLeverageLine,
@@ -348,6 +356,7 @@ impl PositionReporter {
         }
         let content = render_position_report(&brief.name, &brief.exchange, &items);
         self.send(
+            tier,
             url,
             content,
             &format!("{} - {}", brief.name, brief.exchange),
@@ -358,7 +367,8 @@ impl PositionReporter {
 
     /// 本地活跃仓位按档案阈值过滤，按 `(账户, 交易所)` 聚合渲染告警。
     fn alert_roi_below_threshold(&self) {
-        let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
+        let tier = NotifyKind::RoiAlert.tier();
+        let Some(url) = self.hub.channels.target_url(tier) else {
             return;
         };
         let active = self.positions.list_active();
@@ -370,7 +380,12 @@ impl PositionReporter {
                 .map(|p| report_item_from_local(p, leverage_line))
                 .collect();
             let content = render_roi_alert(&account, &exchange, &items);
-            self.send(url, content, &format!("告警仓位({account} - {exchange})"));
+            self.send(
+                tier,
+                url,
+                content,
+                &format!("告警仓位({account} - {exchange})"),
+            );
         }
     }
 
@@ -379,7 +394,8 @@ impl PositionReporter {
     /// 按「账户 × 仓位」维度：活跃仓位若不存在任何 active 的 risk 类型规则，
     /// 则播报（同标的多仓位只报一次）；交易所范围仅限 deribit、ctp（且档案登记阈值）。
     fn alert_positions_without_rule(&self) {
-        let Some(url) = self.hub.channels.target_url(NotifyChannel::Position) else {
+        let tier = NotifyKind::NoRuleAlert.tier();
+        let Some(url) = self.hub.channels.target_url(tier) else {
             return;
         };
         // active risk 规则覆盖索引：risk 规则按 position_id 绑定仓位（instrument 为空）。
@@ -400,6 +416,7 @@ impl PositionReporter {
                 .collect();
             let content = render_no_rule_positions(&account, &exchange, &items);
             self.send(
+                tier,
                 url,
                 content,
                 &format!("未设置盯盘规则仓位({account} - {exchange})"),
@@ -416,12 +433,13 @@ impl PositionReporter {
     }
 
     /// fire-and-forget 分段发送；失败只 `warn!`（NotifyHub 内部消化）。
-    fn send(&self, url: &str, content: String, label: &str) {
+    fn send(&self, tier: FeishuTier, url: &str, content: String, label: &str) {
         let hub = self.hub.clone();
         let url = url.to_string();
         let label = label.to_string();
         tokio::spawn(async move {
-            hub.post_markdown_chunked(&url, &content, &label).await;
+            hub.post_markdown_chunked(tier, &url, &content, &label)
+                .await;
         });
     }
 }
@@ -901,7 +919,7 @@ mod tests {
 
     use std::sync::Mutex as StdMutex;
 
-    /// 起本地 webhook mock sink：记录每个 POST 的原始 body，应答企业微信成功形。
+    /// 起本地 webhook mock sink：记录每个 POST 的原始 body，应答飞书成功形。
     async fn spawn_sink() -> (String, Arc<StdMutex<Vec<String>>>) {
         let got = Arc::new(StdMutex::new(Vec::<String>::new()));
         let app = axum::Router::new()
@@ -911,7 +929,7 @@ mod tests {
                     |axum::extract::State(g): axum::extract::State<Arc<StdMutex<Vec<String>>>>,
                      body: String| async move {
                         g.lock().unwrap().push(body);
-                        r#"{"errcode":0,"errmsg":"ok"}"#
+                        r#"{"code":0,"msg":"ok"}"#
                     },
                 ),
             )
@@ -935,12 +953,12 @@ mod tests {
         panic!("sink 超时未收到 {n} 条，实际 {}", got.lock().unwrap().len());
     }
 
-    /// 取企微请求体中的 markdown 正文，便于逐字节对照渲染结果。
+    /// 取飞书请求体中的文本正文，便于逐字节对照渲染结果。
     fn markdown_content(body: &str) -> String {
-        let v: serde_json::Value = serde_json::from_str(body).expect("企微请求体应为 JSON");
-        v["markdown"]["content"]
+        let v: serde_json::Value = serde_json::from_str(body).expect("飞书请求体应为 JSON");
+        v["content"]["text"]
             .as_str()
-            .expect("markdown.content 应为字符串")
+            .expect("content.text 应为字符串")
             .to_string()
     }
 
@@ -1093,13 +1111,8 @@ mod tests {
         let app =
             crate::api::test_support::app_with_accounts("0,pm1,polymarket,0xaaa,0,0,0\n").await;
         let (url, got) = spawn_sink().await;
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            url.clone(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), url.clone(), url.clone());
         let hub = NotifyHub::new(
             reqwest::Client::new(),
             app.state.store.position_repo().unwrap(),
@@ -1135,8 +1148,8 @@ mod tests {
         reporter.run_once().await;
         wait_frames(&got, 1).await;
         let first = got.lock().unwrap()[0].clone();
-        // 企业微信 markdown 包体 + 标题带账户与所名 + 只有按到期日汇总。
-        assert!(first.contains("markdown"), "报文原文：{first}");
+        // 飞书文本包体 + 标题带账户与所名 + 只有按到期日汇总。
+        assert!(first.contains("\"msg_type\":\"text\""), "报文原文：{first}");
         assert_eq!(
             markdown_content(&first),
             "## 仓位播报 (pm1 - polymarket)\n\n\
@@ -1164,13 +1177,8 @@ mod tests {
     async fn non_pm_exchange_snapshot_broadcast_is_byte_for_byte_unchanged() {
         let app = crate::api::test_support::app_with_accounts("0,bn1,binance,0xbbb,0,0,0\n").await;
         let (url, got) = spawn_sink().await;
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            url.clone(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), url.clone(), url.clone());
         let hub = NotifyHub::new(
             reqwest::Client::new(),
             app.state.store.position_repo().unwrap(),
@@ -1251,13 +1259,8 @@ mod tests {
             .unwrap();
 
         let (url, got) = spawn_sink().await;
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            url.clone(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), url.clone(), url.clone());
         let hub = NotifyHub::new(
             reqwest::Client::new(),
             positions.clone(),
@@ -1358,13 +1361,8 @@ mod tests {
         let (_reporter, _got, _repo, keep) = pm_reporter(None).await;
         let app = &keep.0;
         let (url, got) = spawn_sink().await;
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            String::new(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), String::new(), String::new());
         let hub = NotifyHub::new(
             reqwest::Client::new(),
             app.state.store.position_repo().unwrap(),
@@ -1405,10 +1403,10 @@ mod tests {
     // ---- W13 mock 场景回归（item 99：脱敏合成数据，仅本机 mock sink/Gamma）----
 
     fn w13_markdown_content(body: &str) -> String {
-        let v: serde_json::Value = serde_json::from_str(body).expect("企微请求体应为 JSON");
-        v["markdown"]["content"]
+        let v: serde_json::Value = serde_json::from_str(body).expect("飞书请求体应为 JSON");
+        v["content"]["text"]
             .as_str()
-            .expect("markdown.content 应为字符串")
+            .expect("content.text 应为字符串")
             .to_string()
     }
 
@@ -1606,13 +1604,8 @@ mod tests {
             ],
         };
 
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            url.clone(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), url.clone(), url.clone());
         let positions = app.state.store.position_repo().unwrap();
         let rules = app.state.store.rule_repo().unwrap();
         let hub = NotifyHub::new(
@@ -1745,13 +1738,8 @@ mod tests {
             .unwrap();
 
         let (url, got) = spawn_sink().await;
-        let channels = super::super::ChannelUrls::new(
-            url.clone(),
-            url.clone(),
-            String::new(),
-            String::new(),
-            url.clone(),
-        );
+        let channels =
+            super::super::FeishuUrls::new(String::new(), url.clone(), url.clone(), url.clone());
         let hub = NotifyHub::new(
             reqwest::Client::new(),
             positions.clone(),

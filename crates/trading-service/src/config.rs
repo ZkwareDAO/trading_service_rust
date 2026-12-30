@@ -95,26 +95,24 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub south_dev_insecure: bool,
 
-    /// 企业微信「开仓成交」机器人 Webhook；空串（默认）= 不发开仓通知。
-    #[arg(long, default_value = "")]
-    pub notify_open_url: String,
+    /// 飞书「余额通知」机器人 Webhook；空串（默认，可由环境变量兜底）= 不发。
+    #[arg(long, default_value = "", env = "FEISHU_WEBHOOK_BALANCE")]
+    pub feishu_balance_url: String,
 
-    /// 企业微信「风控平仓成交」机器人 Webhook；空串（默认）= 不发平仓通知。
-    #[arg(long, default_value = "")]
-    pub notify_close_url: String,
+    /// 飞书「订单通知」机器人 Webhook（开/平仓成交、订单状态、订单事件）；
+    /// 空串（默认，可由环境变量兜底）= 不发。
+    #[arg(long, default_value = "", env = "FEISHU_WEBHOOK_ORDER")]
+    pub feishu_order_url: String,
 
-    /// 企业微信「Deribit 订单状态/仓位播报」机器人 Webhook；空串（默认）= 不发。
-    #[arg(long, default_value = "")]
-    pub notify_test_url: String,
+    /// 飞书「智能风控通知」机器人 Webhook（价差 / ROI / 未设规则告警）；
+    /// 空串（默认，可由环境变量兜底）= 不发。
+    #[arg(long, default_value = "", env = "FEISHU_WEBHOOK_RISK")]
+    pub feishu_risk_url: String,
 
-    /// 企业微信「期权价差告警（需人工平仓）」机器人 Webhook；空串（默认）=
-    /// 该告警回退使用 close_url。
-    #[arg(long, default_value = "")]
-    pub notify_manual_close_url: String,
-
-    /// 企业微信「Deribit 订单事件播报（通知 A）」机器人 Webhook；空串（默认）= 不发。
-    #[arg(long, default_value = "")]
-    pub notify_position_url: String,
+    /// 飞书「仓位播报」机器人 Webhook（仓位定时播报与 Polymarket 到期日汇总）；
+    /// 空串（默认，可由环境变量兜底）= 不启播报。
+    #[arg(long, default_value = "", env = "FEISHU_WEBHOOK_POSITION")]
+    pub feishu_position_url: String,
 
     /// Venue 配置文件（交易所可调参数，如 deribit 价差阈值/漂移档数）；
     /// 文件不存在时用内置默认值。
@@ -154,16 +152,14 @@ pub struct ServiceConfig {
     pub kline_stall_threshold: Duration,
     pub south_secret_file: String,
     pub south_dev_insecure: bool,
-    /// 企业微信开仓成交通知 Webhook（空串=关闭）。
-    pub notify_open_url: String,
-    /// 企业微信风控平仓成交通知 Webhook（空串=关闭）。
-    pub notify_close_url: String,
-    /// 企业微信 Deribit 订单状态/仓位播报 Webhook（空串=关闭）。
-    pub notify_test_url: String,
-    /// 企业微信期权价差告警 Webhook（空串=回退 close_url）。
-    pub notify_manual_close_url: String,
-    /// 企业微信 Deribit 订单事件播报 Webhook（空串=关闭）。
-    pub notify_position_url: String,
+    /// 飞书余额通知 Webhook（空串=关闭）。
+    pub feishu_balance_url: String,
+    /// 飞书订单通知 Webhook（空串=关闭）。
+    pub feishu_order_url: String,
+    /// 飞书智能风控通知 Webhook（空串=关闭）。
+    pub feishu_risk_url: String,
+    /// 飞书仓位播报 Webhook（空串=关闭）。
+    pub feishu_position_url: String,
     /// Venue 配置文件路径。
     pub venue_config: String,
 }
@@ -232,11 +228,10 @@ impl Args {
             kline_stall_threshold,
             south_secret_file,
             south_dev_insecure: args.south_dev_insecure,
-            notify_open_url: args.notify_open_url.trim().to_string(),
-            notify_close_url: args.notify_close_url.trim().to_string(),
-            notify_test_url: args.notify_test_url.trim().to_string(),
-            notify_manual_close_url: args.notify_manual_close_url.trim().to_string(),
-            notify_position_url: args.notify_position_url.trim().to_string(),
+            feishu_balance_url: args.feishu_balance_url.trim().to_string(),
+            feishu_order_url: args.feishu_order_url.trim().to_string(),
+            feishu_risk_url: args.feishu_risk_url.trim().to_string(),
+            feishu_position_url: args.feishu_position_url.trim().to_string(),
             venue_config: args.venue_config.trim().to_string(),
         })
     }

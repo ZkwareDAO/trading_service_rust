@@ -38,7 +38,7 @@ tungstenite = "0.26"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # 统一 reqwest 特性，避免 binance-sdk 自带的 blocking 特性间接拉起 native-tls/openssl（本机无 libssl）
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 async-trait = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -74,8 +74,8 @@ pub struct AssemblyDeps {
     pub kline_stall_threshold: Duration,
     /// 本地模拟所静态端点覆盖。
     pub endpoints: VenueEndpoints,
-    /// 企业微信四通道 Webhook 对照表（空串=未配置）。
-    pub channels: crate::notify::ChannelUrls,
+    /// 飞书 4 档 Webhook 对照表（空串=未配置）。
+    pub channels: crate::notify::FeishuUrls,
     /// 各交易所通知差异档案（唯一扩展点，main 按 CLI 阈值构造）。
     pub notify_profiles: Arc<crate::notify::profile::NotifyProfiles>,
     /// 全部 venue 可调参数（deribit 价差/漂移、hyperliquid 滑点）。
@@ -98,7 +98,7 @@ pub struct AppState {
     pub rule_engine: RuleEngine,
     /// 仓位编排引擎：实时交易所持仓查询的映射复用此句柄。
     pub position_engine: Arc<PositionEngine>,
-    /// 企业微信成交通知（开仓/风控平仓）；纯通知，失败不影响交易路径。
+    /// 飞书通知（成交/订单/告警/播报/余额）；纯通知，失败不影响交易路径。
     pub notify: NotifyHub,
     /// 南向策略连接握手鉴权（单一共享密钥 + nonce 防重放；dev 旁路除外）。
     pub south_auth: SouthAuth,
@@ -269,7 +269,7 @@ impl AppState {
             ));
         let rule_querier: Arc<dyn crate::rules::RuleOrderQuerier> =
             Arc::new(ExchangeRuleOrderQuerier::new(Arc::clone(&exchanges)));
-        // 企业微信通知句柄：账户反查复用账户门面（已实现 RuleAccountLookup）。
+        // 飞书通知句柄：账户反查复用账户门面（已实现 RuleAccountLookup）。
         let notify = NotifyHub::new(
             notify_http,
             positions.clone(),

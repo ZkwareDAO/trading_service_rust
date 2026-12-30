@@ -1,7 +1,7 @@
-//! 企业微信通知消息渲染（**纯函数、零 IO**）。
+//! 通知消息渲染（**纯函数、零 IO**）。
 //!
-//! 消息均为企业微信群机器人 markdown；本模块只负责把成交订单渲染成 markdown 文本，
-//! 发送与成功判定（[`wecom_ok`]）的 HTTP 细节在上层 [`super::NotifyHub`]。
+//! 消息正文沿用既有 markdown 口径，经飞书文本消息发出；本模块只负责渲染文本，
+//! 发送与成功判定（[`feishu_ok`]）的 HTTP 细节在上层 [`super::NotifyHub`]。
 
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -132,21 +132,23 @@ pub fn render_risk_close(
     lines.join("\n")
 }
 
-/// 企业微信机器人响应体。
+/// 飞书自定义机器人响应体。
 #[derive(Debug, Deserialize)]
-struct WeComReply {
-    errcode: i64,
+struct FeishuReply {
+    code: i64,
 }
 
-/// 发送成功判定：HTTP 状态码 200 且响应体 `errcode == 0`；
+/// 解析飞书响应体中的业务 `code`；非 JSON 或字段缺失返回 None。
+pub fn feishu_reply_code(body: &str) -> Option<i64> {
+    serde_json::from_str::<FeishuReply>(body)
+        .ok()
+        .map(|r| r.code)
+}
+
+/// 发送成功判定：HTTP 状态码 200 且响应体 `code == 0`；
 /// 状态码不符或响应体无法解析均视为失败。
-pub fn wecom_ok(status: u16, body: &str) -> bool {
-    if status != 200 {
-        return false;
-    }
-    serde_json::from_str::<WeComReply>(body)
-        .map(|r| r.errcode == 0)
-        .unwrap_or(false)
+pub fn feishu_ok(status: u16, body: &str) -> bool {
+    status == 200 && feishu_reply_code(body) == Some(0)
 }
 
 // =====================================================================
@@ -155,7 +157,7 @@ pub fn wecom_ok(status: u16, body: &str) -> bool {
 //
 // 下列三类消息的**函数签名与输入结构**先行定稿，函数体为 `todo!`；
 // 对应的格式测试已写好但以 #[ignore] 挂起，实现时去掉 ignore 即驱动开发。
-// 通道语义见 `crates/trading-service/src/notify/channel.rs`（Open/Close/Test/ManualClose/Position 五通道）。
+// 档位与路由语义见 `crates/trading-service/src/notify/channel.rs`（飞书 Balance/Order/RiskAlert/PositionCast 4 档）。
 
 /// Deribit 期权价差告警（需人工平仓）渲染输入。
 // 预留脚手架：仅 #[ignore] 测试引用，接入前允许死代码。
@@ -803,17 +805,18 @@ mod tests {
     // ---- 成功判定 ----
 
     #[test]
-    fn wecom_ok_requires_200_and_errcode_zero() {
-        assert!(wecom_ok(200, r#"{"errcode":0,"errmsg":""}"#));
-        // HTTP 非 200：失败。
-        assert!(!wecom_ok(500, r#"{"errcode":0}"#));
-        // errcode 非 0：失败。
-        assert!(!wecom_ok(
+    fn feishu_ok_requires_200_and_code_zero() {
+        assert!(feishu_ok(200, r#"{"code":0,"msg":"success"}"#));
+        // HTTP 非 200（如 429 限流）：失败。
+        assert!(!feishu_ok(429, r#"{"code":0}"#));
+        assert!(!feishu_ok(500, r#"{"code":0}"#));
+        // code 非 0：失败。
+        assert!(!feishu_ok(
             200,
-            r#"{"errcode":93000,"errmsg":"invalid webhook"}"#
+            r#"{"code":19024,"msg":"Key Words Not Found"}"#
         ));
         // 响应体无法解析：失败。
-        assert!(!wecom_ok(200, "not json"));
+        assert!(!feishu_ok(200, "not json"));
     }
 
     // 空策略名：标签仍显示、值留空（修复：不再省略整行）。

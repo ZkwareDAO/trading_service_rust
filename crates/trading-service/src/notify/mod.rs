@@ -1,16 +1,17 @@
-//! 企业微信通知（开仓成交 / 风控平仓成交）。
+//! 飞书通知（开仓成交 / 风控平仓成交 / 订单事件 / 价差与仓位告警 / 余额）。
 //!
 //! **纯通知、无业务操作**：触发点 fire-and-forget；发送在独立任务内进行，
 //! HTTP 失败或机器人返回错误一律只记日志，绝不向交易路径传播。
 //! WS 回报与 REST 终态兜底共用同一触发收口，订单终结态守卫保证只触发一次。
 
+pub(crate) mod balance;
 mod channel;
 mod message;
 pub(crate) mod poly_expiry;
 pub mod profile;
 pub mod report;
 
-pub use channel::{ChannelUrls, NotifyChannel};
+pub use channel::{FeishuTier, FeishuUrls, NotifyKind};
 
 use std::sync::Arc;
 
@@ -22,22 +23,29 @@ use trading_store::{PositionRepo, RuleRepo};
 
 use crate::rules::{RuleAccount, RuleAccountLookup};
 
-/// 企业微信群机器人统一请求体（markdown 类型）。
-#[derive(Debug, Serialize)]
-struct WeComMessage<'a> {
-    msgtype: &'static str,
-    markdown: WeComMarkdown<'a>,
-}
-
-#[derive(Debug, Serialize)]
-struct WeComMarkdown<'a> {
-    content: &'a str,
-}
-
-/// 企业微信通知句柄（廉价克隆，内部全 Arc）。
+/// 飞书自定义机器人文本消息统一请求体。
 ///
-/// 通道 URL 统一收口在 [`ChannelUrls`]：开仓成交走 Open、风控平仓成交走 Close。
-/// 任一通道未配置则对应消息静默跳过。**只通知、不做业务**：所有失败只记日志。
+/// 正文沿用原 markdown 文本口径（`content.text`），只换出口不改文案。
+#[derive(Debug, Serialize)]
+struct FeishuMessage<'a> {
+    msg_type: &'static str,
+    content: FeishuContent<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct FeishuContent<'a> {
+    text: &'a str,
+}
+
+/// 飞书发送失败后的最大重试次数（首次外再试 2 次）。
+const FEISHU_MAX_RETRIES: usize = 2;
+/// 重试退避：第 1 次重试前等 1s，第 2 次前等 2s。
+const FEISHU_RETRY_BACKOFF_MS: [u64; FEISHU_MAX_RETRIES] = [1_000, 2_000];
+
+/// 飞书通知句柄（廉价克隆，内部全 Arc）。
+///
+/// 档位 URL 统一收口在 [`FeishuUrls`]，消息类别 → 档位由 [`NotifyKind::tier`] 决定。
+/// 任一档位未配置则对应消息静默跳过。**只通知、不做业务**：所有失败只记日志。
 #[derive(Clone)]
 pub struct NotifyHub {
     http: Client,
@@ -45,7 +53,7 @@ pub struct NotifyHub {
     /// 规则仓储：平仓通知据此判定 condition_kind 是否为 profit_drawdown。
     rules: RuleRepo,
     accounts: Arc<dyn RuleAccountLookup>,
-    channels: ChannelUrls,
+    channels: FeishuUrls,
     /// 各交易所通知差异档案（唯一扩展点，启动期构造后只读）。
     profiles: Arc<profile::NotifyProfiles>,
     /// 价差告警每 symbol 上次发送时间（连接期临时态，非业务数据）。
@@ -107,7 +115,7 @@ impl NotifyHub {
         positions: PositionRepo,
         rules: RuleRepo,
         accounts: Arc<dyn RuleAccountLookup>,
-        channels: ChannelUrls,
+        channels: FeishuUrls,
         profiles: Arc<profile::NotifyProfiles>,
     ) -> Self {
         Self {
@@ -129,7 +137,7 @@ impl NotifyHub {
 
     /// Deribit 平仓价差过宽时调用：按每 symbol 60s 冷却决定是否发人工平仓告警。
     ///
-    /// 同步判冷却；命中才 fire-and-forget 渲染/发送（manual_close 通道，URL 未配
+    /// 同步判冷却；命中才 fire-and-forget 渲染/发送（RiskAlert 档，URL 未配
     /// 则静默）。冷却只作用于通知，不影响引擎每轮重新判价差。
     pub fn on_spread_too_wide(
         &self,
@@ -307,27 +315,33 @@ impl NotifyHub {
             .map(|RuleAccount { name, .. }| name)
             .unwrap_or_default();
 
-        let (channel, content) = if order.reduce_only {
+        let (kind, content) = if order.reduce_only {
             let (profit, ratio, position) = self.close_pnl(order);
             // 仅 profit_drawdown 规则才追加两行；其余（含缺仓位/规则）为 None。
             let drawdown = self.drawdown_context(order, position);
             (
-                NotifyChannel::Close,
+                NotifyKind::CloseFill,
                 message::render_risk_close(order, &user_name, profit, ratio, drawdown),
             )
         } else {
-            (NotifyChannel::Open, message::render_open(order, &user_name))
+            (
+                NotifyKind::OpenFill,
+                message::render_open(order, &user_name),
+            )
         };
+        let tier = kind.tier();
 
-        // 通道未配置：静默跳过（manual_close 的 close 回退不涉及本路径）。
-        let Some(url) = self.channels.target_url(channel) else {
+        // 档位未配置：静默跳过。
+        let Some(url) = self.channels.target_url(tier) else {
             tracing::debug!(
+                tier = tier.as_str(),
                 client_order_id = %order.client_order_id,
                 "通知 Webhook 未配置，静默跳过"
             );
             return;
         };
-        self.post_text(url, &content, &order.client_order_id).await;
+        self.post_text(tier, url, &content, &order.client_order_id)
+            .await;
     }
 
     /// 平仓盈亏：按订单成交要素精确定位活跃仓位，用**实际成交均价**重算；
@@ -410,9 +424,14 @@ impl NotifyHub {
         let Some(broadcast) = profile.order_events else {
             return;
         };
-        // 前置守卫：通道未配置 / 状态不播报，都在解析渲染之前直接跳过。
-        let Some(url) = self.channels.target_url(NotifyChannel::Position) else {
-            tracing::debug!(account, "position Webhook 未配置，通知A静默跳过");
+        // 前置守卫：档位未配置 / 状态不播报，都在解析渲染之前直接跳过。
+        let tier = NotifyKind::OrderEvent.tier();
+        let Some(url) = self.channels.target_url(tier) else {
+            tracing::debug!(
+                tier = tier.as_str(),
+                account,
+                "Order Webhook 未配置，通知A静默跳过"
+            );
             return;
         };
         let Some(state) = message::deribit_state_from_wire(&ev.status) else {
@@ -475,10 +494,10 @@ impl NotifyHub {
             price,
         };
         let content = message::render_order_status(broadcast.title, &input);
-        self.post_text(url, &content, account).await;
+        self.post_text(tier, url, &content, account).await;
     }
 
-    /// 投递价差告警：渲染后发往 manual_close 通道（未配置→静默；URL 空则跳过）。
+    /// 投递价差告警：渲染后发往智能风控档（原 manual_close 通道归并；未配置→静默）。
     ///
     /// ROI 尽力从活跃仓位取（找不到按 0，省略该行）。
     async fn deliver_spread(
@@ -499,11 +518,16 @@ impl NotifyHub {
             roi,
         };
         let content = message::render_deribit_spread(&input);
-        let Some(url) = self.channels.target_url(NotifyChannel::ManualClose) else {
-            tracing::debug!(instrument, "manual_close Webhook 未配置，静默跳过");
+        let tier = NotifyKind::SpreadAlert.tier();
+        let Some(url) = self.channels.target_url(tier) else {
+            tracing::debug!(
+                tier = tier.as_str(),
+                instrument,
+                "智能风控 Webhook 未配置，静默跳过"
+            );
             return;
         };
-        self.post_text(url, &content, instrument).await;
+        self.post_text(tier, url, &content, instrument).await;
     }
 
     /// 价差告警上下文：策略名与仓位 ROI。
@@ -517,31 +541,76 @@ impl NotifyHub {
         (String::new(), Decimal::ZERO)
     }
 
-    /// 发送 markdown 文本并按企业微信约定判定；失败只记日志。
-    async fn post_text(&self, url: &str, content: &str, label: &str) {
-        let body = WeComMessage {
-            msgtype: "markdown",
-            markdown: WeComMarkdown { content },
+    /// 发送飞书文本消息：HTTP 200 且响应 `code == 0` 判成；失败按 1s/2s 退避重试
+    /// ≤[`FEISHU_MAX_RETRIES`] 次，最终仍失败只 `warn!`（档位/label/状态码/code，
+    /// **绝不打印 URL**）。
+    async fn post_text(&self, tier: FeishuTier, url: &str, content: &str, label: &str) {
+        let body = FeishuMessage {
+            msg_type: "text",
+            content: FeishuContent { text: content },
         };
-        match self.http.post(url).json(&body).send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                if message::wecom_ok(status, &text) {
-                    tracing::info!(label, "企业微信通知发送成功");
-                } else {
-                    tracing::warn!(label, status, reply = %text, "企业微信通知发送失败");
+        for attempt in 0..=FEISHU_MAX_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    FEISHU_RETRY_BACKOFF_MS[attempt - 1],
+                ))
+                .await;
+            }
+            match self.http.post(url).json(&body).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    if message::feishu_ok(status, &text) {
+                        tracing::info!(
+                            tier = tier.as_str(),
+                            label,
+                            attempt = attempt + 1,
+                            status,
+                            code = 0,
+                            "飞书通知发送成功"
+                        );
+                        return;
+                    }
+                    if attempt == FEISHU_MAX_RETRIES {
+                        let code = message::feishu_reply_code(&text);
+                        tracing::warn!(
+                            tier = tier.as_str(),
+                            label,
+                            status,
+                            ?code,
+                            attempts = attempt + 1,
+                            "飞书通知发送失败"
+                        );
+                    }
+                }
+                Err(e) => {
+                    if attempt == FEISHU_MAX_RETRIES {
+                        // reqwest 错误文本可能携带请求 URL，日志只留错误类别。
+                        tracing::warn!(
+                            tier = tier.as_str(),
+                            label,
+                            timeout = e.is_timeout(),
+                            connect = e.is_connect(),
+                            attempts = attempt + 1,
+                            "飞书通知 HTTP 失败"
+                        );
+                    }
                 }
             }
-            Err(e) => tracing::warn!(label, error = %e, "企业微信通知 HTTP 失败"),
         }
     }
 
-    /// 分段发送 markdown：内容超过企微 4096 字节限制时，按仓间空行切分为
+    /// 分段发送文本：内容超过单条上限时，按仓间空行切分为
     /// ≤[`message::CHUNK_MAX_BYTES`] 的段逐段 POST（单仓超限时按字符边界硬切）。
     ///
-    /// 每段独立判定成败；失败只 `warn!`，不影响后续段与调用方。
-    pub(crate) async fn post_markdown_chunked(&self, url: &str, content: &str, label: &str) {
+    /// 每段独立判定成败并各自重试；失败只 `warn!`，不影响后续段与调用方。
+    pub(crate) async fn post_markdown_chunked(
+        &self,
+        tier: FeishuTier,
+        url: &str,
+        content: &str,
+        label: &str,
+    ) {
         let chunks = message::split_chunks(content, message::CHUNK_MAX_BYTES);
         let total = chunks.len();
         for (i, chunk) in chunks.into_iter().enumerate() {
@@ -554,7 +623,7 @@ impl NotifyHub {
             } else {
                 label.to_string()
             };
-            self.post_text(url, &chunk, &tag).await;
+            self.post_text(tier, url, &chunk, &tag).await;
         }
     }
 }
@@ -603,13 +672,24 @@ mod tests {
         o
     }
 
-    /// 极简 mock 企业微信服务器：返回 (URL, 收到的请求体集合)。
-    fn mock_wecom() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        mock_wecom_n(1)
+    /// 极简 mock 飞书服务器：返回 (URL, 收到的请求体集合)。
+    fn mock_feishu() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        mock_feishu_n(1)
     }
 
     /// 接收最多 `n` 条请求的 mock（多消息播报测试用）。
-    fn mock_wecom_n(n: usize) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    fn mock_feishu_n(n: usize) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        mock_feishu_reply_n(
+            n,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"code\":0}",
+        )
+    }
+
+    /// 按固定响应报文应答最多 `n` 条请求的 mock（失败重试测试用）。
+    fn mock_feishu_reply_n(
+        n: usize,
+        reply: &'static [u8],
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -645,7 +725,6 @@ mod tests {
                     }
                 };
                 bodies2.lock().unwrap().push(body);
-                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"errcode\":0}";
                 stream.write_all(reply).unwrap();
             }
         });
@@ -653,10 +732,15 @@ mod tests {
     }
 
     fn hub(positions: PositionRepo, open_url: &str, close_url: &str) -> NotifyHub {
-        let channels = ChannelUrls::new(
-            open_url.to_string(),
-            close_url.to_string(),
+        // 开/平仓成交现同属 Order 档：测试沿用两参入口，取非空者作为订单档 URL。
+        let order_url = if !open_url.is_empty() {
+            open_url
+        } else {
+            close_url
+        };
+        let channels = FeishuUrls::new(
             String::new(),
+            order_url.to_string(),
             String::new(),
             String::new(),
         );
@@ -686,20 +770,20 @@ mod tests {
     #[tokio::test]
     async fn deliver_open_posts_markdown_to_open_webhook() {
         // Arrange：mock 服务器接收开仓通知。
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(position_repo(), &url, "");
 
         // Act：直接执行投递（不经 spawn，便于断言）。
         h.deliver(&filled_order(Side::Buy, false, "63250.5", "0.125"))
             .await;
 
-        // Assert：请求体为 markdown 机器人消息，内容与文档示例一致。
+        // Assert：请求体为飞书文本消息，内容与文档示例一致。
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        assert_eq!(v["msgtype"], "markdown");
+        assert_eq!(v["msg_type"], "text");
         assert_eq!(
-            v["markdown"]["content"],
+            v["content"]["text"],
             "**> follow_prod(FutureOrder)**\n\
              - 类型：合约\n\
              - 合约代币：BTCUSDT\n\
@@ -719,7 +803,7 @@ mod tests {
         pos.pos_price = dec("63250.5");
         repo.upsert_matching(vec![pos]).unwrap();
 
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(repo, "", &url);
 
         // Act：
@@ -730,7 +814,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(content.contains("**> follow_prod(新风控下单)**"));
         assert!(content.contains("- 方向：平多挂单"));
         // 盈亏 =(64100.2-63250.5)×0.125=106.2125；比率 =106.2125/(63250.5×0.125)=1.3434%。
@@ -822,7 +906,7 @@ mod tests {
         repo.upsert_matching(vec![position("ctp", "rb2612", Side::Buy, "100", "1", "50")])
             .unwrap();
 
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(repo, "", &url);
         let mut order = filled_order(Side::Sell, true, "110", "1");
         order.exchange = "ctp".to_string();
@@ -832,7 +916,7 @@ mod tests {
         // Assert：盈利值按成交价重算 100；百分比按保证金口径 100/50=200%。
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(content.contains("- 盈利值：100.000000"), "实际:\n{content}");
         assert!(
             content.contains("- 盈利百分比：200.0000%"),
@@ -868,7 +952,7 @@ mod tests {
         }
     }
 
-    /// Position 通道指向 mock 的 hub（订单事件播报走该通道）。
+    /// Order 档指向 mock 的 hub（订单事件播报走该档）。
     fn hub_with_position_url(url: &str) -> NotifyHub {
         hub_with_position_url_and(position_repo(), url)
     }
@@ -876,13 +960,7 @@ mod tests {
     /// 同上，但可注入仓位仓储（ROI 片段测试用）。
     fn hub_with_position_url_and(positions: PositionRepo, url: &str) -> NotifyHub {
         let mut h = hub(positions, "", "");
-        h.channels = ChannelUrls::new(
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            url.to_string(),
-        );
+        h.channels = FeishuUrls::new(String::new(), url.to_string(), String::new(), String::new());
         h
     }
 
@@ -903,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn deliver_ctp_order_event_manual_order_uses_profile_title_and_copy() {
         // 本地无任何 Order/Position（柜台手工单）：仍按事件字段播报。
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub_with_position_url(&url);
         h.deliver_order_event(
             h.profile("ctp"),
@@ -917,7 +995,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
         assert_eq!(
-            v["markdown"]["content"],
+            v["content"]["text"],
             "> **CtpPositions(ctp_acct)**\n\
              代币：rb2612，减买仓挂单成功，数量：5.0000 ，价格: 3500.0000"
         );
@@ -925,7 +1003,7 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_ctp_filled_event_uses_filled_qty_and_vwap() {
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub_with_position_url(&url);
         h.deliver_order_event(
             h.profile("ctp"),
@@ -946,7 +1024,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
         assert_eq!(
-            v["markdown"]["content"],
+            v["content"]["text"],
             "> **CtpPositions(ctp_acct)**\n\
              代币：rb2612，开买仓成功，数量：5.0000 ，价格: 3520.5000"
         );
@@ -965,7 +1043,7 @@ mod tests {
         pos.max_roi = dec("0.12");
         repo.upsert_matching(vec![pos]).unwrap();
 
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub_with_position_url_and(repo, &url);
         h.deliver_order_event(
             h.profile("ctp"),
@@ -985,7 +1063,7 @@ mod tests {
 
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(
             content.contains(" (ROI: -25.00%, Max ROI: 12.00%)"),
             "实际:\n{content}"
@@ -997,7 +1075,7 @@ mod tests {
         // 10 手 5+5：挂单 → 第一次成交（部分成交）→ 终态成功。
         // 同一 (cid,status,filled) 的重复帧（OnRtnTrade 与 OnRtnOrder 同状态）只播一次。
         // mock 接受 4 条：若去重失效，第 4 条会被记录下来使断言失败。
-        let (url, bodies) = mock_wecom_n(4);
+        let (url, bodies) = mock_feishu_n(4);
         let h = hub_with_position_url(&url);
         let profile = h.profile("ctp");
         let events = [
@@ -1044,7 +1122,7 @@ mod tests {
             .iter()
             .map(|b| {
                 let v: serde_json::Value = serde_json::from_str(b).unwrap();
-                v["markdown"]["content"].as_str().unwrap().to_string()
+                v["content"]["text"].as_str().unwrap().to_string()
             })
             .collect();
         assert_eq!(
@@ -1070,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn ctp_dedup_is_per_account_not_global() {
         // 手工单 cid 是柜台 OrderRef（每账户/会话递增）：两账户同 cid 同状态都必须播。
-        let (url, bodies) = mock_wecom_n(2);
+        let (url, bodies) = mock_feishu_n(2);
         let h = hub_with_position_url(&url);
         let profile = h.profile("ctp");
         let ev = order_event("101", "NEW", "buy", false, "5", None, "3500");
@@ -1089,7 +1167,7 @@ mod tests {
     #[tokio::test]
     async fn ctp_leg_events_are_deduped_per_physical_order() {
         // 同一逻辑 cid 的两张物理腿（cid#OrderRef）各播一条；重复的同腿状态仍被去重。
-        let (url, bodies) = mock_wecom_n(3);
+        let (url, bodies) = mock_feishu_n(3);
         let h = hub_with_position_url(&url);
         let profile = h.profile("ctp-leg");
         let leg_a = order_event("c1#101", "NEW", "buy", false, "5", None, "3500");
@@ -1114,7 +1192,7 @@ mod tests {
     /// 无价成交帧：不得播 0 价、也不得占用去重位；随后带价帧必须正常播（真实价）。
     #[tokio::test]
     async fn ctp_unpriced_partial_skipped_and_does_not_block_priced_frame() {
-        let (url, bodies) = mock_wecom_n(1);
+        let (url, bodies) = mock_feishu_n(1);
         let h = hub_with_position_url(&url);
         let profile = h.profile("ctp");
         let mut unpriced = order_event(
@@ -1144,7 +1222,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1, "只应播带价那条");
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(content.contains("部分成交成功"), "实际: {content}");
         assert!(
             content.contains("价格: 3500.0000"),
@@ -1155,7 +1233,7 @@ mod tests {
     /// 成交先到：PARTIAL(满量) 与随后 FILLED 视为同一终态，只播一条。
     #[tokio::test]
     async fn ctp_trade_first_full_fill_notifies_once() {
-        let (url, bodies) = mock_wecom_n(2);
+        let (url, bodies) = mock_feishu_n(2);
         let h = hub_with_position_url(&url);
         let profile = h.profile("ctp");
         h.announce_order_event(
@@ -1194,7 +1272,7 @@ mod tests {
     /// deribit（dedup=false）不得受 CTP 可播报守卫影响：无价成交仍按旧行为播（隔离回归）。
     #[tokio::test]
     async fn deribit_unpriced_fill_still_notifies_unchanged() {
-        let (url, bodies) = mock_wecom_n(1);
+        let (url, bodies) = mock_feishu_n(1);
         let h = hub_with_position_url(&url);
         let profile = h.profile("deribit");
         let mut ev = order_event("d-1", "FILLED", "buy", false, "2", Some(("2", "0")), "0");
@@ -1212,7 +1290,7 @@ mod tests {
     #[tokio::test]
     async fn deribit_order_events_are_not_deduped() {
         // deribit 档案 dedup=false：同一状态重复推送仍逐条播报（现状不变）。
-        let (url, bodies) = mock_wecom_n(2);
+        let (url, bodies) = mock_feishu_n(2);
         let h = hub_with_position_url(&url);
         let profile = h.profile("deribit");
         let ev = order_event("d1", "NEW", "buy", false, "1", None, "0.01");
@@ -1237,14 +1315,8 @@ mod tests {
         // Arrange：hub 内插入一条 profit_drawdown(trail) 规则；upsert 一个对应活跃空仓。
         let (mut h, pos_repo, trail_id) = hub_with_rule(trail_rule());
         // 让 mock webhook 生效（hub_with_rule 里 channel 指向 unused，这里换通道）。
-        let (url, bodies) = mock_wecom();
-        h.channels = ChannelUrls::new(
-            String::new(),
-            url,
-            String::new(),
-            String::new(),
-            String::new(),
-        );
+        let (url, bodies) = mock_feishu();
+        h.channels = FeishuUrls::new(String::new(), url, String::new(), String::new());
         let mut pos = Position::new(1, "deribit", "BTC-1OCT26-82000-P", Side::Sell);
         pos.instrument_type = InstrumentType::Option;
         pos.quantity = dec("2");
@@ -1265,7 +1337,7 @@ mod tests {
         let sent = bodies.lock().unwrap();
         assert_eq!(sent.len(), 1, "应发出一条 close 通知");
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(content.contains("- 类型：回落止盈"), "实际内容:\n{content}");
         assert!(content.contains("- 最大盈利百分比：50.0000%"));
     }
@@ -1273,14 +1345,14 @@ mod tests {
     #[tokio::test]
     async fn deliver_missing_position_degrades_pnl_to_zero() {
         // 查不到活跃仓位（已被对账软删等）：消息照发，盈亏降级为 0。
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(position_repo(), "", &url);
         h.deliver(&filled_order(Side::Sell, true, "64100.2", "0.125"))
             .await;
 
         let sent = bodies.lock().unwrap();
         let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
-        let content = v["markdown"]["content"].as_str().unwrap();
+        let content = v["content"]["text"].as_str().unwrap();
         assert!(content.contains("- 盈利值：0.000000"));
         assert!(content.contains("- 盈利百分比：0.0000%"));
     }
@@ -1296,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn deliver_non_filled_order_is_ignored() {
         // 只有完全成交才通知：NEW/PARTIAL 一律忽略。
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(position_repo(), &url, "");
         let mut o = filled_order(Side::Buy, false, "100", "1");
         o.status = OrderStatus::New;
@@ -1307,7 +1379,7 @@ mod tests {
     #[tokio::test]
     async fn deliver_missing_fill_price_skips_notify() {
         // FILLED 但成交均价为 0（缺价/未补到）：不得按 0 价发虚假盈亏通知。
-        let (url, bodies) = mock_wecom();
+        let (url, bodies) = mock_feishu();
         let h = hub(position_repo(), "", &url);
         h.deliver(&filled_order(Side::Sell, true, "0", "0.125"))
             .await;
@@ -1321,6 +1393,42 @@ mod tests {
         h.deliver(&filled_order(Side::Buy, false, "100", "1")).await;
     }
 
+    #[tokio::test]
+    async fn deliver_retries_twice_then_gives_up_without_panic() {
+        // 飞书始终返回 code!=0：首次 + 重试 2 次（共 3 次请求）后仅 warn、不 panic。
+        let (url, bodies) = mock_feishu_reply_n(
+            3,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"code\":1}",
+        );
+        let h = hub(position_repo(), &url, "");
+        h.deliver(&filled_order(Side::Buy, false, "100", "1")).await;
+        assert_eq!(bodies.lock().unwrap().len(), 3, "应重试恰好 2 次");
+    }
+
+    #[tokio::test]
+    async fn deliver_spread_routes_to_risk_tier_only() {
+        // 价差告警（原 manual_close 通道）只走 RiskAlert 档，不得回退到 Order 档。
+        let (url, bodies) = mock_feishu();
+        let mut h = hub(position_repo(), &url, "");
+        h.deliver_spread("BTC-31JUL26-66000-P", dec("1"), dec("2"), dec("1"), 1)
+            .await;
+        assert!(
+            bodies.lock().unwrap().is_empty(),
+            "RiskAlert 未配置不得回退到已配置的 Order 档"
+        );
+        h.channels = FeishuUrls::new(String::new(), String::new(), url, String::new());
+        h.deliver_spread("BTC-31JUL26-66000-P", dec("1"), dec("2"), dec("1"), 1)
+            .await;
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(v["msg_type"], "text");
+        assert!(v["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("BTC-31JUL26-66000-P"));
+    }
+
     /// 构造一个带规则仓储的 hub，并插入一条规则；返回 (hub, 规则的真实 id)。
     fn hub_with_rule(rule: trading_models::WatchRule) -> (NotifyHub, PositionRepo, u64) {
         let positions = position_repo();
@@ -1328,10 +1436,9 @@ mod tests {
         let rule_table = store.register::<trading_models::WatchRule>().unwrap();
         let rule_repo = trading_store::RuleRepo::new(rule_table);
         let saved = rule_repo.insert(rule).unwrap();
-        let channels = ChannelUrls::new(
-            "http://unused".to_string(),
-            "http://unused".to_string(),
+        let channels = FeishuUrls::new(
             String::new(),
+            "http://unused".to_string(),
             String::new(),
             String::new(),
         );
