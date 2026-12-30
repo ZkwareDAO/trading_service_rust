@@ -1,6 +1,6 @@
 # W84 实现 plan：Poly 已结算市场预热 404 刷屏修复（2026-12-31）
 
-- 编号 dev-polymarket-closed-market-warmup ｜ W84 ｜ 基线 main@4f666a8（R1 卡片已并入）｜ 分支 `feat/w84-poly-closed-market-warmup`（worktree `D:/orcaworkspaces/trading_service_rust/w84-poly-warmup`，CRG 已 build 323 files/8262 nodes）
+- 编号 dev-polymarket-closed-market-warmup ｜ W84 ｜ 基线 main@4f666a8 ｜ 分支 `feat/w84-poly-closed-market-warmup`（worktree `D:/orcaworkspaces/trading_service_rust/w84-poly-warmup`）
 - 规格：`D:\workspace\work\qpw_zkware\zkprojects\zktrader1.0\trading-service-rust\dev-polymarket-closed-market-warmup-需求规格.md`
 - 验收单 v1：`...\验收单\dev-polymarket-closed-market-warmup.md`
 
@@ -45,6 +45,9 @@
 
 零真实订单（测试 mock/本地 server）；凭证/webhook 不落盘不打印；分支可 push 禁 force；不合 main、不部署、不碰现网；不改 wb/版本需求；URL/密钥不进任何文件与回报。证据 `.work/w84/` 四件套 ≤1KB；ledger 不进 git。
 
-## 里程碑
+## dev 完成（2026-12-31）
 
-完工回写 plan dev完成+交付点（若超 6KB 先精简）；回执组长（分支/tip sha、门禁 exit+测试数、三类单测名、观察前后 WARN 计数样证）→ 开发-test L2 → 组长窗口令后运维合 main+部署。
+- 交付：`feat/w84-poly-closed-market-warmup` 代码 tip `d6470df`；新增 `warm_gate.rs`，`services.rs` 判终/退避/限频/DEBUG 汇总，`poly_expiry` Gamma 判终注入，`report.rs`/`lib.rs` 接进程单例 `ClosedTokens::shared()`。
+- 门禁：WSL fmt/clippy --all-targets -D warnings/test --workspace --all-features（36 suites，2201 passed）/build --release 全 exit 0；Win audit `-n --stale` 15 既有/0 新增（在线拉库失败）；CRG update built_at_sha=d6470df。
+- 单测：`book_404_with_marker_marks_terminal_and_second_round_makes_no_request`、`terminal_tokens_do_not_enter_missing_queue`、`non_terminal_failure_backoff_progresses_5s_30s_120s_in_rounds`、`warn_is_throttled_once_per_24h_per_token_and_reason`、`successful_parse_book_clears_stale_mark_and_warms_normal_token`、`gamma_terminal_fields_inject_closed_tokens_with_snake_camel_fallback`。
+- 证据 `.work/w84/evidence.txt`；待办：开发-test L2 → 组长窗口令后运维合 main+部署观察同型 WARN 归零。
