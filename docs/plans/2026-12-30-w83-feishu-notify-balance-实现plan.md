@@ -7,17 +7,17 @@
 
 ## 调研结论（CRG w83 worktree 已 build：321 files/8201 nodes）
 
-- 通道表：`notify/channel.rs:12-23` `NotifyChannel{Open,Close,Test,ManualClose,Position}`、`ChannelUrls::new`(:33) 五参、`target_url`(:61) manual_close 回退 close；调用方 `lib.rs:172,398`。
-- 发送收口：`notify/mod.rs:521` `post_text`（企微 markdown payload `WeComMessage` :27；判定 `message.rs:143 wecom_ok`）；`:544` `post_markdown_chunked`（4096B 分段，`CHUNK_MAX_BYTES`）；订单/事件/价差经 `deliver/deliver_order_event/deliver_spread`（:289/:403/:484），全部失败只 `warn!` 不阻断主流程。
-- 播报调度：`notify/report.rs:151` `millis_until_next_hour` 整点对齐、`:200` `spawn` interval 1h + `MissedTickBehavior::Delay`、`:214` `run_once`（播报C/ROI 告警/W14 无规则告警）；`:224` 取 `NotifyChannel::Position` URL；`:242` `report_exchange_snapshot` 逐产品 `registry.connect`。W13 poly 汇总 `:263-275`；W49 阈值在 `profile.rs:222-252`。
+- 通道表：`notify/channel.rs:12-61` 五通道枚举+`ChannelUrls`（manual_close 回退 close）；调用方 `lib.rs:172,398`。
+- 发送收口：`notify/mod.rs:521` `post_text`（企微 payload :27，判定 `message.rs:143 wecom_ok`）、`:544` `post_markdown_chunked`（4096B 分段）；`deliver/deliver_order_event/deliver_spread`（:289/:403/:484）失败只 `warn!` 不阻断。
+- 播报调度：`notify/report.rs:151` 整点对齐、`:200` `spawn` 1h interval+Delay、`:214` run_once、`:242` 逐产品 `registry.connect`；W13 poly 汇总 `:263-275`；W49 阈值 `profile.rs:222-252`。
 - 配置入口：`config.rs:98-117` clap 五参（默认空串=关）；`ServiceConfig:157-166`。
-- 余额数据源已存在：`trading-exchange/src/api.rs:226` `BalanceInfo{currency,equity,available,margin_used?,unrealized_pnl?,update_ms?}`、`:408` `get_balance()`（binance/deribit/ctp/hl 有实现；`api.rs:601` 默认 unsupported——polymarket 走此默认）。
+- 余额源已存在：`trading-exchange/src/api.rs:226` `BalanceInfo`、`:408` `get_balance()`（binance/deribit/ctp/hl 实现；`:601` 默认 unsupported=polymarket）。
 - 复用：调度骨架/分段/失败降级/注册表取数全复用；新建仅飞书 payload+路由+余额 Reporter。
 
 ## 设计（改动面）
 
 1. **channel.rs 改 4 档**：`FeishuTier{Balance,Order,RiskAlert,PositionCast}`；`FeishuUrls::new(4 url)`（空=未配置静默跳过）；消息类别→档位路由表：Open/Close 成交+订单状态+订单事件(A)→Order；价差告警(含原 manual_close 回退)+ROI 告警+W14 无规则告警+W49 poly 告警→RiskAlert；播报 C+W13 poly 汇总→PositionCast；余额→Balance。旧 5 通道枚举删除（企微出口停用，不做双通道开关）。
-2. **mod.rs 发送改飞书**：payload `{"msg_type":"text","content":{"text":<原 markdown 文本>}}`（内容口径不变）；`feishu_ok`＝HTTP 200 且响应 `code==0`；超时沿用 reqwest Client，有限重试 2 次（1s/2s 退避）后仅 `warn!`（label+status+code，**不打印 URL**）；`post_markdown_chunked` 分段与 500ms 间隔保留。
+2. **mod.rs 发送改飞书**：payload `{"msg_type":"text","content":{"text":<原 markdown 文本>}}`（内容口径不变）；`feishu_ok`＝HTTP 200 且响应 `code==0`，超时沿用 Client+重试 2 次（1s/2s 退避）后仅 `warn!`（label/status/code，**不打 URL**）；`post_markdown_chunked` 分段与 500ms 间隔保留。
 3. **config.rs**：删旧 5 参，增 4 参 `--feishu-balance-url/--feishu-order-url/--feishu-risk-url/--feishu-position-url`，clap `env=FEISHU_WEBHOOK_BALANCE|ORDER|RISK|POSITION` 兜底，默认空；`lib.rs` 构造点同步。URL 实值部署期由非入仓文件 source 进 env（`飞书机器人信息.txt` 仅本机用）。
 4. **新增 notify/balance.rs**：`BalanceReporter{hub,registry,accounts}`；`spawn` 复用整点对齐+1h interval+`Delay`（提纯 `millis_until_next_hour` 共用）；单轮进行中下 tick 跳过并 warn（不堆积）；run_once 逐 active 账户按产品（deribit=option/polymarket=spot/其余 futures）`registry.connect→get_balance()`，渲染 `账户@交易所`＋结算币种行（equity/available/margin_used/unrealized_pnl/update_ms，None=「—」不按 0），单账号发 Balance 档；unsupported/失败仅 warn 跳过。字段口径写入本 plan＋代码注释。
 5. **lib.rs 接线**：PositionReporter spawn 处并列 spawn BalanceReporter（Balance URL 空则不启）；零交易路径改动。
