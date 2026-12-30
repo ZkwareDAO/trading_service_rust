@@ -47,3 +47,6 @@ xtest/scenarios/*.state.json
 
 # superpowers 任务 ledger 与转审全量包（zkpr 流程约定 9d9c98f，交付后清理）
 .work/
+
+# 飞书机器人 4 档 webhook（本机密钥文件，严禁入库）
+飞书机器人信息.txt
