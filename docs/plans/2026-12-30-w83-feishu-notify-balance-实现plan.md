@@ -17,10 +17,10 @@
 ## 设计（改动面）
 
 1. **channel.rs 改 4 档**：`FeishuTier{Balance,Order,RiskAlert,PositionCast}`；`FeishuUrls::new(4 url)`（空=未配置静默跳过）；消息类别→档位路由表：Open/Close 成交+订单状态+订单事件(A)→Order；价差告警(含原 manual_close 回退)+ROI 告警+W14 无规则告警+W49 poly 告警→RiskAlert；播报 C+W13 poly 汇总→PositionCast；余额→Balance。旧 5 通道枚举删除（企微出口停用，不做双通道开关）。
-2. **mod.rs 发送改飞书**：payload `{"msg_type":"text","content":{"text":<原 markdown 文本>}}`（内容口径不变）；`feishu_ok`＝HTTP 200 且响应 `code==0`，超时沿用 Client+重试 2 次（1s/2s 退避）后仅 `warn!`（label/status/code，**不打 URL**）；`post_markdown_chunked` 分段与 500ms 间隔保留。
-3. **config.rs**：删旧 5 参，增 4 参 `--feishu-balance-url/--feishu-order-url/--feishu-risk-url/--feishu-position-url`，clap `env=FEISHU_WEBHOOK_BALANCE|ORDER|RISK|POSITION` 兜底，默认空；`lib.rs` 构造点同步。URL 实值部署期由非入仓文件 source 进 env（`飞书机器人信息.txt` 仅本机用）。
-4. **新增 notify/balance.rs**：`BalanceReporter{hub,registry,accounts}`；`spawn` 复用整点对齐+1h interval+`Delay`（提纯 `millis_until_next_hour` 共用）；单轮进行中下 tick 跳过并 warn（不堆积）；run_once 逐 active 账户按产品（deribit=option/polymarket=spot/其余 futures）`registry.connect→get_balance()`，渲染 `账户@交易所`＋结算币种行（equity/available/margin_used/unrealized_pnl/update_ms，None=「—」不按 0），单账号发 Balance 档；unsupported/失败仅 warn 跳过。字段口径写入本 plan＋代码注释。
-5. **lib.rs 接线**：PositionReporter spawn 处并列 spawn BalanceReporter（Balance URL 空则不启）；零交易路径改动。
+2. **mod.rs 发送改飞书**：payload `{"msg_type":"text","content":{"text":<原文本>}}`（口径不变）；`feishu_ok`=200 且 `code==0`，重试 2 次（1s/2s）后仅 `warn!`（不打 URL）；分段与 500ms 间隔保留。
+3. **config.rs**：删旧 5 参，增 `--feishu-{balance,order,risk,position}-url`（clap `env=FEISHU_WEBHOOK_*` 兜底，默认空）；`lib.rs` 同步。URL 实值部署期由非入仓文件注入 env。
+4. **新增 notify/balance.rs**：`BalanceReporter`；spawn 复用整点对齐+1h interval+Delay，在途轮跳过不堆积；run_once 逐 active 账户按产品（deribit=option/poly=spot/余 futures）`get_balance()` 渲染 `账户@交易所`+币种行（equity/available/margin_used/unrealized_pnl/update_ms，None=「—」不按 0）发 Balance 档；unsupported/失败仅 warn。字段口径入代码注释。
+5. **lib.rs 接线**：与 PositionReporter 并列 spawn BalanceReporter（URL 空不启）；零交易路径改动。
 6. **第一步（单独 commit）**：`.gitignore` 增 `飞书机器人信息.txt`，验证 `git status` 不再出现。
 
 ## 约束核对表（对应验收单 #1–#7）
@@ -41,7 +41,7 @@
 - message/mod：`feishu_ok`（code 0/非 0/非 JSON/429）；分段保留；mock server 失败重试≤2 且 deliver 不 panic 不阻塞。
 - balance：render 含 None 字段、多币种、unsupported 跳过；整点对齐纯函数；在途轮不叠加。
 - 回归：既有 notify/* 测试全绿，只随路由改断言不改语义。
-- 门禁：WSL `export PATH=$HOME/.cargo/bin:$PATH; cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test; cargo build --release`（若触发 ctp 需 `export LIBCLANG_PATH=$HOME/.local/libclang/usr/lib/llvm-21/lib`）；Windows cargo-audit 无新增。git 用 Windows Git Bash（worktree .git 为 Windows 路径）。
+- 门禁：WSL fmt/clippy/test/build（涉 ctp 时 export LIBCLANG_PATH=$HOME/.local/libclang/usr/lib/llvm-21/lib）；Windows cargo-audit 无新增。git 走 Windows Git Bash。
 - 证据 `.work/w83/`：命令+exit+日志路径+sha256 四件套 ≤1KB；ledger 不进 git。
 
 ## dev完成（2026-12-30，worker ctx_6071379e5a0f）
